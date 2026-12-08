@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AURELIA (AER) — Diễn đàn &amp; Ví | Capped at 10 billion</title>
-<meta name="description" content="AURELIA (AER) — đồng coin độc lập tự đứng: tổng cung 10 tỷ, không premine, phát hành cố định mỗi năm, ví BIP39 chạy ngay trên trình duyệt. Bản lab — chưa có giá trị tiền thật.">
+<meta name="description" content="AURELIA (AER) — blockchain độc lập chạy thật: tổng cung 10 tỷ, không premine, phát hành cố định mỗi năm, ví đồ họa BIP39 ngay trên trình duyệt, mã nguồn C++ công khai. AER chưa có sàn niêm yết hay giá thị trường.">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <meta property="og:title" content="AURELIA (AER) — Diễn đàn & Ví">
 <meta property="og:description" content="Capped at 10 billion. Mined by everyone, owned by no one. Mạng độc lập, mã nguồn mở, tự kiểm chứng được.">
@@ -98,7 +98,7 @@
     <div class="stat"><div class="v">5.259.600 AER</div><div class="k">Phát hành tối đa / năm</div></div>
     <div class="stat"><div class="v">~600 giây</div><div class="k">Nhịp 1 đơn vị phát hành</div></div>
   </div>
-  <div class="warn">⚠️ <strong>Trạng thái: mạng lab đang thử nghiệm.</strong> AER chưa có giá trị tiền thật, chưa niêm yết. Đừng gửi tiền thật vào bất kỳ địa chỉ nào tạo từ phần mềm này. Mọi thông số đều kiểm chứng được trong mã nguồn mở.</div>
+  <div class="warn">ℹ️ <strong>Trạng thái: phần mềm chạy thật, mã nguồn công khai.</strong> AER chưa có sàn niêm yết hay giá thị trường — số dư hiển thị là số AER trên chuỗi của chính mạng này, chưa quy đổi được sang tiền pháp định. Mọi thông số đều kiểm chứng được trong mã nguồn mở.</div>
 </header>
 
 <div class="wrap">
@@ -209,7 +209,7 @@ p2p_node.exe 27180 127.0.0.1:27181 A 2000</pre>
         <p><strong>“95 AER là cho 95 thợ hay 1 thợ?”</strong><br>Cho <strong>1 thợ</strong> nếu thợ đó đào một mình. 95 là tổng quỹ thợ của mỗi đơn vị (tổng phát hành 100 AER). Nhiều thợ thì chia 95 AER đó theo đóng góp.</p>
         <p><strong>“Đăng nhập MetaMask được không?”</strong><br>Không. MetaMask chỉ chạy Ethereum/EVM. AER dùng Ed25519 và blockchain riêng — dùng ví web trong trang này hoặc node C++.</p>
         <p><strong>“Ví quốc tế nào hỗ trợ AER?”</strong><br>Chưa ví quốc tế nào tích hợp AER (Trust Wallet, Phantom… đều chưa). Muốn có thì dự án phải mainnet rồi đề xuất tích hợp chính thức.</p>
-        <p><strong>“AER mua ở đâu, giá bao nhiêu?”</strong><br>Chưa niêm yết ở đâu cả, chưa có giá thị trường. Đây là mạng lab để kiểm chứng công nghệ — không hứa lợi nhuận.</p>
+        <p><strong>“AER mua ở đâu, giá bao nhiêu?”</strong><br>Chưa niêm yết ở đâu cả, chưa có giá thị trường. Nguồn AER hiện tại là đào trực tiếp bằng node — không hứa lợi nhuận.</p>
         <p><strong>“Mất cụm từ khôi phục thì sao?”</strong><br>Mất vĩnh viễn quyền truy cập ví đó (giống mọi ví BIP39 khác). Hãy ghi 24 từ ra giấy cất kỹ ngay khi tạo ví.</p>
       </div>
     </section>
@@ -287,7 +287,7 @@ p2p_node.exe 27180 127.0.0.1:27181 A 2000</pre>
       <p><strong>6. Node chạy lâu dài</strong> — mở <code>start-seed.bat</code> (nghe kết nối, tự lưu chuỗi mỗi 5 giây, tự đồng bộ lại mỗi 20 giây) và <code>start-miner.bat</code> để đào.</p>
       <p><strong>7. Kiểm chứng toàn chuỗi</strong> — <code>aurelia_node.exe audit</code> (bảo toàn cung, trần 10 tỷ, 0 lỗi) và <code>explorer</code> để xem từng đơn vị/giao dịch.</p>
       <p><strong>8. Nhiều địa chỉ từ một ví</strong> — <code>aurelia_node.exe hd 0 3</code> dẫn xuất các tài khoản con (m/44'/…), ví cũ không bị thay đổi.</p>
-      <p class="mut">chưa có ví ứng dụng đồ họa cho người dùng cuối và chưa niêm yết — ví web trong trang này là cách dùng nhanh nhất hiện nay trên trình duyệt.</p>
+      <p class="mut">Ví đồ họa nằm ngay trong trang này: mở ví, nạp file chuỗi để xem số dư và lịch sử, ký giao dịch offline rồi nạp vào node bằng <code>sendraw</code>. AER chưa niêm yết trên sàn nào.</p>
     </section>
 
     <section class="panel" id="verify">
@@ -305,7 +305,7 @@ aurelia_node.exe test</pre>
 <footer>
   <img src="assets/logo.png" alt="" width="44" height="44" style="border-radius:50%;object-fit:cover;vertical-align:middle"> &nbsp;
   AURELIA (AER) — mạng độc lập, mã nguồn mở MIT. Đơn vị nhỏ nhất 10<sup>−8</sup> AER. Nhịp 600 giây/đơn vị, điều chỉnh độ khó mỗi 2.016 đơn vị.<br>
-  Bản lab thử nghiệm — AER chưa có giá trị tiền thật. Không phải lời khuyên tài chính.
+  Phần mềm mã nguồn mở — AER chưa niêm yết, chưa có giá thị trường. Không phải lời khuyên tài chính.
 </footer>
 <div class="toast" id="toast" role="status"></div>
 

@@ -35,5 +35,4 @@ gh repo create aurelia --public --source=. --remote=origin --push
 
 ## Lưu ý trung thực
 
-AER hiện là mạng đang thử nghiệm (lab/testnet): chưa mainnet chính thức, chưa niêm yết,
-chưa có giá trị tiền thật. Đừng gửi tiền thật vào bất kỳ địa chỉ nào tạo từ phần mềm này.
+AER là phần mềm chạy thật nhưng chưa có sàn niêm yết hay giá thị trường; số dư là AER trên chuỗi của chính mạng này, chưa quy đổi sang tiền pháp định. Đừng gửi tiền pháp định vào bất kỳ quy trình nào ngoài phần mềm này.

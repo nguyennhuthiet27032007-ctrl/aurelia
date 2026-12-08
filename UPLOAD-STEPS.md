@@ -37,4 +37,4 @@ Thư mục cần đẩy là: `D:\TINS-10B\release\aurelia\` (107 file, 1.8 MB �
 
 Repo công khai chỉ chứa **mã nguồn + trang web + tài liệu**. Chuỗi demo, ví và khóa node
 của ông nằm ở thư mục khác (`miner-first/`) và **không** nằm trong gói này — an toàn để public.
-AER hiện là bản lab/testnet, chưa có giá trị tiền thật (đã ghi rõ trong README của repo).
+AER là phần mềm chạy thật, chưa có sàn niêm yết hay giá thị trường (đã ghi rõ trong README của repo).
