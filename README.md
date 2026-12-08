@@ -15,7 +15,7 @@ The website and browser wallet live in the separate `aurelia-web` repository.
 
 - **Independent C++ node** (`src/main.cpp`): own genesis (premine 0), emission schedule,
   timestamp-bound difficulty retarget, checkpoints, reorg guard.
-  - Cap: 10,000,000,000 AER. Reward: 100 AER/unit (miner 95% / treasury 5%).
+  - Cap: 10,000,000,000 AER. Reward: 100 AER/unit (miner 100%).
   - Halving every 50,000,000 units (~951 years at 600s/unit); halving chain sums exactly to the 10B cap.
   - Annual issuance fixed by the height schedule (5,259,600 AER/year in epoch 0) regardless
     of miner count — difficulty keeps the ~600s pace.
@@ -38,8 +38,7 @@ The website and browser wallet live in the separate `aurelia-web` repository.
 - P2P verified on localhost (two processes). No public-Internet/NAT evidence yet;
   transport is plain TCP — run on trusted networks/LAN/VPN.
 - Persistence is an auditable append-only text store, not a production database.
-- Treasury credits accumulate in the public `__treasury__` account; the multisig spend
-  predicate for treasury funds is not implemented yet.
+- There is no treasury/protocol cut: 100% of every block reward goes to miners.
 - Chain code has not had an independent third-party audit. AER has no market price.
 
 ## Build & run (Windows, MinGW g++)

@@ -157,12 +157,12 @@ struct Node {
         blocks=nb; balances.clear(); issued=0; checkpoints.clear(); checkpoints[0]=blocks[0].hash;
         for(size_t i=1;i<blocks.size();i++){
             const Block& b=blocks[i];
-            int64_t mp=0,tr=0; split_reward(b.reward_micro,mp,tr);
+            int64_t mp=0; split_reward(b.reward_micro,mp);
             std::vector<int64_t> payouts;
             try{ payouts=split_by_shares(mp,b.shares); }catch(...){ why="bad shares"; return false; }
             if(payouts.size()!=b.share_names.size()){ why="payout mismatch"; return false; }
             for(size_t k=0;k<payouts.size();k++) balances[b.share_names[k]]+=payouts[k];
-            balances["__treasury__"]+=tr; issued+=b.reward_micro;
+            issued+=b.reward_micro;
             if(b.height%1000==0) checkpoints[b.height]=b.hash;
         }
         difficulty=blocks.back().difficulty;
@@ -227,12 +227,12 @@ struct Node {
                 if(std::fabs(b.difficulty-want)>tol){ why="difficulty schedule mismatch at "+std::to_string(b.height); return false; }
             }
             if(b.share_names.size()!=b.shares.size()||b.shares.empty()){ why="payee mismatch"; return false; }
-            int64_t mp=0,tr=0; split_reward(b.reward_micro,mp,tr);
+            int64_t mp=0; split_reward(b.reward_micro,mp);
             std::vector<int64_t> payouts;
             try{ payouts=split_by_shares(mp,b.shares); }catch(...){ why="bad shares"; return false; }
             if(payouts.size()!=b.share_names.size()){ why="payout mismatch"; return false; }
             for(size_t k=0;k<payouts.size();k++) bal[b.share_names[k]]+=payouts[k];
-            bal["__treasury__"]+=tr;
+            
             // embedded txs (opaque csv in p2p blocks; validate if present)
             if(!b.txs_csv.empty()){
                 size_t p=0;
@@ -288,7 +288,7 @@ struct Node {
             double tol=want*1e-9+1e-12;
             if(std::fabs(b.difficulty-want)>tol){ why="difficulty schedule mismatch"; return false; }
         }
-        int64_t mp=0,tr=0; split_reward(b.reward_micro,mp,tr);
+        int64_t mp=0; split_reward(b.reward_micro,mp);
         std::vector<int64_t> payouts;
         try{ payouts = split_by_shares(mp, b.shares); }catch(...){ why="bad shares"; return false; }
         if(b.share_names.size()!=b.shares.size() || payouts.size()!=b.share_names.size()){ why="payee mismatch"; return false; }
@@ -297,7 +297,7 @@ struct Node {
         {
             std::map<std::string,int64_t> bal=balances; std::map<std::string,uint64_t> non=tx_nonces;
             for(size_t k=0;k<payouts.size();k++) bal[b.share_names[k]] += payouts[k];
-            bal["__treasury__"] += tr;
+            
             std::vector<P2PTx> txs;
             if(!b.txs_csv.empty()){
                 size_t p=0;
@@ -390,7 +390,7 @@ struct Node {
         std::vector<int64_t> shares = {100};
         // Single share slot (100%) to the configured BIP39 payout address when
         // set (real wallet), otherwise the miner name. No fictional peer split:
-        // a solo node earns the full 95 AER miner pool per unit it mines.
+        // a solo node earns the full 100 AER reward per unit it mines.
         std::vector<std::string> share_names = { (!payout_address.empty()?payout_address:miner_name) };
         std::uniform_real_distribution<double> U(0.0,1.0);
         for(int i=0;i<n;i++){
@@ -431,10 +431,10 @@ struct Node {
                 b.delta_seconds = secs>0?secs:0.001;
                 b.hashrate_hs = secs>0 ? double(tries)/secs : 0.0;
             }
-            int64_t mp=0,tr=0; split_reward(b.reward_micro,mp,tr);
+            int64_t mp=0; split_reward(b.reward_micro,mp);
             auto payouts=split_by_shares(mp,shares);
             for(size_t k=0;k<share_names.size();k++) balances[share_names[k]]+=payouts[k];
-            balances["__treasury__"]+=tr;
+            
             issued+=b.reward_micro;
             // apply included txs (fees pay winning miner = miner_name label / payout slot0 payee)
             for(auto& t: mempool) apply_p2p_tx(t, balances, tx_nonces, share_names[0]);
@@ -954,7 +954,7 @@ int main(int argc, char** argv){
     auto errs = node.validate();
     std::cout << "[" << nid << "] FINAL height=" << node.tip_height()
               << " issued=" << node.issued/double(MICRO_PER_COIN)
-              << " treasury=" << node.balances["__treasury__"]/double(MICRO_PER_COIN)
+
               << " validate_errors=" << errs.size()
               << " tip=" << node.tip_hash().substr(0,16) << "\n";
     closesocket(ls);

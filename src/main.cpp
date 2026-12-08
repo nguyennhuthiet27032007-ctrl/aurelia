@@ -202,11 +202,10 @@ struct Chain {
                 b.delta_seconds = secs > 0 ? secs : 0.001;
                 b.hashrate_hs = secs > 0 ? double(tries)/secs : 0.0;
             }
-            int64_t miner_pool=0, treasury=0;
-            split_reward(b.reward_micro, miner_pool, treasury);
+            int64_t miner_pool=0;
+            split_reward(b.reward_micro, miner_pool);
             auto payouts = split_by_shares(miner_pool, shares);
             for (size_t k=0;k<names.size();++k) balances[names[k]] += payouts[k];
-            balances["__treasury__"] += treasury;
             issued_micro += b.reward_micro;
             // apply included txs (each was mempool-validated; fees pay the winning miner)
             for(auto& t: b.txs) apply_tx(t, balances, tx_nonces, b.miner);
@@ -261,13 +260,13 @@ struct Chain {
             for(size_t i=1;i<blocks.size();i++){
                 const Block& b=blocks[i];
                 if(b.reward_micro != reward_micro_at_height(b.height)) { errs.push_back("reward schedule mismatch at "+std::to_string(b.height)); continue; }
-                int64_t mp=0,tr=0; split_reward(b.reward_micro, mp, tr);
+                int64_t mp=0; split_reward(b.reward_micro, mp);
                 try{
                     auto payouts = split_by_shares(mp, b.shares);
                     if(payouts.size()!=b.share_names.size()){ errs.push_back("payee count mismatch at "+std::to_string(b.height)); continue; }
                     for(size_t k=0;k<payouts.size();k++) bal[b.share_names[k]] += payouts[k];
                 }catch(...){ errs.push_back("bad shares at "+std::to_string(b.height)); continue; }
-                bal["__treasury__"] += tr; issued += b.reward_micro;
+                issued += b.reward_micro;
                 for(auto& t: b.txs){
                     std::string why;
                     if(!validate_tx(t, bal, non, why)){ errs.push_back("invalid tx at height "+std::to_string(b.height)+": "+why); }
@@ -397,13 +396,12 @@ struct Chain {
         issued_micro=0; checkpoints.clear(); checkpoints[0]=blocks[0].hash;
         for(size_t i=1;i<blocks.size();i++){
             const Block& b = blocks[i];
-            int64_t mp=0,tr=0; split_reward(b.reward_micro, mp, tr);
+            int64_t mp=0; split_reward(b.reward_micro, mp);
             std::vector<int64_t> payouts;
             try{ payouts = split_by_shares(mp, b.shares); }
             catch(...){ why="bad shares at "+std::to_string(b.height); return false; }
             if(payouts.size()!=b.share_names.size()){ why="payout/name count mismatch at "+std::to_string(b.height); return false; }
             for(size_t k=0;k<payouts.size();k++) balances[b.share_names[k]] += payouts[k];
-            balances["__treasury__"] += tr;
             issued_micro += b.reward_micro;
             for(const Tx& t: b.txs){
                 std::string tw;
@@ -421,7 +419,7 @@ static void cmd_info(){
     std::cout << "AURELIA (AER) independent chain - public parameters\n"
               << "  cap_coins        = " << CAP_COIN << "\n"
               << "  premine          = 0 (genesis reward 0)\n"
-              << "  initial_reward   = 100 AER/don-vi (miner 95% / treasury 5%)\n"
+              << "  initial_reward   = 100 AER/don-vi (miner 100%)\n"
               << "  emission_epoch   = " << EMISSION_EPOCH_BLOCKS << " don-vi-phat-hanh (~951 nam)\n"
               << "  target_block     = " << TARGET_SECONDS << "s, retarget every " << RETARGET_BLOCKS << " don-vi\n"
               << "  min_difficulty   = " << MIN_DIFFICULTY << " (lab normalized)\n"
@@ -435,8 +433,9 @@ static int cmd_test(){
     assert(reward_micro_at_height(1)==INITIAL_REWARD_MICRO);
     assert(reward_micro_at_height(EMISSION_EPOCH_BLOCKS)==INITIAL_REWARD_MICRO/2);
     for (int64_t amt : {int64_t(0),int64_t(1),int64_t(3),int64_t(100),INITIAL_REWARD_MICRO}){
-        int64_t m=0,t=0; split_reward(amt,m,t); assert(m+t==amt);
+        int64_t m=0; split_reward(amt,m); assert(m==amt); // 100% to miners
     }
+    assert(total_issued_micro(EMISSION_EPOCH_BLOCKS-1)==INITIAL_REWARD_MICRO*(EMISSION_EPOCH_BLOCKS-1));
     {
         auto out = split_by_shares(500000000LL, {10,10,10,10,10,10,10,10,10,10});
         int64_t s=0; for(auto v:out) s+=v; assert(s==500000000LL);
@@ -600,7 +599,7 @@ static int cmd_demo(int n){
     Chain c(42);
     c.mine(n, {{"alice",50},{"bob",30},{"carol",20}}, 1.0);
     std::cout << "tong_AER_da_phat_hanh=" << c.issued_micro/double(MICRO_PER_COIN) << " AER" << std::endl;
-    std::cout << "treasury_AER=" << c.balances["__treasury__"]/double(MICRO_PER_COIN) << std::endl;
+    std::cout << "miner_AER=" << c.issued_micro/double(MICRO_PER_COIN) << " AER (100%)" << std::endl;
     std::cout << "difficulty=" << c.difficulty << std::endl;
     std::cout << "validate_errors=" << c.validate().size() << std::endl;
     std::cout << "tip=" << c.blocks.back().hash.substr(0,16) << "..." << std::endl;
@@ -696,8 +695,7 @@ static int cmd_minehere(int nblocks){
     std::cout << "Thoi gian dao AER: " << mine_secs << " giay" << std::endl;
     std::cout << "Da dao them phien nay: " << mined_this_session << " don-vi phat hanh" << std::endl;
     std::cout << "Wallet " << w.address << " balance: " << bal_aer << " AER" << std::endl;
-    double treas_aer = c.balances["__treasury__"] / double(MICRO_PER_COIN);
-    std::cout << "Treasury (5%): " << treas_aer << " AER" << std::endl;
+    std::cout << "Miner share: 100% of issued AER" << std::endl;
     std::cout << "Issued total: " << c.issued_micro/double(MICRO_PER_COIN) << " AER, validate_errors=" << c.validate().size() << std::endl;
     // (No demo/self transfers fired here: minehere ONLY mines. Real transfers
     // go through `send` / web-wallet `sendraw`, signed by the owner.)
@@ -706,7 +704,6 @@ static int cmd_minehere(int nblocks){
         st << "wallet=" << w.address << std::endl;
         st << "height=" << (c.blocks.size()-1) << std::endl;
         st << "balance_micro=" << c.balances[w.address] << std::endl;
-        st << "treasury_micro=" << c.balances["__treasury__"] << std::endl;
         st << "issued_micro=" << c.issued_micro << std::endl;
         st << "tip=" << c.blocks.back().hash << std::endl;
     }
@@ -896,11 +893,9 @@ static int cmd_audit(){
     if(!had && c.blocks.size()<=1){ std::cout<<"no chain file yet (genesis only). audit: trivially consistent."<<std::endl; return 0; }
     auto errs = c.validate();
     int64_t supply = c.issued_micro;
-    int64_t treasury=0; auto it=c.balances.find("__treasury__"); if(it!=c.balances.end()) treasury=it->second;
     int64_t bal_sum=0; for(auto& kv:c.balances) bal_sum+=kv.second;
     std::cout << "height=" << (c.blocks.size()-1) << " tip=" << c.blocks.back().hash << std::endl;
-    std::cout << "issued=" << supply/double(MICRO_PER_COIN) << " AER treasury=" << treasury/double(MICRO_PER_COIN)
-              << " AER accounts=" << c.balances.size() << std::endl;
+    std::cout << "issued=" << supply/double(MICRO_PER_COIN) << " AER accounts=" << c.balances.size() << std::endl;
     std::cout << "conservation: sum(balances)==issued -> " << (bal_sum==supply?"OK":"FAIL") << std::endl;
     std::cout << "cap check: issued<=10B -> " << (supply<=CAP_MICRO?"OK":"FAIL") << std::endl;
     std::cout << "validate_errors=" << errs.size() << (errs.empty()?" -- CHAIN VALID":"") << std::endl;
@@ -991,11 +986,9 @@ static int cmd_rpc(const std::string& req){
         std::cout << "{\"result\":" << (c.blocks.size()-1) << "}" << std::endl; return 0;
     }
     if(method=="getinfo"){
-        int64_t tr=0; auto it=c.balances.find(TREASURY_ACCOUNT); if(it!=c.balances.end()) tr=it->second;
         std::cout << "{\"result\":{\"height\":" << (c.blocks.size()-1)
                   << ",\"tip\":\"" << c.blocks.back().hash << "\""
                   << ",\"issued_micro\":" << c.issued_micro
-                  << ",\"treasury_micro\":" << tr
                   << ",\"cap_micro\":" << CAP_MICRO
                   << ",\"premine\":0}}" << std::endl;
         return 0;

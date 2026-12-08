@@ -31,5 +31,5 @@ Mỗi node tự sinh khóa Ed25519 trong `node_key_<id>.txt` khi chạy lần đ
 ## Việc còn phải làm trước mainnet công khai (nói thật)
 
 - Kiểm chứng P2P qua Internet/NAT công cộng (hiện mới kiểm chứng trên localhost).
-- Audit độc lập code chuỗi; treasury multisig; ứng dụng ví đồ họa cho người dùng cuối.
+- Audit độc lập code chuỗi; ứng dụng ví đồ họa cho người dùng cuối.
 - AER chưa có giá trị tiền thật, chưa niêm yết. Xem `mining-guide.md` và thư mục `docs/` của gói nguồn.

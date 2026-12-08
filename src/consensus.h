@@ -36,11 +36,11 @@ inline int64_t reward_micro_at_height(int64_t height) {
     return INITIAL_REWARD_MICRO >> epoch;
 }
 
-// Split reward: treasury 5% (floor), remainder to miner pool.
-inline void split_reward(int64_t reward_micro, int64_t &miner_micro, int64_t &treasury_micro) {
+// Reward split: 100% to the miner pool. There is no treasury/protocol cut:
+// the full block reward is divided among the block's payees by shares.
+inline void split_reward(int64_t reward_micro, int64_t &miner_micro) {
     if (reward_micro < 0) throw std::invalid_argument("reward < 0");
-    treasury_micro = reward_micro * 500 / 10000;
-    miner_micro = reward_micro - treasury_micro;
+    miner_micro = reward_micro;
 }
 
 // Bootstrap retarget: fast-down (revive starving chain), gentle-up.
@@ -62,11 +62,8 @@ inline double bootstrap_retarget(double old_diff, double timespan_seconds,
     return std::max(smoothed, MIN_DIFFICULTY);
 }
 
-// Canonical treasury account. Credits here are spendable ONLY via a future
-// multisig rule (see docs/security-gaps.md); the name itself can receive but
-// has no private key in the node, so validate paths must never let a signed
-// tx debit it without the multisig predicate (enforced in main.cpp).
-static const char* const TREASURY_ACCOUNT = "__treasury__";
+// There is deliberately no treasury account in the consensus rules:
+// 100% of every block reward goes to miners (see split_reward above).
 
 // Pro-rata split by shares with largest-remainder; sum(output) == total exactly.
 inline std::vector<int64_t> split_by_shares(int64_t total_micro,

@@ -32,13 +32,13 @@ aurelia_node.exe audit
 
 ## Emission rules (fixed in `src/consensus.h`, independent of miner count)
 - Total supply: 10,000,000,000 AER. Premine: 0.
-- Epoch-0 reward: 100 AER/block — miners 95 AER, public treasury 5% (5 AER).
-- Annual issuance in epoch 0: exactly 5,259,600 AER (4,996,620 miners + 262,980 treasury)
+- Epoch-0 reward: 100 AER/block — miners receive 100% (100 AER).
+- Annual issuance in epoch 0: exactly 5,259,600 AER (100% to miners)
   whether there is 1 miner or 1 million. More miners only raise difficulty to hold ~600s/block.
 - Reward halves every 50,000,000 blocks (~951 years).
 
 ## Honest notes
 - Verified: real PoW mining + TCP sync between 2 nodes on one machine,
   fork convergence by cumulative work, tx gossip, on-disk persistence.
-- Not yet: public Internet/NAT hardening, multisig treasury, mainnet.
+- Not yet: public Internet/NAT hardening, independent audit, public mainnet operation.
 - Do not send real funds to addresses from this lab build.
