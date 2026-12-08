@@ -1,46 +1,9 @@
-# Build artifacts
-*.exe
-*.o
-*.obj
-*.pdb
-*.ilk
-*.exp
-*.lib
-
-# Runtime data + logs
-output/
-*.log
-chaos-log.txt
-chaos-cpp-log.txt
-
 # Secrets — NEVER commit
-.env
-*.key
-*.pem
-sepolia_wallet.json
-.wallet/
-wallet*.json
-seed*.txt
-*_wallet.json
-
-# Python junk
-__pycache__/
-*.pyc
-
-# OS / editor
-Thumbs.db
-Desktop.ini
-.vscode/
-.idea/
-
-# Miner wallet seed (the wallet IS this file) -- NEVER commit/share
-miner_wallet.txt
-miner_state.txt
-
-# Private runtime secrets (never publish)
 miner_mnemonic.txt
+miner_wallet.txt
 node_key_*.txt
 aurelia_chain*.txt
 aurelia-tx-signed.txt
 aurelia-mnemonic.txt
 *_mnemonic.txt
+*.log
