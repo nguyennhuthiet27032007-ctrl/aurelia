@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AURELIA (AER) — Diễn đàn &amp; Ví | Capped at 10 billion</title>
+<meta name="description" content="AURELIA (AER) — đồng coin độc lập tự đứng: tổng cung 10 tỷ, không premine, phát hành cố định mỗi năm, ví BIP39 chạy ngay trên trình duyệt. Bản lab — chưa có giá trị tiền thật.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<meta property="og:title" content="AURELIA (AER) — Diễn đàn & Ví">
+<meta property="og:description" content="Capped at 10 billion. Mined by everyone, owned by no one. Mạng độc lập, mã nguồn mở, tự kiểm chứng được.">
+<meta property="og:image" content="assets/logo.png">
+<style>
+  :root{ --bg:#0b0e14; --panel:#121826; --panel2:#0f1522; --ink:#e8ecf3; --mut:#9aa7bd; --acc:#e8b64c; --acc2:#b8862b; --line:#22304a; --ok:#3fb97f; --bad:#e05c5c; }
+  *{ box-sizing:border-box } html{ scroll-behavior:smooth }
+  body{ margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif; background:var(--bg); color:var(--ink); line-height:1.65 }
+  a{ color:var(--acc) } code,pre{ font-family:ui-monospace,SFMono-Regular,Consolas,monospace }
+  /* ---------- top bar (forum chrome) ---------- */
+  .topbar{ position:sticky; top:0; z-index:50; background:rgba(11,14,20,.92); backdrop-filter:blur(8px); border-bottom:1px solid var(--line) }
+  .topbar-in{ max-width:1180px; margin:0 auto; padding:10px 18px; display:flex; align-items:center; gap:14px; flex-wrap:wrap }
+  .brand{ display:flex; align-items:center; gap:10px; text-decoration:none; color:var(--ink); font-weight:800; letter-spacing:2px }
+  .brand img{ width:36px; height:36px; border-radius:50%; object-fit:cover }
+  .brand .sym{ color:var(--acc) }
+  nav.main{ display:flex; gap:4px; flex-wrap:wrap; margin-left:auto }
+  nav.main a{ color:var(--mut); text-decoration:none; padding:7px 12px; border-radius:8px; font-size:14px; font-weight:600 }
+  nav.main a:hover, nav.main a.active{ color:var(--ink); background:var(--panel) }
+  nav.main a.cta{ background:var(--acc); color:#2a1e05 }
+  nav.main a.cta:hover{ background:var(--acc2); color:#fff }
+  /* ---------- hero ---------- */
+  .hero{ text-align:center; padding:52px 20px 8px; background:radial-gradient(900px 420px at 50% -120px,#1c2a44,var(--bg)) }
+  .hero img.coin{ width:132px; height:132px; border-radius:50%; object-fit:cover; box-shadow:0 14px 44px rgba(232,182,76,.35) }
+  .hero h1{ margin:14px 0 2px; font-size:42px; letter-spacing:5px } .hero h1 .sym{ color:var(--acc) }
+  .hero .tag{ color:var(--mut); font-size:18px; margin:4px 0 0 }
+  .hero .sub{ color:var(--mut); max-width:760px; margin:10px auto 0; font-size:15px }
+  .stats{ display:flex; justify-content:center; gap:12px; flex-wrap:wrap; margin:22px auto 0; max-width:900px }
+  .stat{ background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 18px; min-width:180px }
+  .stat .v{ font-size:22px; font-weight:800 } .stat .k{ color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:1px }
+  .warn{ max-width:820px; margin:22px auto 0; border:1px solid #8a6d2f; border-radius:12px; padding:12px 16px; background:rgba(232,182,76,.08); font-size:14px }
+  /* ---------- layout: forum board + sidebar ---------- */
+  .wrap{ max-width:1180px; margin:0 auto; padding:26px 18px 60px; display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:22px; align-items:start }
+  @media (max-width:900px){ .wrap{ grid-template-columns:1fr } }
+  .board{ background:var(--panel); border:1px solid var(--line); border-radius:16px; overflow:hidden }
+  .board-h{ padding:16px 20px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:12px; flex-wrap:wrap }
+  .board-h h2{ margin:0; font-size:20px } .board-h .crumb{ color:var(--mut); font-size:13px }
+  .thread{ display:grid; grid-template-columns:64px 1fr auto; gap:14px; padding:16px 20px; border-bottom:1px solid var(--line); cursor:pointer; background:transparent; width:100%; text-align:left; color:var(--ink); font:inherit; border-top:0; border-left:0; border-right:0 }
+  .thread:hover{ background:var(--panel2) }
+  .thread .ic{ width:52px; height:52px; border-radius:14px; background:var(--panel2); border:1px solid var(--line); display:flex; align-items:center; justify-content:center; font-size:20px }
+  .thread h3{ margin:0 0 3px; font-size:16px }
+  .thread p{ margin:0; color:var(--mut); font-size:14px }
+  .thread .meta{ text-align:right; color:var(--mut); font-size:12px; white-space:nowrap }
+  .thread .pin{ color:var(--acc); font-size:11px; font-weight:700; letter-spacing:1px }
+  .detail{ display:none; padding:18px 20px; border-bottom:1px solid var(--line); background:var(--panel2); font-size:15px }
+  .detail.open{ display:block }
+  .detail ul{ margin:8px 0; padding-left:20px } .detail li{ margin:5px 0 }
+  .detail table{ width:100%; border-collapse:collapse; font-size:14px; margin:10px 0 }
+  .detail td,.detail th{ padding:8px 10px; border-bottom:1px solid var(--line); text-align:left }
+  .detail th{ color:var(--mut) }
+  .detail pre{ background:#0a0f1a; border:1px solid var(--line); border-radius:10px; padding:12px; overflow-x:auto; font-size:13px; margin:10px 0 }
+  /* ---------- sidebar panels ---------- */
+  .side{ display:flex; flex-direction:column; gap:16px; position:sticky; top:70px }
+  .panel{ background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:18px }
+  .panel h3{ margin:0 0 10px; font-size:16px; color:var(--acc) }
+  .panel p{ color:var(--mut); font-size:14px; margin:6px 0 }
+  .btn{ display:inline-block; padding:10px 16px; border-radius:10px; background:var(--acc); color:#2a1e05; font-weight:700; border:0; cursor:pointer; font-size:14px; text-decoration:none }
+  .btn:hover{ background:var(--acc2); color:#fff }
+  .btn.ghost{ background:transparent; color:var(--acc); border:1px solid var(--acc) }
+  .btn.block{ display:block; width:100%; text-align:center; margin-top:8px }
+  .btn.danger-ghost{ background:transparent; color:var(--bad); border:1px solid var(--bad) }
+  input[type=text],input[type=number],textarea{ width:100%; background:#0a0f1a; border:1px solid var(--line); border-radius:10px; color:var(--ink); padding:10px 12px; font-size:14px; font-family:inherit }
+  textarea{ resize:vertical; min-height:64px }
+  label{ display:block; color:var(--mut); font-size:13px; margin:10px 0 4px }
+  .addr{ font-family:ui-monospace,Consolas,monospace; font-size:13px; word-break:break-all; background:#0a0f1a; border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin-top:8px }
+  .mnemonic{ font-family:ui-monospace,Consolas,monospace; font-size:14px; background:#0a0f1a; border:1px solid #8a6d2f; border-radius:10px; padding:12px; word-break:break-word; margin-top:8px }
+  .ok{ color:var(--ok); font-weight:600 } .bad{ color:var(--bad); font-weight:600 } .mut{ color:var(--mut) }
+  .kv{ display:flex; justify-content:space-between; font-size:14px; padding:6px 0; border-bottom:1px dashed var(--line) }
+  .kv:last-child{ border-bottom:0 }
+  footer{ border-top:1px solid var(--line); text-align:center; color:var(--mut); font-size:13px; padding:30px 20px 44px }
+  .toast{ position:fixed; left:50%; bottom:22px; transform:translateX(-50%); background:#16202f; color:var(--ink); border:1px solid var(--acc); border-radius:12px; padding:12px 18px; font-size:14px; display:none; z-index:99; max-width:90vw }
+  .toast.show{ display:block }
+</style>
+</head>
+<body>
+<div class="topbar"><div class="topbar-in">
+  <a class="brand" href="#top"><img src="assets/logo.png" alt="AURELIA">AURELIA <span class="sym">(AER)</span></a>
+  <nav class="main" aria-label="Điều hướng chính">
+    <a href="#forum">Diễn đàn</a><a href="#wallet-panel">Ví web</a><a href="#docs-panel">Tài liệu</a><a href="#verify">Tự kiểm chứng</a>
+    <a class="cta" href="https://github.com/" target="_blank" rel="noopener">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero" id="top">
+  <img class="coin" src="assets/logo.png" alt="Đồng xu AURELIA vàng" width="132" height="132">
+  <h1>AURELIA <span class="sym">(AER)</span></h1>
+  <p class="tag">“Capped at 10 billion. Mined by everyone, owned by no one.”</p>
+  <p class="sub">Một đồng coin độc lập tự đứng trên nền C++: genesis riêng, luật riêng, không phụ thuộc Bitcoin/Ethereum/Solana, không máy chủ trung tâm. Trang này là diễn đàn cộng đồng kèm ví web chạy ngay trên trình duyệt và tài liệu hướng dẫn đầy đủ.</p>
+  <div class="stats">
+    <div class="stat"><div class="v">10 tỷ AER</div><div class="k">Tổng cung tối đa</div></div>
+    <div class="stat"><div class="v">0</div><div class="k">Premine · Genesis trả 0</div></div>
+    <div class="stat"><div class="v">5.259.600 AER</div><div class="k">Phát hành tối đa / năm</div></div>
+    <div class="stat"><div class="v">~600 giây</div><div class="k">Nhịp 1 đơn vị phát hành</div></div>
+  </div>
+  <div class="warn">⚠️ <strong>Trạng thái: mạng lab đang thử nghiệm.</strong> AER chưa có giá trị tiền thật, chưa niêm yết. Đừng gửi tiền thật vào bất kỳ địa chỉ nào tạo từ phần mềm này. Mọi thông số đều kiểm chứng được trong mã nguồn mở.</div>
+</header>
+
+<div class="wrap">
+  <!-- ===================== FORUM BOARD ===================== -->
+  <main>
+    <section class="board" id="forum" aria-label="Bảng chủ đề diễn đàn">
+      <div class="board-h"><h2>📋 Bảng chủ đề</h2><span class="crumb">AURELIA home / cộng đồng — bấm vào chủ đề để xem chi tiết</span></div>
+
+      <button class="thread" data-target="t-intro" type="button">
+        <span class="ic">📌</span>
+        <span><span class="pin">GHIM</span><h3>Giới thiệu AURELIA trong 2 phút</h3><p>AER là gì, khác Bitcoin ở đâu, vì sao phát hành kéo dài hàng trăm năm.</p></span>
+        <span class="meta">Chủ đề 1<br>đọc kỹ trước</span>
+      </button>
+      <div class="detail" id="t-intro">
+        <p><strong>AURELIA (AER)</strong> là một blockchain proof-of-work độc lập viết bằng C++ — tự đào, tự kiểm chứng, tự lưu chuỗi, không thuê hạ tầng của mạng nào khác.</p>
+        <ul>
+          <li><strong>Tổng cung 10 tỷ AER</strong>, premine 0, genesis trả 0 — không ai được phát hành trước.</li>
+          <li>Phần thưởng khởi đầu <strong>100 AER/đơn vị phát hành</strong>: thợ đào 95 AER, treasury công khai 5 AER (5%).</li>
+          <li>Giảm nửa thưởng mỗi 50 triệu đơn vị (~951 năm): 100 → 50 → 25… Tổng chuỗi cộng lại đúng 10 tỷ.</li>
+          <li>Phát hành mỗi năm cố định <strong>5.259.600 AER</strong> ở nhịp chuẩn 600 giây/đơn vị — có thêm thợ đào thì độ khó tự tăng để giữ nhịp, <em>không in thêm</em>.</li>
+          <li>Khi ít thợ: độ khó giảm nhanh (tối đa /8 mỗi kỳ) và có sàn, để một máy tính nhà vẫn đào được thay vì mạng chết.</li>
+        </ul>
+        <table>
+          <tr><th>Chủ đề</th><th>Bitcoin (BTC)</th><th>AURELIA (AER)</th></tr>
+          <tr><td>Tổng cung</td><td>21 triệu</td><td>10 tỷ</td></tr>
+          <tr><td>Thời gian phát hành ~99%</td><td>~2140</td><td>Hơn 6.000 năm</td></tr>
+          <tr><td>Sau 1.000 năm</td><td>Đã phát hành gần hết</td><td>~52,6% tổng cung</td></tr>
+          <tr><td>Đào khi mạng vắng</td><td>Chờ retarget 2 tuần</td><td>Bootstrap: giảm nhanh + sàn độ khó</td></tr>
+          <tr><td>Ví khôi phục</td><td>BIP39 (chuẩn chung)</td><td>BIP39 (chuẩn chung, cùng danh sách 2048 từ)</td></tr>
+        </table>
+      </div>
+
+      <button class="thread" data-target="t-wallet" type="button">
+        <span class="ic">👛</span>
+        <span><h3>Ví AER: tạo mới, khôi phục, chuyển tiền</h3><p>24 từ khôi phục là toàn bộ quyền sở hữu. Hướng dẫn từng bước ở cột bên phải →</p></span>
+        <span class="meta">Ví web<br>trong trang này</span>
+      </button>
+      <div class="detail" id="t-wallet">
+        <p>Ví của AURELIA dùng chuẩn <strong>BIP39</strong> giống đa số ví quốc tế: 24 từ tiếng Anh khôi phục toàn bộ ví. Khác nhau ở mạng và cách dẫn xuất khóa:</p>
+        <ul>
+          <li><strong>MetaMask:</strong> chỉ chạy mạng Ethereum/EVM (khóa secp256k1, địa chỉ <code>0x…</code>) — <em>không</em> đăng nhập được AER. Đừng dán cụm từ AER vào MetaMask.</li>
+          <li><strong>Trust Wallet / Phantom / ví quốc tế khác:</strong> hiện chưa tích hợp mạng AER — dán cụm từ vào đó cũng không thấy AER.</li>
+          <li><strong>Ví đúng cho AER:</strong> ví web ngay trong trang này (chạy offline trên trình duyệt, khóa không rời máy) hoặc node C++ (<code>aurelia_node.exe wallet</code>).</li>
+        </ul>
+        <p>Quy tắc an toàn: cụm từ chỉ ghi vào giấy cất kỹ. Bất kỳ ai có 24 từ đó đều chiếm được ví — kể cả trang web này cũng không bao giờ gửi cụm từ đi đâu.</p>
+      </div>
+
+      <button class="thread" data-target="t-mine" type="button">
+        <span class="ic">⛏️</span>
+        <span><h3>Đào AER như thế nào?</h3><p>Một thợ đào một mình nhận 95 AER cho mỗi đơn vị đào được. Nhiều thợ thì chia theo đóng góp thật.</p></span>
+        <span class="meta">Thợ đào<br>95 / 100 AER</span>
+      </button>
+      <div class="detail" id="t-mine">
+        <p>Mỗi đơn vị phát hành thưởng <strong>100 AER</strong>: quỹ thợ <strong>95 AER</strong> + treasury <strong>5 AER</strong>.</p>
+        <ul>
+          <li><strong>1 thợ đào một mình</strong> → thợ đó nhận trọn 95 AER của đơn vị mình đào được.</li>
+          <li><strong>10 thợ ngang sức</strong> → mỗi người kỳ vọng ~9,5 AER/đơn vị; <strong>100 thợ</strong> → ~0,95 AER. Tổng thợ vẫn đúng 95 AER.</li>
+          <li>Độ khó tự điều chỉnh: thêm máy đào → độ khó tăng để giữ nhịp ~600 giây/đơn vị; bớt máy → giảm nhanh để mạng sống tiếp.</li>
+          <li>Máy nhà (CPU thường) đào thử 1 đơn vị ở độ khó khởi điểm mất khoảng 2–3 phút — đó là đào thật (băm SHA-256 tìm nonce), không phải mô phỏng.</li>
+        </ul>
+        <pre>aurelia_node.exe minehere 5      :: đào 5 đơn vị trả vào ví BIP39 của bạn
+aurelia_node.exe wallet            :: xem địa chỉ + số dư ví của bạn</pre>
+      </div>
+
+      <button class="thread" data-target="t-security" type="button">
+        <span class="ic">🛡️</span>
+        <span><h3>Bảo mật &amp; chống tấn công</h3><p>Độ khó gian, phá PoW, sửa sổ cái, replay giao dịch, fork sâu — tất cả đều bị từ chối.</p></span>
+        <span class="meta">Kiểm thử<br>đã chạy thật</span>
+      </button>
+      <div class="detail" id="t-security">
+        <ul>
+          <li><strong>Proof-of-work + lịch độ khó:</strong> mọi node tự tính lại lịch độ khó từ timestamp đã khóa trong hash và kiểm tra hash đạt mục tiêu — khai gian độ khó lên/xuống đều bị phát hiện.</li>
+          <li><strong>Chữ ký Ed25519 qua libsodium</strong> (thư viện đã kiểm toán, constant-time) — sửa số tiền/phí sau khi ký là vô hiệu.</li>
+          <li><strong>Chống replay:</strong> mỗi địa chỉ có nonce riêng tăng dần; gửi lại giao dịch cũ bị chặn.</li>
+          <li><strong>Giới hạn fork:</strong> chọn nhánh theo tổng công việc, reorg tối đa 100 đơn vị, checkpoint mỗi 1.000 đơn vị không bao giờ bị viết lại.</li>
+          <li><strong>Lưu chuỗi nguyên tử:</strong> ghi file tạm rồi đổi tên — mất điện giữa chừng không làm hỏng sổ cái. Khởi động lại là kiểm chứng toàn bộ chuỗi.</li>
+          <li><strong>Ví BIP39</strong> dùng CSPRNG của hệ điều hành (đã vá lỗi nguồn ngẫu nhiên cố định của bản cũ).</li>
+        </ul>
+        <p class="mut">Còn thật thà ghi rõ: code chuỗi vẫn là code tự viết chưa qua audit độc lập; treasury multisig chưa cài; chưa kiểm chứng qua Internet/NAT công cộng. Chi tiết ở mục Tài liệu.</p>
+      </div>
+
+      <button class="thread" data-target="t-verify" type="button">
+        <span class="ic">🔍</span>
+        <span><h3>Tự kiểm chứng trong 2 phút</h3><p>Build lại từ mã nguồn, chạy test suite, tự đào và tự chuyển tiền. Không cần tin ai.</p></span>
+        <span class="meta">Dễ<br>2 phút</span>
+      </button>
+      <div class="detail" id="t-verify">
+        <pre>cd src
+g++ -O2 -std=gnu++14 -pthread -Ilibsodium/include -o aurelia_node.exe main.cpp -Llibsodium -lsodium
+aurelia_node.exe test        :: ALL TESTS PASS
+aurelia_node.exe info        :: in thông số công khai từ consensus.h
+aurelia_node.exe demo 2000   :: đào thử 2.000 đơn vị (mô phỏng độ khó 1)</pre>
+        <pre>aurelia_node.exe wallet      :: ví BIP39 của bạn
+aurelia_node.exe minehere 5  :: đào thật vào ví
+aurelia_node.exe audit       :: kiểm chứng toàn chuỗi + bảo toàn cung
+aurelia_node.exe explorer 5  :: xem các đơn vị gần nhất</pre>
+        <p>Đồng bộ 2 node qua TCP (mỗi node tự kiểm chứng từng đơn vị trước khi nhận):</p>
+        <pre>p2p_node.exe 27181 "" B 0
+p2p_node.exe 27180 127.0.0.1:27181 A 2000</pre>
+      </div>
+
+      <button class="thread" data-target="t-faq" type="button">
+        <span class="ic">❓</span>
+        <span><h3>Hỏi đáp nhanh</h3><p>95 AER là cho 95 thợ hay 1 thợ? Đăng nhập MetaMask được không? AER mua ở đâu?</p></span>
+        <span class="meta">FAQ<br>giải đáp thẳng</span>
+      </button>
+      <div class="detail" id="t-faq">
+        <p><strong>“95 AER là cho 95 thợ hay 1 thợ?”</strong><br>Cho <strong>1 thợ</strong> nếu thợ đó đào một mình. 95 là tổng quỹ thợ của mỗi đơn vị (tổng phát hành 100 AER). Nhiều thợ thì chia 95 AER đó theo đóng góp.</p>
+        <p><strong>“Đăng nhập MetaMask được không?”</strong><br>Không. MetaMask chỉ chạy Ethereum/EVM. AER dùng Ed25519 và blockchain riêng — dùng ví web trong trang này hoặc node C++.</p>
+        <p><strong>“Ví quốc tế nào hỗ trợ AER?”</strong><br>Chưa ví quốc tế nào tích hợp AER (Trust Wallet, Phantom… đều chưa). Muốn có thì dự án phải mainnet rồi đề xuất tích hợp chính thức.</p>
+        <p><strong>“AER mua ở đâu, giá bao nhiêu?”</strong><br>Chưa niêm yết ở đâu cả, chưa có giá thị trường. Đây là mạng lab để kiểm chứng công nghệ — không hứa lợi nhuận.</p>
+        <p><strong>“Mất cụm từ khôi phục thì sao?”</strong><br>Mất vĩnh viễn quyền truy cập ví đó (giống mọi ví BIP39 khác). Hãy ghi 24 từ ra giấy cất kỹ ngay khi tạo ví.</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- ===================== SIDEBAR: WALLET + DOCS ===================== -->
+  <aside class="side">
+    <section class="panel" id="wallet-panel" aria-label="Ví đồ họa AURELIA">
+      <h3>👛 Ví đồ họa AURELIA</h3>
+      <p>Ứng dụng ví chạy ngay trên trình duyệt. Khóa và cụm từ <strong>không bao giờ rời máy</strong> — trang này không gọi mạng, không lưu lên server. Nạp file chuỗi của node (<code>aurelia_chain.txt</code>) để xem số dư đúng từng micro-AER ngay tại đây.</p>
+
+      <div id="dropzone" tabindex="0" role="button" aria-label="Nạp file chuỗi aurelia_chain.txt"
+           style="border:2px dashed var(--line);border-radius:12px;padding:16px;text-align:center;color:var(--mut);cursor:pointer">
+        📂 Kéo-thả hoặc bấm để chọn file <code>aurelia_chain.txt</code><br><span style="font-size:12px">(file chỉ đọc trong trình duyệt của bạn — không tải lên đâu cả)</span>
+        <input type="file" id="chain-file" accept=".txt,text/plain" hidden>
+      </div>
+      <div id="chain-status" class="mut" style="margin-top:8px;font-size:13px">Chưa nạp chuỗi — số dư hiển thị sau khi nạp.</div>
+      <div id="chain-view" hidden>
+        <div class="kv"><span>Chiều cao chuỗi</span><b id="cv-height">—</b></div>
+        <div class="kv"><span>Đã phát hành</span><b id="cv-issued">—</b></div>
+        <div class="kv"><span>Kho bạc công khai (5%)</span><b id="cv-treasury">—</b></div>
+        <div class="kv"><span>Số dư ví của bạn</span><b id="cv-balance" style="color:var(--acc)">—</b></div>
+        <div class="kv"><span>Nonce tiếp theo</span><b id="cv-nonce">—</b></div>
+        <p id="cv-errors" class="bad" style="font-size:13px"></p>
+        <label>Lịch sử ví của bạn:</label>
+        <div id="cv-history" style="font-size:13px;max-height:220px;overflow:auto"></div>
+      </div>
+
+      <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+      <button class="btn block" id="btn-create" type="button">Tạo ví mới</button>
+      <div id="wallet-created" hidden>
+        <label>Địa chỉ ví của bạn (công khai, chia sẻ được):</label>
+        <div class="addr" id="w-addr"></div>
+        <label>🔐 Cụm từ khôi phục 24 từ — ghi ra giấy, cất kỹ. Mất là mất ví:</label>
+        <div class="mnemonic" id="w-mn"></div>
+        <button class="btn ghost block" id="btn-copy-addr" type="button">Sao chép địa chỉ</button>
+        <button class="btn ghost block" id="btn-download" type="button">Tải cụm từ xuống file (giữ bí mật!)</button>
+      </div>
+      <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+      <label for="restore-mn">Khôi phục từ cụm từ 24 từ:</label>
+      <textarea id="restore-mn" placeholder="dán 24 từ vào đây…"></textarea>
+      <button class="btn ghost block" id="btn-restore" type="button">Mở ví từ cụm từ</button>
+      <div id="wallet-opened" hidden>
+        <label>Địa chỉ đã mở:</label>
+        <div class="addr" id="w-open-addr"></div>
+        <p id="w-open-note"></p>
+        <label for="send-to">Gửi tới (địa chỉ AER…):</label>
+        <input type="text" id="send-to" placeholder="AER…">
+        <label for="send-amt">Số AER:</label>
+        <input type="number" id="send-amt" step="0.00000001" min="0" placeholder="1.0">
+        <label for="send-fee">Phí cho thợ đào (AER, mặc định 0.01):</label>
+        <input type="number" id="send-fee" step="0.00000001" min="0" value="0.01">
+        <label for="send-nonce">Nonce tiếp theo (tự điền khi nạp chuỗi; sửa tay nếu cần):</label>
+        <input type="number" id="send-nonce" step="1" min="0" value="0">
+        <button class="btn block" id="btn-sign" type="button">Ký giao dịch (offline)</button>
+        <div id="txt-result" hidden>
+          <label>Giao dịch đã ký — nạp vào node của bạn bằng lệnh <code>sendraw</code>:</label>
+          <div class="addr" id="txt-out" style="font-size:11px"></div>
+          <p id="txt-check" class="ok"></p>
+          <button class="btn ghost block" id="btn-copy-tx" type="button">Sao chép chuỗi đã ký</button>
+          <button class="btn ghost block" id="btn-download-tx" type="button">Tải chuỗi đã ký xuống file</button>
+        </div>
+        <button class="btn danger-ghost block" id="btn-lock" type="button">Khóa ví (xóa khóa khỏi bộ nhớ trang)</button>
+      </div>
+      <p class="mut" id="w-hint">Cách dùng nhanh: mở ví → nạp <code>aurelia_chain.txt</code> để thấy số dư &amp; lịch sử → ký giao dịch → nạp chuỗi đã ký vào node bằng <code>sendraw</code>. Chưa nạp chuỗi thì nonce lấy bằng lệnh <code>aurelia_node.exe nonce</code>.</p>
+    </section>
+
+    <section class="panel" id="docs-panel" aria-label="Tài liệu hướng dẫn">
+      <h3>📚 Tài liệu hướng dẫn đầy đủ</h3>
+      <p><strong>1. Tạo ví</strong> — bấm “Tạo ví mới” ở trên, ghi 24 từ ra giấy. Hoặc bằng node: <code>aurelia_node.exe wallet</code>.</p>
+      <p><strong>2. Khôi phục ví</strong> — dán 24 từ vào ô khôi phục. Địa chỉ đúng sẽ hiện ra; sai cụm từ sẽ bị từ chối.</p>
+      <p><strong>3. Xem số dư</strong> — <code>aurelia_node.exe balance</code> với ví của bạn, hoặc tra địa chỉ bất kỳ: <code>balance &lt;địa chỉ&gt;</code>.</p>
+      <p><strong>4. Đào AER</strong> — <code>aurelia_node.exe minehere 5</code> đào thật vào ví của bạn (1 thợ một mình nhận 95 AER/đơn vị).</p>
+      <p><strong>5. Chuyển tiền</strong> — cách 1 (đơn giản nhất, node tự ký): <code>aurelia_node.exe send &lt;địa chỉ&gt; &lt;số AER&gt; [phí]</code>. Cách 2 (ví web ký offline): xem nonce bằng <code>aurelia_node.exe nonce</code>, ký trong ví web ở trên, rồi nạp vào node bằng <code>aurelia_node.exe sendraw "&lt;chuỗi đã ký&gt;"</code> — node kiểm chứng lại toàn bộ trước khi nhận.</p>
+      <p><strong>6. Node chạy lâu dài</strong> — mở <code>start-seed.bat</code> (nghe kết nối, tự lưu chuỗi mỗi 5 giây, tự đồng bộ lại mỗi 20 giây) và <code>start-miner.bat</code> để đào.</p>
+      <p><strong>7. Kiểm chứng toàn chuỗi</strong> — <code>aurelia_node.exe audit</code> (bảo toàn cung, trần 10 tỷ, 0 lỗi) và <code>explorer</code> để xem từng đơn vị/giao dịch.</p>
+      <p><strong>8. Nhiều địa chỉ từ một ví</strong> — <code>aurelia_node.exe hd 0 3</code> dẫn xuất các tài khoản con (m/44'/…), ví cũ không bị thay đổi.</p>
+      <p class="mut">chưa có ví ứng dụng đồ họa cho người dùng cuối và chưa niêm yết — ví web trong trang này là cách dùng nhanh nhất hiện nay trên trình duyệt.</p>
+    </section>
+
+    <section class="panel" id="verify">
+      <h3>🔍 Tự kiểm chứng</h3>
+      <p>Mọi thông số nằm trong <code>src/consensus.h</code> — trang này và mã nguồn có mâu thuẫn thì tin mã nguồn. Build &amp; chạy test:</p>
+      <pre style="background:#0a0f1a;border:1px solid var(--line);border-radius:10px;padding:10px;font-size:12px;overflow-x:auto">g++ -O2 -std=gnu++14 -pthread ^
+  -Ilibsodium/include -o aurelia_node.exe main.cpp ^
+  -Llibsodium -lsodium
+aurelia_node.exe test</pre>
+      <a class="btn ghost block" href="https://github.com/" target="_blank" rel="noopener">Xem mã nguồn trên GitHub</a>
+    </section>
+  </aside>
+</div>
+
+<footer>
+  <img src="assets/logo.png" alt="" width="44" height="44" style="border-radius:50%;object-fit:cover;vertical-align:middle"> &nbsp;
+  AURELIA (AER) — mạng độc lập, mã nguồn mở MIT. Đơn vị nhỏ nhất 10<sup>−8</sup> AER. Nhịp 600 giây/đơn vị, điều chỉnh độ khó mỗi 2.016 đơn vị.<br>
+  Bản lab thử nghiệm — AER chưa có giá trị tiền thật. Không phải lời khuyên tài chính.
+</footer>
+<div class="toast" id="toast" role="status"></div>
+
+<script type="module">
+import { createWallet, walletFromMnemonic, signTransfer, verifyTransferJson } from "./assets/js/wallet.js";
+import { replayChainText, fmtAer } from "./assets/js/chainview.js";
+const $ = (id)=>document.getElementById(id);
+let current = null;
+let chainState = null; // replay result of the loaded chain file
+function toast(msg){
+  const t=$("toast"); t.textContent=msg; t.classList.add("show");
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"), 4500);
+}
+// forum thread toggles
+document.querySelectorAll(".thread").forEach(btn=>{
+  btn.addEventListener("click", ()=>{
+    const d=document.getElementById(btn.dataset.target);
+    const open=d.classList.contains("open");
+    document.querySelectorAll(".detail.open").forEach(x=>x.classList.remove("open"));
+    if(!open) d.classList.add("open");
+  });
+});
+// open first thread by default
+document.querySelector(".thread")?.click();
+// ---- web wallet (keys stay in this page's memory only) ----
+$("btn-create").addEventListener("click", ()=>{
+  current = createWallet();
+  $("wallet-created").hidden=false;
+  $("w-addr").textContent=current.address;
+  $("w-mn").textContent=current.mnemonic;
+  showOpened("Ví mới đã tạo. Hãy ghi cụm từ ra giấy trước khi làm bất cứ điều gì khác.");
+  toast("Đã tạo ví mới: "+current.address);
+});
+$("btn-copy-addr").addEventListener("click", async ()=>{
+  const a=current?current.address:$("w-addr").textContent;
+  try{ await navigator.clipboard.writeText(a); toast("Đã sao chép địa chỉ ví."); }
+  catch(e){ toast("Không sao chép được tự động — hãy bôi đen địa chỉ để chép tay."); }
+});
+$("btn-restore").addEventListener("click", ()=>{
+  const mn=$("restore-mn").value.trim();
+  const w=walletFromMnemonic(mn);
+  if(!w){ toast("Cụm từ không hợp lệ (sai từ hoặc sai checksum). Kiểm tra lại 24 từ."); return; }
+  current=w;
+  $("wallet-created").hidden=true;
+  showOpened("Đã khôi phục ví từ cụm từ. Địa chỉ: "+w.address);
+  toast("Đã mở ví: "+w.address);
+});
+function showOpened(note){
+  $("wallet-opened").hidden=false;
+  $("w-open-addr").textContent=current.address;
+  $("w-open-note").textContent=note;
+  $("txt-result").hidden=true;
+  refreshChainView();
+}
+// ---- chain file (balance / history / nonce) ----
+function refreshChainView(){
+  if(!chainState) return;
+  $("chain-view").hidden=false;
+  $("cv-height").textContent = chainState.height>=0 ? String(chainState.height) : "—";
+  $("cv-issued").textContent = fmtAer(chainState.issuedMicro) + " AER";
+  $("cv-treasury").textContent = fmtAer(chainState.treasuryMicro) + " AER";
+  const addr = current ? current.address : null;
+  const bal = addr ? (chainState.balances.get(addr) ?? 0n) : null;
+  const non = addr ? (chainState.nonces.get(addr) ?? 0n) : 0n;
+  $("cv-balance").textContent = bal===null ? "— (mở ví để xem)" : fmtAer(bal) + " AER";
+  $("cv-nonce").textContent = String(non);
+  if(addr){
+    const h = chainState.history.get(addr) || [];
+    const box = $("cv-history");
+    box.textContent = "";
+    if(h.length===0){
+      const p=document.createElement("p"); p.className="mut"; p.textContent="Ví này chưa có giao dịch nào trên chuỗi đã nạp.";
+      box.appendChild(p);
+    } else {
+      // newest first, capped for display sanity
+      for(const rec of [...h].reverse().slice(0,200)){
+        const d=document.createElement("div"); d.className="kv";
+        const left=document.createElement("span");
+        const kindLabel = {reward:"⛏ Đào",received:"⬇ Nhận",sent:"⬆ Gửi",fee:"Phí thợ đào",treasury:"Kho bạc"}[rec.kind]||rec.kind;
+        left.textContent = `#${rec.height} ${kindLabel}` + (rec.counterparty ? " · " : "") + (rec.counterparty||"");
+        const right=document.createElement("b");
+        right.textContent = (rec.deltaMicro>=0n?"+":"") + fmtAer(rec.deltaMicro) + " AER → " + fmtAer(rec.balanceAfterMicro);
+        d.appendChild(left); d.appendChild(right); box.appendChild(d);
+      }
+    }
+    // auto-fill the send form nonce from the replayed chain (owner can override)
+    const nn=$("send-nonce"); if(nn) nn.value = String(non);
+  }
+  const errs = chainState.errors || [];
+  $("cv-errors").textContent = errs.length ? "⚠️ Chuỗi KHÔNG hợp lệ — dừng ở: " + errs[0] : "";
+  $("chain-status").textContent = errs.length
+    ? `Nạp xong nhưng chuỗi lỗi (dòng ${chainState.lineCount}) — số liệu chỉ đúng tới khối trước lỗi.`
+    : `Đã kiểm chứng toàn bộ chuỗi tới chiều cao ${chainState.height} (khớp luật node).`;
+}
+function loadChainText(text, name){
+  let r;
+  try{ r = replayChainText(text); }
+  catch(e){ $("chain-status").textContent = "Không đọc được file: " + e.message; return; }
+  chainState = r;
+  $("chain-status").textContent = `Đã nạp "${name||'aurelia_chain.txt'}" (${r.lineCount} dòng)…`;
+  refreshChainView();
+  toast(r.ok ? `Chuỗi hợp lệ tới chiều cao ${r.height}.` : "Chuỗi có lỗi — xem cảnh báo trong ví.");
+}
+{
+  const dz=$("dropzone"), fi=$("chain-file");
+  const pick=()=>fi.click();
+  dz.addEventListener("click", pick);
+  dz.addEventListener("keydown", e=>{ if(e.key==="Enter"||e.key===" "){ e.preventDefault(); pick(); }});
+  fi.addEventListener("change", async ()=>{
+    const f=fi.files && fi.files[0]; if(!f) return;
+    loadChainText(await f.text(), f.name);
+  });
+  ["dragover","dragenter"].forEach(ev=>dz.addEventListener(ev, e=>{ e.preventDefault(); dz.style.borderColor="var(--acc)"; }));
+  ["dragleave","drop"].forEach(ev=>dz.addEventListener(ev, e=>{ e.preventDefault(); dz.style.borderColor="var(--line)"; }));
+  dz.addEventListener("drop", async e=>{
+    const f=e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]; if(!f) return;
+    loadChainText(await f.text(), f.name);
+  });
+}
+function downloadText(filename, text){
+  const blob=new Blob([text], {type:"text/plain"});
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(blob); a.download=filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 1500);
+}
+$("btn-download").addEventListener("click", ()=>{
+  if(!current || !current.mnemonic){ toast("Chưa có ví mới để tải."); return; }
+  downloadText("aurelia-mnemonic.txt", current.mnemonic+"\n");
+  toast("Đã tải cụm từ xuống file. Hãy cất kỹ như khóa — ai có file này là có ví.");
+});
+$("btn-copy-tx").addEventListener("click", async ()=>{
+  try{ await navigator.clipboard.writeText($("txt-out").textContent); toast("Đã sao chép chuỗi đã ký."); }
+  catch(e){ toast("Không sao chép tự động được — bôi đen chuỗi để chép tay."); }
+});
+$("btn-download-tx").addEventListener("click", ()=>{
+  downloadText("aurelia-tx-signed.txt", $("txt-out").textContent+"\n");
+  toast("Đã tải chuỗi đã ký xuống file sendraw.txt — nạp vào node bằng lệnh sendraw.");
+});
+$("btn-sign").addEventListener("click", ()=>{
+  if(!current){ toast("Chưa mở ví."); return; }
+  const to=$("send-to").value.trim();
+  const amtAer=parseFloat($("send-amt").value);
+  const feeAer=parseFloat($("send-fee").value||"0.01");
+  if(!/^AER[1-9A-HJ-NP-Za-km-z]{20,}$/.test(to)){ toast("Địa chỉ nhận không đúng định dạng AER…"); return; }
+  if(!(amtAer>0)){ toast("Số AER phải lớn hơn 0."); return; }
+  if(!(feeAer>=0)){ toast("Phí không được âm."); return; }
+  const amount=Math.round(amtAer*100000000), fee=Math.round(feeAer*100000000);
+  const nonce=parseInt($("send-nonce").value||"0",10);
+  if(!(nonce>=0)){ toast("Nonce không hợp lệ. Lấy nonce bằng lệnh: aurelia_node.exe nonce"); return; }
+  const tx=signTransfer(current, to, amount, fee, nonce);
+  const ok=verifyTransferJson(tx);
+  $("txt-result").hidden=false;
+  $("txt-out").textContent=tx.canonical;
+  $("txt-check").textContent= ok ? "✓ Chữ ký hợp lệ (đã tự kiểm chứng trong trình duyệt). Nạp vào node bằng lệnh: aurelia_node.exe sendraw \"<chuỗi trên>\"" : "✗ Chữ ký KHÔNG hợp lệ — đừng gửi.";
+  $("txt-check").className = ok ? "ok" : "bad";
+  toast(ok ? "Đã ký offline xong. Khóa không rời máy." : "Ký thất bại.");
+});
+$("btn-lock").addEventListener("click", ()=>{
+  current=null;
+  $("wallet-opened").hidden=true;
+  $("restore-mn").value="";
+  toast("Đã khóa ví: khóa riêng đã xóa khỏi bộ nhớ trang này.");
+});
+</script>
+</body>
+</html>
