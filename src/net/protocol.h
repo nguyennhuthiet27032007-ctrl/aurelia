@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "primitives/block.h"
@@ -38,6 +40,15 @@ enum class NetMessageType : uint16_t {
     kAuth2Sig = 15, // signature over the handshake challenge (phase 2)
     kAddr = 16,     // address gossip for peer discovery
     kGetAddr = 17,  // request the peer's known addresses (gossip is query/response, never unsolicited)
+    // Compact block relay (F53, BIP152-style adapted). kCompactBlock carries
+    // the header, the full coinbase and 8-byte short ids for the rest;
+    // kGetBlockTx/kBlockTx fetch only the transactions the receiver lacks.
+    // A compact block is never trusted: the reconstructed block goes
+    // through the full existing validation (header hash + merkle + chainstate).
+    kCompactBlock = 18,
+    kGetCompactBlock = 19,
+    kGetBlockTx = 20,
+    kBlockTx = 21,
 };
 
 struct NetMessage {
@@ -71,5 +82,40 @@ bool decode_hello(const Bytes& payload, HelloPayload& out);
 
 Bytes encode_block_payload(const Block& block);
 bool decode_block_payload(const Bytes& payload, Block& out);
+
+// --- Compact blocks (F53) ---
+// Short id: first 8 bytes of SHA3-512("AUR-CB-SHORTID-v1" || txid).
+std::array<uint8_t, 8> compact_short_id(const Hash256& txid);
+
+struct CompactBlock {
+    BlockHeader header;
+    Transaction coinbase;
+    std::vector<std::array<uint8_t, 8>> short_ids; // for transactions[1..]
+};
+
+// Builds the compact form of a block (requires at least the coinbase tx).
+bool build_compact_block(const Block& block, CompactBlock& out);
+Bytes encode_compact_block_payload(const CompactBlock& cb);
+bool decode_compact_block_payload(const Bytes& payload, CompactBlock& out, std::string& err);
+
+// Reconstructs as much of the block as `available` covers. filled[i] holds
+// transaction i when known (filled[0] is always the coinbase); missing
+// collects the indices that must be requested via kGetBlockTx. A short id
+// occurring twice in the compact block, or colliding between two available
+// transactions, is treated as missing for every affected position (safe
+// ambiguity handling; the request-by-index path then resolves it).
+bool reconstruct_compact_block(const CompactBlock& cb, const std::vector<Transaction>& available,
+                               std::vector<std::optional<Transaction>>& filled,
+                               std::vector<uint32_t>& missing);
+
+// Assembles the final block once every filled[i] is present.
+bool assemble_compact_block(const CompactBlock& cb, std::vector<Transaction> txs, Block& out);
+
+// kGetBlockTx request/response payloads.
+Bytes encode_blocktx_request(uint64_t height, const std::vector<uint32_t>& indices);
+bool decode_blocktx_request(const Bytes& payload, uint64_t& height, std::vector<uint32_t>& indices,
+                            std::string& err);
+Bytes encode_blocktx_response(const std::vector<Transaction>& txs);
+bool decode_blocktx_response(const Bytes& payload, std::vector<Transaction>& txs, std::string& err);
 
 } // namespace aurelia
