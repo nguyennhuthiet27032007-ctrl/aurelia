@@ -77,6 +77,44 @@ std::vector<uint64_t> ChainState::timestamps_to(const Hash512& block_hash) const
     return out;
 }
 
+void ChainState::disconnect_entry(const Entry& entry, CoinsView& view) {
+    for (const auto& tx : entry.block.transactions) {
+        const Hash256 txid = tx.txid();
+        for (size_t i = 0; i < tx.outputs.size(); ++i) {
+            view.spend(OutPoint{txid, static_cast<uint32_t>(i)});
+        }
+    }
+    for (const auto& [op, coin] : entry.spent) {
+        view.add(op, coin);
+    }
+}
+
+
+bool ChainState::rollback_to_hash(const Hash512& target) {
+    if (!initialized_) return false;
+    if (target == tip_hash_) return true;
+    // Collect first, mutate only once the target is confirmed on the tip
+    // chain, so a failed rollback leaves state untouched.
+    std::vector<const Entry*> to_disconnect;
+    const Entry* cur = &index_.at(tip_hash_);
+    while (cur && cur->block.header.hash() != target) {
+        to_disconnect.push_back(cur);
+        if (cur->parent == zero_hash512()) return false;
+        const auto it = index_.find(cur->parent);
+        if (it == index_.end()) return false;
+        cur = &it->second;
+    }
+    if (!cur) return false;
+    for (const Entry* e : to_disconnect) disconnect_entry(*e, tip_utxo_);
+    tip_hash_ = target;
+    return true;
+}
+
+bool ChainState::forget_block(const Hash512& hash) {
+    if (hash == tip_hash_) return false;
+    return index_.erase(hash) > 0;
+}
+
 uint64_t ChainState::median_time_past_for(const Hash512& parent_hash) const {
     // median_time_past only consumes the last mtp_blocks timestamps, so walk
     // at most that many ancestors instead of the whole chain (which made
@@ -120,6 +158,28 @@ bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_bloc
     return true;
 }
 
+namespace {
+
+void apply_block_unchecked_impl(const Block& blk, uint32_t hgt, CoinsView& view) {
+    for (size_t tx_i = 0; tx_i < blk.transactions.size(); ++tx_i) {
+        const Transaction& tx = blk.transactions[tx_i];
+        const Hash256 txid = tx.txid();
+        if (tx_i > 0) {
+            for (const auto& in : tx.inputs) view.spend(in.previous);
+        }
+        for (size_t i = 0; i < tx.outputs.size(); ++i) {
+            Coin coin;
+            coin.value = tx.outputs[i].value;
+            coin.locking_script = tx.outputs[i].locking_script;
+            coin.height = hgt;
+            coin.coinbase = tx_i == 0;
+            view.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+        }
+    }
+}
+
+} // namespace
+
 bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err,
                               std::vector<std::pair<OutPoint, Coin>>* spent_out) {
     if (!initialized_) {
@@ -154,32 +214,10 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     // active tip state is only replaced when the new block wins; otherwise
     // the original branch is reconnected exactly (restore_tip).
     auto apply_block_unchecked = [](const Block& blk, uint32_t hgt, CoinsView& view) {
-        for (size_t tx_i = 0; tx_i < blk.transactions.size(); ++tx_i) {
-            const Transaction& tx = blk.transactions[tx_i];
-            const Hash256 txid = tx.txid();
-            if (tx_i > 0) {
-                for (const auto& in : tx.inputs) view.spend(in.previous);
-            }
-            for (size_t i = 0; i < tx.outputs.size(); ++i) {
-                Coin coin;
-                coin.value = tx.outputs[i].value;
-                coin.locking_script = tx.outputs[i].locking_script;
-                coin.height = hgt;
-                coin.coinbase = tx_i == 0;
-                view.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
-            }
-        }
+        apply_block_unchecked_impl(blk, hgt, view);
     };
     auto disconnect_block = [](const Entry& entry, CoinsView& view) {
-        for (const auto& tx : entry.block.transactions) {
-            const Hash256 txid = tx.txid();
-            for (size_t i = 0; i < tx.outputs.size(); ++i) {
-                view.spend(OutPoint{txid, static_cast<uint32_t>(i)});
-            }
-        }
-        for (const auto& [op, coin] : entry.spent) {
-            view.add(op, coin);
-        }
+        disconnect_entry(entry, view);
     };
 
     // Fast path (F54): block extends the current tip. Validation runs over

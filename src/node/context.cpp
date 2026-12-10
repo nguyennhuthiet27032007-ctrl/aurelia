@@ -327,6 +327,18 @@ bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::st
                 canonical_updates.emplace_back(blk_h, storage_.block_count());
             }
             if (!storage_.append_block_with_undo(blk, blk_spent, err, canonical_updates)) {
+                // Persist failure after in-memory acceptance (F58): roll the
+                // in-memory chain back to the pre-call tip and forget the
+                // accepted entries, so RAM never reports a tip the disk
+                // rejected. Blocks persisted earlier in this same call stay
+                // in storage and are replayed on restart; forgetting their
+                // index entries here is still correct because restart
+                // rebuilds the index from storage. Mempool removals from
+                // accept_block are not restored (relay will re-fetch).
+                (void)chain_.rollback_to_hash(tip_before);
+                for (auto rit = accepted.rbegin(); rit != accepted.rend(); ++rit) {
+                    (void)chain_.forget_block(rit->first.header.hash());
+                }
                 return false;
             }
         }

@@ -42,6 +42,15 @@ public:
     const Block* ancestor_at_height(uint32_t height) const;
     size_t block_count() const { return index_.size(); }
 
+    // Disconnects the active tip back to `target`, which must be an ancestor
+    // of the current tip (inclusive). Uses the same per-entry undo records
+    // as reorganization disconnects. Returns false (state unchanged) when
+    // target is not on the tip chain. Index entries are retained.
+    bool rollback_to_hash(const Hash512& target);
+    // Removes a non-tip index entry. Callers must forget children before
+    // parents. Returns false for the tip or unknown hashes.
+    bool forget_block(const Hash512& hash);
+
 private:
     struct Entry {
         Block block;
@@ -54,6 +63,7 @@ private:
         std::vector<std::pair<OutPoint, Coin>> spent;
     };
 
+    static void disconnect_entry(const Entry& entry, CoinsView& view);
     std::vector<uint64_t> timestamps_to(const Hash512& block_hash) const;
     uint64_t median_time_past_for(const Hash512& parent_hash) const;
 
