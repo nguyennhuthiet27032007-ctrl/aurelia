@@ -1,0 +1,54 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+#include "util/bytes.h"
+
+namespace aurelia {
+
+using Target = std::array<uint8_t, 64>; // big-endian 512-bit PoW target
+
+inline Target max_target() {
+    Target t{};
+    t.fill(0xff);
+    return t;
+}
+
+inline bool target_is_zero(const Target& t) { return t == Target{}; }
+
+// memcmp order equals numeric order for fixed-width big-endian targets.
+inline int compare_target_hash(const Hash512& hash, const Target& target) {
+    return std::memcmp(hash.data(), target.data(), target.size());
+}
+inline bool hash_meets_target(const Hash512& hash, const Target& target) {
+    return compare_target_hash(hash, target) <= 0;
+}
+
+struct ConsensusParams {
+    uint32_t chain_id = 1;
+    uint64_t total_supply_units = 5000000000000000ULL; // 50,000,000 AUR * 1e8
+    uint64_t emission_blocks = 52596000ULL;
+    uint64_t block_interval_seconds = 600;
+    uint32_t difficulty_interval_blocks = 2016;
+    uint32_t mtp_blocks = 11;
+    uint64_t max_future_block_time_seconds = 2 * 60 * 60;
+    uint32_t coinbase_maturity_blocks = 100;
+    Target pow_limit{};
+    Target initial_target{};
+    Target min_target{}; // zero means "no extra floor beyond pow_limit"
+    bool allow_legacy_signatures = false;
+    size_t max_block_weight = 4 * 1024 * 1024;
+    size_t max_tx_size = 1 << 20;
+};
+
+const ConsensusParams& mainnet_params();
+const ConsensusParams& regtest_params();
+const ConsensusParams& select_params(uint32_t chain_id);
+
+Target target_from_hex(const std::string& hex);
+std::string target_to_hex(const Target& target);
+
+} // namespace aurelia

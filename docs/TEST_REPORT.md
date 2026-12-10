@@ -1,0 +1,260 @@
+# TEST_REPORT.md — Báo cáo kiểm thử Aurelia
+
+Chỉ ghi kết quả đã thực sự chạy. Không đánh dấu DONE khi chưa có bằng chứng.
+
+## Lần chạy gần nhất (đợt F20–F21)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build `cmake --build --preset debug` | PASS (exit 0) | Toolchain: clang++ llvm-mingw + ninja + cmake qua PATH cục bộ; TMPDIR đặt trên D: do ổ C: đầy |
+| Unit test `build/cmake-debug/test/aurelia_test.exe` (chạy từ thư mục gốc repo) | **checks=1657 failures=0, ALL TESTS PASS** | Cần `libsodium.dll` cạnh test exe (đã copy). Chạy qua ctest fail CWD với path tương đối `build/...` trong test — chạy trực tiếp từ repo root |
+| RPC smoke: không đặt `AURELIA_RPC_TOKEN` | HTTP 200 | Hành vi legacy cho regtest cục bộ |
+| RPC smoke: đặt token, không gửi header | HTTP 401 | `{"error":"unauthorized"}` |
+| RPC smoke: đặt token, token sai | HTTP 401 | |
+| RPC smoke: đặt token, đúng `Bearer secret123` | HTTP 200 | |
+| RPC rate-limit smoke: 600 request song song vào `/info` | **395×200, 205×429 trong 14s** | Khớp burst 120 + refill 20/s; peer bucket dùng chung khi không có IP (fallback) |
+| DB versioning | Covered gián tiếp | Unit test storage mở lại DB đã có version=1 (reopen paths); legacy-DB upgrade chỉ kiểm chứng qua code path, chưa có test fixture DB cũ riêng |
+
+## Kết quả đã ghi nhận trước đó (không chạy lại trong lần này)
+
+- Fuzz deserialize smoke 200.000 vòng: **chạy lại ở đợt F28/F29 — PASS**
+  (`fuzz iterations=200000 done`, exit 0; compile với `TMPDIR` trên D: vì ổ
+  C: đã đầy, link trực tiếp với `libaurelia_core.a` hiện tại). Coverage-guided
+  fuzzing (libFuzzer/AFL) vẫn chưa chạy — xem mục còn thiếu.
+- ASan/UBSan run (preset `windows-clang-sanitize`, chạy lại ở đợt hiện tại):
+  **1676 checks / 0 failures, exit 0** — không có báo cáo sanitizer
+  (chạy với `ASAN_OPTIONS=detect_leaks=0` vì leak checker của MinGW ASan
+  không đáng tin cậy trên Windows; memory errors/UB đều được kiểm tra).
+
+## Chưa kiểm thử / còn thiếu
+
+- Storage crash thật (kill -9 giữa chừng append) — hiện chỉ kiểm chứng reopen.
+- P2P đa tiến trình, partition/eclipse, malicious-peer scenario tests.
+- TSan cho phần mạng/mining threads.
+- RPC TLS (chưa triển khai) nên chưa có kiểm thử TLS.
+- Independent audit (ngoài phạm vi tự kiểm thử).
+
+## Lần chạy kiểm chứng T18 (TLS + auth + rate-limit/ban)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build `cmake --build --preset debug` | PASS (exit 0) | |
+| Unit test (gồm `test_rpc_plain_refused`) | **checks=1676 failures=0** | Từ chối plaintext khi không có cert và không có `AURELIA_RPC_ALLOW_PLAIN=1` |
+| TLS + token: không gửi Authorization | HTTP 401 | Server dùng self-signed cert sinh bằng openssl, `CN=localhost` |
+| TLS + token đúng | HTTP 200 | |
+| Plain HTTP probe vào cổng TLS | Kết nối bị drop (curl 000), server vẫn sống | Handshake fail chỉ drop kết nối đó, request HTTPS ngay sau vẫn 200 |
+| Burst 300 request song song vào `/tx/<64 số 0>` (heavy) | **71×404 + 229×429** | Bucket heavy burst 60/refill 5/s |
+| Request `/info` ngay sau burst | `{"error":"ip temporarily banned"}` | ≥50 vi phạm trong cửa sổ kích hoạt ban 60s ở tầng IP |
+| RPC không có cert, không ALLOW_PLAIN (smoke ngoài unit test) | Server thoát với lỗi "refusing plaintext RPC" | Đã thấy trong log smoke lần đầu cert chưa sinh |
+
+## Lần chạy kiểm chứng F27 (peer book + periodic seed sync, testnet cục bộ 3 node)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | PASS, **1676 checks / 0 failures** | |
+| Node A serve (18571), node B serve (18572) với `AURELIA_SEED_PEERS=127.0.0.1:18571` | Khởi động OK | B sync ngay lúc start (height 0) |
+| Push 5 block vào A | PASS | Pusher đào trên chain riêng rồi gửi sang A |
+| Đợi 18s (B re-sync định kỳ 15s) rồi `sync` từ B vào storage tươi | **height=5, exit 0** | B đã tự hội tụ mà không cần lệnh sync thủ công thêm |
+| Peer book của B (`.tmp/tnB.peers`) | Chứa `127.0.0.1:18571` | Seed sync thành công được persist cho lần restart sau |
+
+## Lần chạy kiểm chứng F28/F29 (tx index + graceful shutdown + fuzz)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build `cmake --build --preset debug` | PASS (exit 0) | |
+| Unit test | **checks=1679 failures=0** | Gồm test `find_transaction` qua tx index (height=1, txid khớp) |
+| Fuzz deserialize standalone 200.000 vòng | **PASS** (`fuzz iterations=200000 done`, exit 0) | Compile lại từ `libaurelia_core.a` hiện tại; cần `TMPDIR` trên D: |
+
+## Lần chạy kiểm chứng F35/F36 (P2P TLS + downgrade binding + snapshot v2)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test (chạy 2 lần liên tiếp) | **1703 checks / 0 failures ×2** | Lần đầu sau retry-fix vẫn dính flake file-lock ở trust test một lần; thêm retry khi mở append giúp hai lần chạy liên tiếp đều xanh |
+| Mesh TLS 3 node (A serve TLS, B serve TLS + seed A bằng pin, push bằng pin, C sync bằng pin từ B) | **height=5, exit 0** | AUTH2 chạy bên trong TLS ở mọi chặng |
+| Pin sai (64 số 0) | **Exit 1**: `tls: server certificate pin mismatch` | Từ chối đúng thiết kế |
+| Plain HTTP probe vào cổng P2P TLS | Kết nối bị drop, server vẫn sống | Handshake fail chỉ drop kết nối đó |
+| Snapshot bench: 20.000 UTXO tổng hợp | stored 6.294B vs thô 22.249B (**ratio 0.283**), load ~1.48ms | Dữ liệu tổng hợp (script lặp) — ratio lạc quan hơn UTXO thật |
+
+## Lần chạy kiểm chứng F37 (TLS autoprovision + pin-TOFU + canonical index + snapshot v2)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test (chạy 2 lần liên tiếp) | **1717 checks / 0 failures ×2** | Gồm canonical height lookup + prune không đọc được body đã prune + snapshot tamper bị checksum từ chối; trust append thêm retry chống file-lock Windows |
+| Serve A với `AURELIA_P2P_TLS_AUTOPROVISION=1` (chưa có cert) | Log `P2P TLS: self-signed certificate provisioned (regtest/dev)` + `P2P transport: TLS enabled` | Tự sinh cert/key tại đường dẫn cấu hình |
+| B serve seed=A với `AURELIA_P2P_TLS_PIN_FILE` (chưa biết pin) | Dial TLS thành công, học pin vào file | Pin file chứa `127.0.0.1 a99fe0ae…` |
+| Push 5 block bằng pin-file client, B re-sync định kỳ qua TLS | Hội tụ height=5 | AUTH2 chạy bên trong TLS mọi chặng |
+| Sync từ B (plain) và từ A (pin file) vào storage tươi | **Cùng height=5, cùng tip** | `syncB_exit=0`, `syncA_exit=0` |
+| Snapshot bench với locking script thực tế hơn (commitment bán ngẫu nhiên) | stored 7.073B vs thô 22.249B (**ratio 0.318**), load ~1.53ms | SK LZSS tự chứa, không còn phụ thuộc zlib ngoài |
+| Python consensus vectors (mô phỏng hashrate shock/timestamp) | **PASS** | Kèm ở `test/consensus_vectors.py` |
+
+## Lần chạy kiểm chứng F43 (discovery loop, snapshot verify, attack 25 node)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test (chạy 2 lần liên tiếp ở các đợt trước đều xanh sau retry-fix) | **2006 checks / 0 failures** | Gồm vòng verify snapshot: seed từ snapshot rồi replay đối chiếu tip + UTXO trong `test_storage` |
+| `python test/attack_simulation.py <bin> .tmp/attack_report25.json 25 star` | **PASS cả 4 kịch bản, exit 0** | 25 serve node thật qua seed trực tiếp tới A: mesh hội tụ tip `aac42d56…` ở height 5, partition node giữa → heal hội tụ cùng tip `4a9c9082…` ở height 8, garbage+flood tại A — sync sau đó vẫn đúng tip, strict client chưa pin bị từ chối. Disk/node trong báo cáo JSON: 3.350–5.800 bytes ở quy mô 8 block |
+| Ghi chú quy mô | Topology star hội tụ nhanh nhờ một hop; topology chuỗi 10 node đã PASS ở đợt F42 | Chưa chạy 50/100 node trên máy này |
+
+## Lần chạy kiểm chứng F38 + integration funded đầy đủ
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **1726 checks / 0 failures** | Gồm canonical height lookup sau fork, prune không đọc body cũ, snapshot tamper/truncate/sai-version/sai-compression đều bị từ chối, legacy v1 snapshot load được |
+| `bash test/integration_smoke.sh build/cmake-debug/src/aurelia.exe` | **PASS, exit 0** | Alice sync branch của A → mine 102 → gửi 1000 cho Bob → tạm serve chain của alice (D) để A hard-restart seed từ D và đồng bộ tới 106 → push 107–109 đua với fork pusher mới → kill/restart B → malicious probe tại A; cả ba observer đạt **height=109 cùng tip**, balance của Bob trên storage của C đúng **1000** |
+
+## Lần chạy kiểm chứng F40 (snapshot hardening + explorer address)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **1877 checks / 0 failures** | Gồm duplicate-tx-trong-block + mempool conflict trong `test_consensus_edges`; lần chạy đầu fail 1 check do chính sanity mới bắt height index nhân tạo 9 vượt stored count=4 trong fixture legacy — đã sửa fixture về height hợp lệ 3 |
+| Explorer address JSON `GET /address/<bob>` trên storage đã sync | `balance:1000, utxos:1, alg:1` | Khớp số dư ví của Bob ở integration smoke |
+| Explorer address HTML `/explorer/address/<bob>` | HTTP **200** | Trang liệt kê UTXO + balance |
+
+## Lần chạy kiểm chứng F42 (gossip v3 + attack simulation 10 node)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **2003 checks / 0 failures** | Gồm canonical height sau fork, snapshot tamper/truncate/version/compression, legacy v1 load |
+| `python test/attack_simulation.py <bin> .tmp/attack_report10.json 10` | **PASS cả 4 kịch bản, exit 0** | 10 serve node chuỗi seed: mesh hội tụ tip `aac42d56…` ở cả hai đầu; kill node giữa (partition) → extend A thêm 3 block → restart heal hội tụ cùng tip `4a9c9082…`; garbage+flood tại A — sync sau đó vẫn đúng tip; strict client chưa pin bị từ chối |
+| Disk usage theo node (báo cáo JSON) | 3.350–5.800 bytes/node ở quy mô regtest này (8 block) | Số liệu thật từ thư mục storage của từng node, không phải ước lượng |
+
+## Lần chạy kiểm chứng F42 (parallel mining, mempool expiry, orphan pool, attack simulation)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **2003 checks / 0 failures** | Gồm `test_mempool_expiry` (purge hết hạn gỡ xung đột) và `test_orphan_block` (child đến trước, parent đến sau thì orphan tự connect) |
+| `python test/attack_simulation.py` (5 serve node thật, topology chuỗi A←B←C←D←E) | **PASS cả 4 kịch bản**, báo cáo `.tmp/attack_report.json` | mesh5 hội tụ cùng tip; partition (kill C) → extend A → heal C hội tụ cùng tip; garbage+flood tại A — node sống, sync sau đó đúng tip; strict client chưa pin bị từ chối (`peer identity not trusted`) |
+| Parallel mining | Bao phủ bởi toàn bộ unit test đào block hiện có (đều PASS) | Không đổi ngữ nghĩa nghiệm: tổng lượt thử toàn cục vẫn ≤ `max_tries` nhờ atomic chunking |
+
+## Lần chạy kiểm chứng F41 (dial lifecycle + address index/history + stats)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **1880 checks / 0 failures** | Gồm history theo locking script (3 coinbase, height 1 và 3) trong `test_storage` |
+| `aurelia.exe stats .tmp/wf_chain` | height=106, issued=20153603349, utxos=107, sampled=107, timespan=63600s, rate hex=0 | Rate=0 ở regtest vì work/block=1 và cửa sổ dài — ước lượng trung thực theo công thức work/time, không phải số bịa |
+| `GET /address/<bob>` trên storage đã sync | `balance:1000, utxos:1, txs:[{height:106, txid khớp giao dịch đã gửi}]` | Address index mới hoạt động trên DB cũ đã có từ trước khi index xuất hiện? Không — storage wf_chain được tạo trước address index, fallback scan đã trả đúng kết quả |
+| Ghi chú thiết kế phát hiện qua smoke | Pusher chỉ gửi block mới đào, không gửi lại lịch sử | Luồng đúng để đưa chain funded vào mạng: sync node nhận về chain đó trước (qua serve tạm trên chính storage), rồi mới push block mới |
+
+## Lần chạy kiểm chứng F39 (consensus edges + dial lifecycle)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **1873 checks / 0 failures** | Gồm `test_consensus_edges` mới: BigUInt underflow/div-zero ném exception, PoW biên `hash==target`, future timestamp bị từ chối, target tí hon bị từ chối, supply ở height cực trị, median even-window = upper median, double-spend cùng block bị từ chối trong khi tx đơn lẻ vẫn valid |
+| Regression smoke AUTH2 2 node (serve+push+sync, không TLS env) | **height=3, exit 0** | Đường machine-to-machine không đổi sau khi thêm dial failure cap |
+
+## Lần chạy kiểm chứng F38 + integration tự động (`test/integration_smoke.sh`)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | **1726 checks / 0 failures** | Gồm canonical height lookup, prune không đọc body cũ, legacy v1 snapshot load |
+| `bash test/integration_smoke.sh build/cmake-debug/src/aurelia.exe` | **PASS, exit 0** | 3 node: A seedless, B seed=A, C seed=B; 2 pusher song song tạo fork race tại A; kill/restart B (partition/heal); malicious probe (garbage + frame cụt + 80 kết nối giữ) — server sống, observer sync từ A/B/C đều **height=3 cùng tip** |
+| Snapshot bench (dữ liệu thực tế hơn) | ratio **0.318**, load ~1.53ms | Locking script commitment bán ngẫu nhiên thay vì lặp byte |
+| Linux CI | **Đã chuẩn bị, chưa chạy** | Workflow gồm integration step; chưa có bằng chứng chạy trên GitHub (EXTERNAL) |
+
+## Lần chạy kiểm chứng phạm vi + reproducible build (F34)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Rà soát phạm vi trên toàn bộ `src/` | Không có implementation ngoài phạm vi | Chỉ false-positive theo tên biến (`index`, `uint`); không xóa code core nào |
+| Cắt hạng mục ngoài phạm vi khỏi roadmap/tài liệu | Xong | GUI/mobile/hardware wallet, mining pool, light client, payment channels, atomic swaps, multisig, smart contract, DeFi/sàn — đã gỡ khỏi `BAN_KE_HOACH.md`, `doc/MINING.md`, `docs/PROJECT_PLAN.md` |
+| Hai clean build release (preset + thư mục sạch `build/r2`, `SOURCE_DATE_EPOCH=1735689600`) | **SHA256 trùng khớp tuyệt đối**: `b3f3816ebca3f83d0cbb703212292127b1520e873a245da664bf7d769599fb35` | Cùng máy/toolchain; chưa kiểm chứng khác máy |
+| Benchmark release lib | retarget ~48.5µs/op; header hash ~1.52µs/op (~0.658 MH/s) | Đo trên thư viện release hiện tại |
+| Wallet tích hợp: `wallet new` ×2, `mine 105`, `wallet send 1000`, `wallet balance` hai phía | **PASS** | Bob spendable = 1000, đúng số tiền gửi; alice còn 1.330.898.586 (7 UTXO mature) |
+| Release script + `sha256sum -c` | PASS, **unsigned** | Chưa có GPG signing key (EXTERNAL) |
+
+## Lần chạy kiểm chứng tích hợp đa node (fork race + partition/heal) và CI
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| 3 serve nodes (A seedless, B seed=A, C seed=B), AUTH2 tofu mặc định | Khởi động + handshake OK | Identity file riêng từng node qua env |
+| 2 pusher song song cùng push 3 block lên A (fork race tại genesis) | A chọn một nhánh height=3 | Block nhánh thua được lưu side-branch, không crash |
+| Observer sync từ A / từ C / từ B sau heal | **Cùng tip `0b1a166f…`, height=3** | Ba điểm quan sát nhất quán sau fork |
+| Partition: kill B, restart B cùng storage+identity | B tự re-sync qua seed định kỳ, đạt cùng tip | Heal sau partition cục bộ |
+| Rà soát log leakage (grep cerr/cout/printf với secret/password) | **Không có match** | Private key không xuất hiện trong log qua các đường này |
+| CI workflow `.github/workflows/ci.yml` | Đã chuẩn bị, **chưa chạy trên GitHub** | EXTERNAL: môi trường này không có quyền/máy Linux |
+
+## Lần chạy kiểm chứng F30/F31 (AUTH2 + gossip mesh)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test (gồm `test_peer_auth_helpers`) | PASS, **1694 checks / 0 failures** | Identity load-or-create ổn định, trust tofu học pin, strict từ chối key lạ |
+| Mesh tofu 3 node: A ←push— P, B seed=A tự hội tụ sau ~18s, C seed=B | **PASS** | Mỗi node có ML-DSA-65 identity riêng; handshake AUTH2 hai chiều |
+| Gossip propagation: peer book của C | Chứa `127.0.0.1:18571` (A) và `127.0.0.1:18572` (B) | C học A qua `kGetAddr` từ B dù seed ban đầu chỉ có B |
+| `sync` từ C vào storage tươi | **height=5, exit 0** | |
+| Strict mode chưa pin key của A | **Exit 1**: `peer identity not trusted (strict mode; pin missing from trust file)` | Từ chối đúng thiết kế |
+| Regression legacy (không env auth): serve+push+sync | **height=3, exit 0** | Đường PSK/plain cũ không đổi hành vi khi mode off (thời điểm F30/F31; PSK đã bị loại bỏ ở F32, xem mục dưới) |
+
+## Lần chạy kiểm chứng F32/F33 (PSK removal, per-IP cap, auto-prune, explorer, consensus vectors, crash/adversarial smokes, release)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Build + unit test | PASS, **1702 checks / 0 failures** | Gồm 8 difficulty vectors mới suy ra độc lập từ công thức AUR-DIFF-1 |
+| Benchmark (debug build, `.tmp/bench.cpp`) | retarget ~749µs/op; header hash ~9.0µs/op (~0.111 MH/s) | Số debug `-O0`, chỉ để so sánh tương đối chi phí; không phải throughput production |
+| Crash test: `kill -9` serve sau push 5 block, restart cùng storage | **Khôi phục height=5** | Sync từ node đã restart đạt height=5, exit 0 |
+| Malicious probe: garbage 4KiB, frame cụt khai payload 4MiB, 80 kết nối giữ đồng thời | Server vẫn sống, sync sau đó đúng height=5 | Per-IP cap 8 + peer cap 64 + deadline phát huy tác dụng |
+| Explorer: `/explorer`, `/explorer/block/<tip>`, `/explorer/tx/<txid>` | **200 / 200 / 200** | Recent-blocks list + lookup form + trang block/tx riêng |
+| Release: `scripts/make_release.sh .tmp/release-dist` | PASS, `sha256sum -c` OK | `aurelia.exe` 6.537.216 bytes, SHA256 `7c8e4474…e33`; **unsigned** vì chưa cấu hình GPG key |
+
+## Lần chạy kiểm chứng directive mới (fuzzing thay thế + probe platform)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Probe libFuzzer (`-fsanitize=fuzzer,address`) | **Không hỗ trợ** | clang: `unsupported option '-fsanitize=fuzzer' for target 'x86_64-w64-windows-gnu'` |
+| Probe ThreadSanitizer (`-fsanitize=thread`) | **Không hỗ trợ** | clang: `unsupported option '-fsanitize=thread' for target 'x86_64-w64-windows-gnu'` |
+| Probe WSL | **Chưa cài** | `REGDB_E_CLASSNOTFOUND` — không có đường Linux cục bộ |
+| Mutation fuzz driver (mới, `fuzz/fuzz_mutation_driver.cpp`) + 6 seed hợp lệ, ASan/UBSan, 300.000 vòng | **PASS, exit 0** | Không crash, không báo cáo sanitizer; driver bao phủ deserialize tx/block/net-message/hello + parse locking script |
+| Unit test | **1676 checks / 0 failures** (lần chạy trước đó trong cùng chuỗi) | Không đổi code nguồn ngoài driver mới trong lần chạy này |
+
+## Lần chạy kiểm chứng connection-manager + F44 (ban refinement)
+
+| Hạng mục | Kết quả | Ghi chú |
+|---|---|---|
+| Attack simulation 5 node (trước sửa F44) | **FAIL** | `malicious_flood: pass=False, tip=None`; `invalid_auth_rejected` detail chỉ còn `sync failed: recv failed` — ban IP 300s đếm cả flood holders gửi 0 byte, khóa nhầm mọi client localhost hợp lệ |
+| Sửa F44: chỉ đếm handshake failure khi `rx_bytes()>0` | — | Garbage gửi dữ liệu thật vẫn tích lũy tới ngưỡng 10; kết nối idle đóng sớm không còn đầu độc IP dùng chung |
+| Attack simulation 5 node (sau sửa, `.tmp/attack_report_cm2.json`) | **PASS cả 4 kịch bản** | Mesh hội tụ, partition/heal, malicious flood giữ sync được, invalid-auth đúng chi tiết `peer identity not trusted (strict mode; pin missing from trust file)` |
+| Integration smoke funded 3 node (`test/integration_smoke.sh`) | **PASS** | Fork race + partition/heal + malicious probe; bob spendable đúng 1000 trên storage của observer C |
+| Unit test | **2006 checks / 0 failures, exit 0** | Chạy từ repo root |
+| Release build (`cmake-release`) | **exit 0** | Binary chạy `info 2` đúng chain params/regtest genesis |
+| Phase 5 đối chiếu đa node: `stats` trên 3 serve node (A/B/C) + 3 observer của integration workdir | **Khớp tuyệt đối** | Cả 6 storage cho output byte-identical (md5 trùng): cùng tip `225cf6…`, `issued=20153603349`, `utxos=107`, `chainwork_hex=6b` — bằng chứng tip/UTXO/supply khớp nhau giữa các node độc lập sau fork race + partition/heal |
+
+## Lần chạy kiểm chứng F45 (real-chain benchmark + crash campaign + explorer hashrate)
+
+Đĩa trước khi chạy: C: 0 GB trống (không đụng vào), D: 83.17 GB trống. Mọi build/log/test data nằm trên D: (`D:\Aurelia\.tmp`, `build/`).
+
+### Snapshot benchmark trên chain thật (`.tmp/bench_real.cpp`, regtest, mining + giao dịch thật)
+
+Chain thật tạo bằng CLI: 1001 block (các lần `mine` + 3 `wallet send` thật giữa 2 ví) rồi mở rộng thêm 3999 block đào → **5000 block, 5003 UTXO, 1004 tx lúc 1001 block / ~5003 tx logic (trên đĩa còn 1001 tx trong cửa sổ chưa prune sau auto-prune tại 5000)**. Số đo tại 1001 block: snapshot record 46,375 B (compressed payload 46,327 B), raw inner 86,403 B, **ratio 0.5362**, store 5.0 ms, load 5.7 ms, restore-init 29.8 ms, DB 852,712 B, peak working set 10.9 MB. Tại **5000 block / 5003 UTXO**: record 231,437 B (payload 231,389 B), raw 430,489 B, **ratio 0.5375**, store 22.0 ms, load 29.2 ms, restore-init 52.5 ms, DB 3,013,614 B, peak WS 15.5 MB, CPU 0.81 s. Digest toàn bộ UTXO trước/sau snapshot-restore khớp tuyệt đối ở cả hai mốc. Ratio trên dữ liệu thật (0.54) cao hơn synthetic 20k UTXO (0.318) vì locking script thật ít lặp lại hơn — ghi nhận trung thực, không đổi format để làm đẹp số. Quy mô giới hạn bởi thời gian đào (~45 block/s do fsync mỗi block) chứ không phải đĩa.
+
+### Pruning/snapshot crash campaign (`.tmp/crash_campaign.py`, fault-injection build `-DAURELIA_FAULT_INJECT=ON`)
+
+8 điểm crash đặt tại các giai đoạn thật của chuỗi snapshot→prune: `append_before_write` (count=950), `append_after_write` (951), `snap_before_write` (1000, prune=0), `snap_after_write` (1000, prune=0), `auto_after_snapshot` (1000, prune=0), `prune_before_write` (1000, prune=0, body đầu còn đọc được), `prune_after_write` (1000, **prune_through=899**, body đầu đã bị xóa đúng thiết kế), `auto_after_prune` (như trên). Tại mỗi điểm: abort giữa chừng → kiểm tra offline (block_count/prune_through/loadable first+last đúng kỳ vọng từng điểm) → restart binary thường seed từ pusher → node đồng bộ lại đúng các block còn thiếu → push tiếp 5 block → **digest toàn bộ UTXO khớp pusher**. Disk-fail mô phỏng (không làm đầy đĩa thật): fail write đầu tiên (append đầu lỗi, height giữ 950), fail snapshot write (#51, count=1000 nhưng prune_through=0 và không mất dữ liệu), fail prune write (#52, snapshot tốt, prune không xảy ra) — cả 3 đều restart+đồng bộ+khớp digest. Kill -9 tương đương (`TerminateProcess`, không chạy destructor) giữa lúc push: PASS cùng quy trình recovery. **12/12 PASS** (chạy thành 2 đoạn bằng cùng một binary: đoạn 1 timeout 580s dừng ở case thứ 10, đoạn 2 chạy 3 case còn lại PASS; một lần chạy lại toàn bộ duy nhất không kịp trong giới hạn 600s của công cụ). Không tuyên bố power-loss durability: `abort()`/kill chỉ kiểm chứng tính nguyên tử của LevelDB batch + WAL recovery, không kiểm chứng fsync xuống platter trên mất điện thật.
+
+### Explorer hashrate + RPC `/stats`
+
+Trước sửa: node đã prune/snapshot-restore cho `sampled_blocks=1, est=null` (đi bộ in-memory chain). Sau sửa (đi bộ theo chiều cao qua canonical index): trên chain 5000 block đã prune, `sampled_blocks=1001, sample_timespan_seconds=600000, est_hashrate_hps=0` (regtest work/block=1 nên 0 là đúng số nguyên). Explorer hiển thị "est. hashrate" (đơn vị co giãn + số H/s chính xác) và "hashrate sample" ghi rõ ước lượng từ targets+timestamps, không phải đo mining thật; trường hợp thiếu lịch sử hiện n/a. Nguồn dữ liệu: chính chainstate/storage của node qua cùng một phép tính với CLI `stats`.
+
+### Full UTXO consistency (thay thế so sánh vài trường stats)
+
+Lệnh `utxodigest [storage]`: SHA3-256 trên toàn bộ UTXO đã canonicalize (outpoint, value, locking script, height, coinbase flag). Integration smoke funded 3 node chạy lại PASS; digest của **cả 6 storage (A/B/C + obsA/obsB/obsC) khớp tuyệt đối** `2e41d8d9…`. Digest cũng khớp giữa bản build debug và release trên cùng chain 5000 block (`b0ade7cb…`).
+
+### Kiểm chứng khác đợt này
+
+| Hạng mục | Kết quả |
+|---|---|
+| Unit test | **2022 checks / 0 failures** (thêm test digest canonical/nhạy từng trường + snapshot disk-guard bằng env) |
+| Attack simulation 5 node (sau deny-list) | **PASS cả 4 kịch bản** |
+| Release build | **exit 0**, digest khớp debug build |
+| Reproducible build (đợt toàn quyền): hai build tree độc lập `cmake-release` + `cmake-release2` | **Bitwise identical** | Không đặt `SOURCE_DATE_EPOCH`: hai exe chỉ khác đúng 4 byte PE TimeDateStamp (offset 129 + bản sao ở 5323781). Đặt `SOURCE_DATE_EPOCH=1735689600` cho cả hai lần build → sha256 trùng tuyệt đối `2175e96d…`. Đã cố định mặc định này trong `scripts/make_release.sh` |
+| TLS negotiation thật (RPC autoprovision, `openssl s_client`): ép TLS 1.3 / 1.2 / 1.1 | **1.3 ✓, 1.2 ✓, 1.1 bị từ chối** | Ép `-tls1_3` → `Protocol: TLSv1.3`; `-tls1_2` → TLSv1.2 với ECDHE-RSA-AES256-GCM-SHA384; `-tls1_1` → handshake fail (rc=1). Min-version 1.2 trong code được thực thi thật bởi OpenSSL phía server |
+| Fuzz standalone (mutation, 200000 iterations, code F45/F46) | **PASS exit 0** | `aurelia_fuzz_deserialize.exe` trên bản build hiện tại; coverage-guided libFuzzer vẫn BLOCKED-platform (Windows/MinGW) như đã ghi |
+| Soak 3 thợ đào (1500s liên tục, `.tmp/soak3miners.py`) | **Hoàn thành thời lượng, phát hiện lỗi F46** | 1432 vòng push (3 miner luân phiên đào+push 3 block/vòng vào 3 serve node A/B/C), 285 lần miner resync, 6 lần kill-9+restart node B giữa chừng, 8 transfer ví↔ví hoàn tất (888–37.862 đơn vị nhỏ nhất) kèm 8 lần skip do fork-view của miner chưa có UTXO chi tiêu được. Cuối soak các node **chưa hội tụ** (A=304, B=309, C=270, digest khác nhau): topology seed một chiều (B→A, C→B) khiến block push thẳng vào B không về A, và `sync_from_peer` cũ không chữa được tip đã diverged ("first header does not extend local tip") — xem F46. Sau sửa F46, epilogue trên chính các storage đó (A và C seed từ B) hội tụ tuyệt đối: cả A/B/C/observer cùng height=309, tip `72bf0d79…`, issued=58749541672, **digest toàn bộ UTXO `8957ae9c…` khớp cả 4**, khớp cả giữa bản debug và release. Một lần soak thử đầu (thiết kế script lỗi: push 1 block không lan truyền fork + parser balance crash) đã bị hủy sau ~700s và không dùng làm bằng chứng. Thời lượng 1500s là giới hạn của phiên làm việc này (mỗi lệnh nền tối đa bị cắt ở 600s); script chạy tiếp được bằng `python .tmp/soak3miners.py 10800` cho trọn 3 giờ. |
+
+### F47: orphan-persist brick (lỗi nghiêm trọng tìm thấy live trong soak 3h)
+
+Trong soak, node C ngừng khởi động được: mọi lần restart đều `init failed: unknown parent block`. Nguyên nhân gốc: `accept_block_persist` chỉ ghi block được gọi trực tiếp; orphan được chain nhận qua retry trong cùng lượt gọi chỉ tồn tại trong bộ nhớ — block con của orphan đó được ghi xuống đĩa mà thiếu parent, nên replay sau restart chết vĩnh viễn. Node C hỏng tại append index 424 (đã xác nhận bằng binary đã sửa với thông báo lỗi mới chỉ rõ index + cách khôi phục). Bản sửa: `accept_block` trả về danh sách mọi block đã vào index kèm spent-list theo đúng thứ tự cha→con; `accept_block_persist` ghi tất cả; sync không còn coi "duplicate block" là tử. Regression unit `test_orphan_persist` (+21 checks, tổng 2043 PASS): nhận b2→b1→b3 rồi restart phải lên đúng tip. Recovery cho DB đã hỏng: đồng bộ vào storage tươi từ peer — kiểm chứng trên chính storage C: sync từ B lên height 350 thành công, digest tính được bình thường. Soak 3h vẫn đang chạy binary cũ (C nằm chết như bằng chứng live; A/B tiếp tục đào/chuyển tiền bình thường, các lần chaos-restart B đều hồi phục).
+
+**Soak 3 giờ (đợt toàn quyền):** chạy từ 05:49:57 với mục tiêu 10.800s; dừng ở ~6.380s theo chỉ đạo chốt-hạ của chủ dự án. Trong khoảng đó: >1020 vòng log (mỗi vòng 1 miner đào+push 3 block), **63 chu kỳ transfer hoàn tất**, 22 lần kill-9+restart node B, 0 exception trong script soak. Node C brick từ sớm do F47 (binary cũ) và nằm chết suốt phần còn lại — bằng chứng live của lỗi; A/B đào, fork, reorg và chuyển coin liên tục. Epilogue chốt bằng binary đã sửa F47: A hợp lệ ở height 571, B hợp lệ ở 491 (fork-aware sync tìm tổ tiên chung 446 rồi reorg về chain của A), C khôi phục bằng đồng bộ vào storage tươi từ A. Kết quả cuối: **A = B = C-khôi-phục = observer cùng height 571, cùng tip `a6705928…`, issued 108562798518, digest toàn bộ UTXO `8373320d…` khớp cả 4** (và khớp với bản release sau khi build lại). Số dư chi tiêu được trên chain canonical cuối: miner1 24.336.796.074, miner2 950.598.281, miner3 1.140.420.199 (đơn vị nhỏ nhất) — gồm các khoản chuyển qua lại đã xảy ra trên các branch thắng. Chạy lại trọn 3 giờ bất cứ lúc nào bằng `python .tmp/soak3miners.py 10800`.
+
+### F46: fork-aware header sync (lỗi tìm thấy từ soak)
+
+`sync_from_peer` cũ chỉ đồng bộ được khi tip cục bộ là tổ tiên của tip peer; hai node chấp nhận hai branch khác nhau ở cùng chiều cao (fork race điển hình khi block được push trực tiếp vào từng node) thì seed sync fail vĩnh viễn và mạng kẹt phân kỳ. Bản sửa: probe hash block của peer tại chiều cao tip cục bộ qua `kGetBlock`; nếu lệch, binary-search tổ tiên chung cao nhất (hash theo chiều cao so với `ancestor_at_height` cục bộ) rồi đồng bộ từ ngay trên tổ tiên đó — block đầu tiên sau fork kích hoạt reorg trong `accept_block_persist`. Fork point dưới snapshot horizon (ancestor không còn trong bộ nhớ) thì báo lỗi rõ ràng "resync required" thay vì treo. Regression: epilogue hội tụ ở trên (tổ tiên chung tìm được ở height 120), attack simulation 5 node PASS, integration smoke PASS với binary đã sửa.

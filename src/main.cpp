@@ -1,1046 +1,1870 @@
-// AURELIA (AER) — independent chain node (lab build, C++).
-// Stands alone: own genesis, own hash rules, own emission/difficulty.
-// Depends on NO other network (no Ethereum, no Solana).
-//   aurelia_node demo [n]        grind n real PoW units locally (AER-denominated report)
-//   aurelia_node test            built-in assertions (nonzero exit on failure)
-//   aurelia_node info            print public parameters
-//   aurelia_node minehere [n]    real-grind mine n units paying YOUR BIP39 wallet:
-//                                mnemonic in miner_mnemonic.txt (KEEP SECRET), chain in aurelia_chain.txt
-//   aurelia_node nonce [addr]    next valid tx nonce for an address (needed by the web wallet)
-//   aurelia_node sendraw <canon> submit an externally signed tx (web wallet) and mine it in
-#include <iostream>
-#include <string>
-#include <vector>
-#include <map>
-#include <random>
-#include <cassert>
-#include <cmath>
-#include <cstdlib>
-#include "consensus.h"
-#include "sha256.h"
-#include "wallet.h"
-#include "bip39.h"
-#include "hd_wallet.h"
-#include "chain_store.h"
+#include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <cstdio>
-#include <ctime>
+#include <csignal>
+#include <cstring>
+#if !defined(_WIN32) && defined(__has_include) && __has_include(<termios.h>)
+#include <termios.h>
+#include <unistd.h>
+#endif
+#ifdef _WIN32
+#include <conio.h>
+#endif
+#include <cstdint>
+#include <iostream>
+#include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "consensus/chainwork.h"
+#include "consensus/chainwork.h"
+#include "consensus/subsidy.h"
+#include "crypto/hash.h"
+#include "init.h"
+#include "kernel/chainstate.h"
+#include "mining/miner.h"
+#include "net/net.h"
+#include "node/context.h"
+#include "rpc/server.h"
+#include "wallet/store.h"
+#include "wallet/wallet.h"
 
 using namespace aurelia;
 
-// Signed transfer embedded in a block (account model, like Ethereum):
-// sender signs "AER-TX|from|to|amount|nonce" with Ed25519; pk hex is carried so
-// any validator can verify without external state. Nonce = sender tx count.
-struct Tx {
-    std::string from;     // AER address
-    std::string pk_hex;   // sender Ed25519 public key (64 hex)
-    std::string to;       // AER address
-    int64_t amount = 0;   // micro-AER (value delivered to recipient)
-    int64_t fee = 0;      // micro-AER paid to the block miner (part of amount signed; deducted from sender on top)
-    uint64_t nonce = 0;
-    std::string sig_hex;  // 128 hex (64 bytes)
+static std::atomic<bool> g_shutdown{false};
+static std::atomic<int> g_peer_count{0};
+
+// Per-IP inbound connection bookkeeping (Sybil/flood resistance): at most
+// 8 concurrent connections from one source IP.
+static std::mutex g_ip_mutex;
+static std::map<std::string, int> g_ip_counts;
+
+static bool ip_acquire(const std::string& ip) {
+    if (ip.empty()) return true;
+    std::lock_guard<std::mutex> lock(g_ip_mutex);
+    int& c = g_ip_counts[ip];
+    if (c >= 8) return false;
+    ++c;
+    return true;
+}
+
+static void ip_release(const std::string& ip) {
+    if (ip.empty()) return;
+    std::lock_guard<std::mutex> lock(g_ip_mutex);
+    auto it = g_ip_counts.find(ip);
+    if (it != g_ip_counts.end() && --it->second <= 0) g_ip_counts.erase(it);
+}
+
+// Temporary IP bans for repeated handshake failures / score exhaustion.
+static std::map<std::string, std::chrono::steady_clock::time_point> g_ip_bans;
+static std::map<std::string, int> g_ip_hs_fails;
+
+static bool ip_banned(const std::string& ip) {
+    if (ip.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_ip_mutex);
+    auto it = g_ip_bans.find(ip);
+    return it != g_ip_bans.end() && it->second > std::chrono::steady_clock::now();
+}
+
+static void ip_ban(const std::string& ip, std::chrono::seconds duration) {
+    if (ip.empty()) return;
+    std::lock_guard<std::mutex> lock(g_ip_mutex);
+    g_ip_bans[ip] = std::chrono::steady_clock::now() + duration;
+    g_ip_hs_fails.erase(ip);
+}
+
+static void ip_note_handshake_failure(const std::string& ip) {
+    if (ip.empty()) return;
+    bool ban = false;
+    {
+        std::lock_guard<std::mutex> lock(g_ip_mutex);
+        if (++g_ip_hs_fails[ip] >= 10) {
+            ban = true;
+            g_ip_hs_fails.erase(ip);
+        }
+    }
+    if (ban) ip_ban(ip, std::chrono::seconds(300));
+}
+
+static void ip_handshake_reset(const std::string& ip) {
+    if (ip.empty()) return;
+    std::lock_guard<std::mutex> lock(g_ip_mutex);
+    g_ip_hs_fails.erase(ip);
+}
+static void on_shutdown_signal(int) { g_shutdown = true; }
+
+static void print_usage(const char* argv0) {
+    std::cout << "usage:\n"
+              << "  " << argv0 << " info [chain_id]\n"
+              << "  " << argv0 << " demo <blocks> [chain_id]\n"
+              << "  " << argv0 << " serve <port> [storage_path]\n"
+              << "  " << argv0 << " push <host> <port> <blocks> [storage_path]\n"
+              << "  " << argv0 << " fetch <host> <port> <from> <to> [storage_path]\n"
+              << "  " << argv0 << " gettx <host> <port> <txid_hex>\n"
+              << "  " << argv0 << " sync <host> <port> [storage_path]\n"
+              << "  " << argv0 << " headers <host> <port> [storage_path]\n"
+              << "  " << argv0 << " rpc <port> [storage_path]\n"
+              << "  " << argv0 << " wallet new <path> [ed25519|mldsa]\n"
+              << " wallet backup <path> <backup_path>\n"
+              << " wallet restore <backup_path> <path>\n"
+              << "  " << argv0 << " wallet newenc <path> <password> [ed25519|mldsa]\n"
+              << " stats [storage_path]\n"
+              << " utxodigest [storage_path]\n"
+              << "  " << argv0 << " wallet info <path> [password]\n"
+              << "  " << argv0 << " wallet balance <wallet> [storage] [password]\n"
+              << "  " << argv0 << " wallet send <wallet> <to_address> <amount> [storage] [password]\n"
+              << " txbroadcast <host> <port> <wallet> <to_address> <amount> [storage] [password]\n"
+              << "  " << argv0 << " mine <blocks> <wallet> [storage] [password]\n";
+}
+
+static int cmd_utxodigest(const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "height=" << node.chain().height() << "\n"
+              << "tip=" << hex_encode(node.tip_hash()) << "\n"
+              << "utxos=" << node.chain().utxo().size() << "\n"
+              << "digest=" << utxo_digest_hex(node.chain().utxo()) << "\n";
+    return 0;
+}
+
+static int cmd_stats(const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    const uint32_t height = node.chain().height();
+    // Work sum over the last <=2016 blocks for a hashrate estimate
+    // (expected hashes per second over the sampled window).
+    BigUInt work_sum(0);
+    uint64_t oldest_ts = node.chain().tip().header.timestamp;
+    size_t sampled = 0;
+    // Walk by height through storage (canonical index): after a snapshot
+    // restore the in-memory chain holds only the tip entry, and pruned
+    // nodes still retain their most recent window on disk.
+    for (uint32_t h = height; h >= 1 && sampled < 2016; --h) {
+        Block blk;
+        if (!node.load_block_by_height(h, blk, err)) break;
+        work_sum = work_sum.add(work_for_target(blk.header.target));
+        oldest_ts = blk.header.timestamp;
+        ++sampled;
+        if (h == 1) break;
+    }
+    const uint64_t timespan = sampled > 1 ? node.chain().tip().header.timestamp - oldest_ts : 0;
+    std::string rate_str = "n/a";
+    if (timespan > 0 && sampled > 1) {
+        rate_str = (work_sum / BigUInt(timespan)).to_hex();
+    }
+    std::cout << "chain_id=" << params.chain_id << "\n"
+              << "height=" << height << "\n"
+              << "tip=" << hex_encode(node.tip_hash()) << "\n"
+              << "issued=" << total_issued_after(params, height) << "\n"
+              << "utxos=" << node.chain().utxo().size() << "\n"
+              << "chainwork_hex=" << node.chain().tip_chainwork().to_hex() << "\n"
+              << "sampled_blocks=" << sampled << "\n"
+              << "sample_timespan_seconds=" << timespan << "\n"
+              << "est_hashrate_work_per_second_hex=" << rate_str << "\n";
+    return 0;
+}
+
+static int cmd_info(uint32_t chain_id) {
+    const ConsensusParams& params = select_params(chain_id);
+    ChainState chain(params);
+    std::string err;
+    if (!chain.initialize(err)) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "chain_id=" << params.chain_id << "\n";
+    std::cout << "total_supply_units=" << params.total_supply_units << "\n";
+    std::cout << "emission_blocks=" << params.emission_blocks << "\n";
+    std::cout << "block_interval=" << params.block_interval_seconds << "\n";
+    std::cout << "genesis=" << hex_encode(chain.tip_hash()) << "\n";
+    std::cout << "genesis_target=" << target_to_hex(chain.tip().header.target) << "\n";
+    std::cout << "issued_at_genesis=" << total_issued_after(params, 0) << "\n";
+    return 0;
+}
+
+static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
+    const ConsensusParams& params = select_params(chain_id);
+    NodeContext node(params);
+    std::string err;
+    if (!node.initialize(err)) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    auto wallet = create_wallet_key(params.allow_legacy_signatures
+                                        ? SignatureAlgorithm::kEd25519Legacy
+                                        : SignatureAlgorithm::kMlDsa65);
+    if (!wallet) {
+        std::cerr << "wallet key generation unavailable for selected params\n";
+        return 1;
+    }
+    const uint64_t genesis_time = node.chain().tip().header.timestamp;
+    for (uint64_t i = 0; i < blocks; ++i) {
+        uint64_t height = node.chain().height() + 1;
+        uint64_t timestamp = genesis_time + params.block_interval_seconds * height;
+        Block block;
+        if (!mine_block(params, node.chain(), wallet->locking_script, {}, timestamp, 0, 1000000,
+                        block, err)) {
+            std::cerr << "mining failed at height " << height << ": " << err << "\n";
+            return 1;
+        }
+        uint64_t now = 0; // 0 = ChainState uses the current system time
+        if (!node.accept_block(block, now, err)) {
+            std::cerr << "accept failed at height " << height << ": " << err << "\n";
+            return 1;
+        }
+        if ((height % 500) == 0) std::cout << "height=" << height << "\n";
+    }
+    std::cout << "height=" << node.chain().height() << "\n";
+    std::cout << "tip=" << hex_encode(node.chain().tip_hash()) << "\n";
+    std::cout << "utxos=" << node.chain().utxo().size() << "\n";
+    std::cout << "issued=" << total_issued_after(params, node.chain().height()) << "\n";
+    std::cout << "address=" << wallet->address << "\n";
+    return 0;
+}
+
+static HelloPayload make_hello(const NodeContext& node) {
+    HelloPayload hello;
+    hello.chain_id = node.chain_id();
+    hello.version = peer_auth_mode() != 0 ? 2 : kNetVersion;
+    hello.height = node.chain_height();
+    hello.tip_hash = node.tip_hash();
+    std::random_device rd;
+    hello.nonce = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    return hello;
+}
+
+static Bytes encode_headers_payload(const std::vector<BlockHeader>& headers);
+
+enum class PeerState { Discovered, Candidate, Connecting, Connected, Verified, Active, Failed, Expired, Banned };
+
+struct PeerBookState {
+    std::mutex mutex;
+    std::set<std::string> known;
+    std::set<std::string> persisted;
+    std::string file;
+    std::shared_ptr<NodeContext> node;
+    int outbound = 0; // guarded by mutex
+    // Eviction bookkeeping (guarded by mutex): insertion order counter per
+    // entry, used to evict the least recently learned entry at capacity.
+    std::map<std::string, uint64_t> last_seen;
+    std::map<std::string, std::chrono::steady_clock::time_point> learned_at;
+    uint64_t tick = 0;
+    std::set<std::string> dialing; // guarded by mutex; eclipse diversity bookkeeping
+    std::map<std::string, PeerState> states; // guarded by mutex
+    std::map<std::string, double> quality;   // guarded by mutex, 0..1
 };
 
-struct Block {
-    int64_t height = 0;
-    std::string prev_hash;
-    std::string hash;
-    std::string miner; // winning miner name (share slot index wi)
-    uint64_t nonce = 0;
-    std::vector<int64_t> shares;
-    std::vector<std::string> share_names; // payee per share slot (persisted; needed to replay payouts exactly)
-    double difficulty = 1.0;
-    double delta_seconds = 0.0;
-    double hashrate_hs = 0.0; // measured tries/sec for this block
-    int64_t reward_micro = 0;
-    int64_t timestamp = 0;    // unix seconds (genesis = 0, fixed)
-    std::vector<Tx> txs;      // signed transfers included in this block
-};
+static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& node, std::string& err,
+                           const std::shared_ptr<PeerBookState>& book);
 
-static std::string block_preimage(const std::string& prev, int64_t h, const std::string& miner,
-                                  uint64_t nonce, const std::vector<int64_t>& shares) {
-    std::string s = prev + "|" + std::to_string(h) + "|" + miner + "|" + std::to_string(nonce) + "|";
-    for (size_t i = 0; i < shares.size(); ++i) { if (i) s += ","; s += std::to_string(shares[i]); }
-    return s;
-}
-static std::string tx_canonical(const Tx& t){
-    // '~' separator: fields can never contain '|' (addresses/hex are alnum), and the
-    // store line itself is '|'-delimited, so tx fields must not use '|'.
-    // v2 canonical form includes fee (signed bytes must cover the fee or it can be raised).
-    return t.from+"~"+t.pk_hex+"~"+t.to+"~"+std::to_string(t.amount)+"~"+std::to_string(t.fee)+"~"+std::to_string(t.nonce)+"~"+t.sig_hex;
-}
-static std::vector<std::string> split_tx_fields(const std::string& s){
-    std::vector<std::string> f; size_t pos=0;
-    while(true){ size_t bar=s.find('~',pos); if(bar==std::string::npos){ f.push_back(s.substr(pos)); break; } f.push_back(s.substr(pos,bar-pos)); pos=bar+1; }
-    return f;
-}
-static std::string block_hash_of(const Block& b) {
-    std::string s = block_preimage(b.prev_hash, b.height, b.miner, b.nonce, b.shares) + "|" + std::to_string(b.timestamp) + "|";
-    for(size_t i=0;i<b.txs.size();i++){ if(i) s+=";"; s+=tx_canonical(b.txs[i]); }
-    return sha256_hex(s);
-}
-static bool decode_hex32(const std::string& h, unsigned char out[32]){
-    if(h.size()!=64) return false;
-    auto hv=[](char c)->int{ if(c>='0'&&c<='9') return c-'0'; if(c>='a'&&c<='f') return c-'a'+10; if(c>='A'&&c<='F') return c-'A'+10; return -1; };
-    for(int i=0;i<32;i++){ int a=hv(h[size_t(2*i)]), b=hv(h[size_t(2*i+1)]); if(a<0||b<0) return false; out[i]=(unsigned char)((a<<4)|b); }
-    return true;
-}
-static bool decode_hex64(const std::string& h, unsigned char out[64]){
-    if(h.size()!=128) return false;
-    auto hv=[](char c)->int{ if(c>='0'&&c<='9') return c-'0'; if(c>='a'&&c<='f') return c-'a'+10; if(c>='A'&&c<='F') return c-'A'+10; return -1; };
-    for(int i=0;i<64;i++){ int a=hv(h[size_t(2*i)]), b=hv(h[size_t(2*i+1)]); if(a<0||b<0) return false; out[i]=(unsigned char)((a<<4)|b); }
-    return true;
-}
-// Validate one embedded tx against a replay ledger (balances + nonces).
-// Fee is signed, deducted from the sender on top of amount, paid to the miner.
-static bool validate_tx(const Tx& t, const std::map<std::string,int64_t>& bal,
-                        const std::map<std::string,uint64_t>& non, std::string& why){
-    if(t.amount<=0){ why="tx amount<=0"; return false; }
-    if(t.fee<0){ why="tx fee<0"; return false; }
-    uint64_t expect=0; auto itn=non.find(t.from); if(itn!=non.end()) expect=itn->second;
-    if(t.nonce!=expect){ why="tx nonce mismatch (replay/gap)"; return false; }
-    unsigned char pk[32], sig[64];
-    if(!decode_hex32(t.pk_hex,pk)||!decode_hex64(t.sig_hex,sig)){ why="tx bad hex"; return false; }
-    if(!Wallet::verify_transfer(t.from, pk, t.to, t.amount, t.fee, t.nonce, sig)){ why="tx bad signature"; return false; }
-    int64_t have=0; auto itb=bal.find(t.from); if(itb!=bal.end()) have=itb->second;
-    if(have < t.amount + t.fee){ why="tx insufficient funds (amount+fee)"; return false; }
-    return true;
-}
-static void apply_tx(const Tx& t, std::map<std::string,int64_t>& bal, std::map<std::string,uint64_t>& non, const std::string& fee_payee){
-    bal[t.from] -= (t.amount + t.fee);
-    bal[t.to]   += t.amount;
-    if(t.fee>0) bal[fee_payee] += t.fee;
-    non[t.from]=t.nonce+1;
-}
-// REAL PoW target check: hash (as 256-bit integer) must be <= target.
-// difficulty 1.0 <=> target = 2^256-1 (any hash passes, genesis/bootstrap floor).
-// difficulty D doubles the work: expected hashes per block ~ D.
-static bool meets_difficulty(const std::string& hexhash, double difficulty) {
-    if (difficulty <= 1.0) return true;
-    // required leading zero BITS = log2(difficulty)
-    double bits_needed = std::log2(difficulty);
-    int full_bytes = int(bits_needed) / 8;
-    int rem_bits = int(bits_needed) % 8;
-    for (int i = 0; i < full_bytes; ++i) {
-        if (!(hexhash[2*i]=='0' && hexhash[2*i+1]=='0')) return false;
-    }
-    if (rem_bits > 0) {
-        int idx = full_bytes * 2;
-        char c = hexhash[idx];
-        int nib = (c>='0'&&c<='9') ? c-'0' : (c-'a'+10);
-        int allowed_max = (1 << (4 - rem_bits)) - 1; // nibble must be < 2^(4-rem)
-        if (nib > allowed_max) return false;
-    }
-    return true;
-}
-// Expected hashes per block at difficulty D is ~D. At D=1 any nonce works.
-// Real mining = grind nonce (bumping extra-nonce in preimage via shares field is
-// unnecessary here; nonce itself is hashed) until meets_difficulty passes.
-
-struct Chain {
-    std::vector<Block> blocks;
-    std::map<std::string,int64_t> balances;
-    double difficulty = 1.0;
-    int64_t issued_micro = 0;
-    std::map<int64_t,std::string> checkpoints;
-    std::mt19937_64 rng;
-    std::map<std::string,uint64_t> tx_nonces; // per-address next expected tx nonce (replay guard)
-    std::vector<Tx> pending_txs;              // mempool (validated on arrival, applied on mine)
-    // Canonical genesis: pinned hash. Any deviation (different miner string,
-    // timestamp, shares) changes the hash and is rejected everywhere -- this is
-    // what "our own genesis" means operationally: one genesis, verifiable by all.
-    static const char* GENESIS_HASH;
-    Chain(uint64_t seed=42): rng(seed) {
-        Block g; g.height=0; g.prev_hash=std::string(64,'0'); g.miner="genesis"; g.nonce=0; g.reward_micro=0; g.timestamp=0;
-        g.hash = block_hash_of(g);
-        if(blocks.empty()){ /* genesis hash pinned below via GENESIS_HASH check in loaders */ }
-        blocks.push_back(g);
-        checkpoints[0]=g.hash;
-    }
-    static int64_t now_unix(){ return (int64_t)std::time(nullptr); }
-    // Accept a signed tx into the mempool iff it validates against current state.
-    bool submit_tx(const Tx& t, std::string& why){
-        // nonce must account for already-pending txs from this sender
-        std::map<std::string,uint64_t> non = tx_nonces;
-        for(auto& p: pending_txs) if(p.from==t.from) non[t.from]=p.nonce+1;
-        std::map<std::string,int64_t> bal = balances;
-        for(auto& p: pending_txs){ if(bal.count(p.from)) bal[p.from]-=(p.amount+p.fee); bal[p.to]+=p.amount; }
-        if(!validate_tx(t, bal, non, why)) return false;
-        pending_txs.push_back(t);
-        return true;
-    }
-    void mine(int n, const std::vector<std::pair<std::string,int64_t>>& miners, double hashrate_total=1.0){
-        std::vector<std::string> names; std::vector<int64_t> shares;
-        for (auto& m: miners){ names.push_back(m.first); shares.push_back(m.second); }
-        int64_t tot=0; for(auto s: shares) tot+=s;
-        std::uniform_real_distribution<double> U(0.0,1.0);
-        for (int i=0;i<n;++i){
-            int64_t height = int64_t(blocks.size());
-            double r = U(rng)*double(tot); int64_t acc=0; size_t wi=0;
-            for (size_t k=0;k<shares.size();++k){ acc+=shares[k]; if(r<acc){ wi=k; break; } }
-            Block b; b.height=height; b.prev_hash=blocks.back().hash; b.miner=names[wi];
-            b.shares=shares; b.share_names=names; b.difficulty=difficulty;
-            b.reward_micro = reward_micro_at_height(height);
-            b.timestamp = now_unix();
-            b.nonce=0;
-            // include all pending mempool txs (re-validate: state may have moved is impossible
-            // within a single mine() call, they were validated on submit against live state)
-            b.txs = pending_txs;
+static void dial_peer_loop(const std::shared_ptr<PeerBookState>& book, std::string host, uint16_t sport) {
+    const std::string entry = host + ":" + std::to_string(sport);
+    int consecutive_failures = 0;
+    bool gave_up = false;
+    while (!g_shutdown) {
+        std::string serr;
+        if (sync_from_peer(host, sport, *book->node, serr, book)) {
+            consecutive_failures = 0;
+            std::lock_guard<std::mutex> lock(book->mutex);
             {
-                auto t0 = std::chrono::steady_clock::now();
-                uint64_t tries = 0;
-                while (true){
-                    std::string h = block_hash_of(b);
-                    tries++;
-                    if (meets_difficulty(h, difficulty)) { b.hash=h; break; }
-                    b.nonce++;
-                }
-                auto t1 = std::chrono::steady_clock::now();
-                double secs = std::chrono::duration<double>(t1-t0).count();
-                b.delta_seconds = secs > 0 ? secs : 0.001;
-                b.hashrate_hs = secs > 0 ? double(tries)/secs : 0.0;
+                double& q = book->quality[entry];
+                if (q == 0.0) q = 0.5;
+                q = std::min(1.0, q + 0.1);
+                book->states[entry] = PeerState::Active;
             }
-            int64_t miner_pool=0, treasury=0;
-            split_reward(b.reward_micro, miner_pool, treasury);
-            auto payouts = split_by_shares(miner_pool, shares);
-            for (size_t k=0;k<names.size();++k) balances[names[k]] += payouts[k];
-            balances["__treasury__"] += treasury;
-            issued_micro += b.reward_micro;
-            // apply included txs (each was mempool-validated; fees pay the winning miner)
-            for(auto& t: b.txs) apply_tx(t, balances, tx_nonces, b.miner);
-            pending_txs.clear();
-            blocks.push_back(b);
-            if (height % 1000 == 0) checkpoints[height]=b.hash;
-            if (int64_t(blocks.size()) % RETARGET_BLOCKS == 0){
-                size_t e = blocks.size();
-                double span = double(blocks[e-1].timestamp - blocks[e-1-RETARGET_BLOCKS].timestamp);
-                if(!(span>0)) span = 1.0;
-                difficulty = bootstrap_retarget(difficulty, span);
+            if (!book->file.empty() && book->persisted.count(entry) == 0) {
+                book->persisted.insert(entry);
+                std::ofstream out(book->file, std::ios::app);
+                out << entry << "\n";
+            }
+        } else if (!g_shutdown) {
+            std::cerr << "seed sync failed for " << entry << ": " << serr << "\n";
+            {
+                std::lock_guard<std::mutex> lock(book->mutex);
+                double& q = book->quality[entry];
+                if (q == 0.0) q = 0.5;
+                q = std::max(0.0, q - 0.1);
+                book->states[entry] = PeerState::Failed;
+            }
+            // Peer lifecycle: stop redialing a persistently unreachable peer
+            // (entry stays in the book; gossip/restart can revive it).
+            if (++consecutive_failures >= 20) {
+                std::cerr << "giving up dialing " << entry << " after 20 consecutive failures\n";
+                gave_up = true;
+                break;
             }
         }
+        const int shift = std::min(consecutive_failures, 4);
+        std::this_thread::sleep_for(std::chrono::seconds(15 << shift));
     }
-    // Expected difficulty at a height, recomputed from history alone (the schedule
-    // any validator can enforce): genesis epoch uses the chain's starting difficulty;
-    // every RETARGET_BLOCKS a bootstrap_retarget applies over the previous epoch's
-    // TIMESTAMP span (hash-committed, not miner-reported delta_seconds).
-    static double expected_difficulty_at(const std::vector<Block>& bs, size_t idx){
-        if(idx<=1) return bs[1].difficulty; // start of epoch 0 (block1 itself carries it)
-        size_t epoch_start = (idx / size_t(RETARGET_BLOCKS)) * size_t(RETARGET_BLOCKS);
-        if(epoch_start==0) return bs[1].difficulty;
-        double span = (epoch_start>=2)
-            ? double(bs[epoch_start-1].timestamp - bs[epoch_start-1-RETARGET_BLOCKS].timestamp)
-            : double(bs[epoch_start-1].timestamp - bs[0].timestamp);
-        if(!(span>0)) span = 1.0; // non-positive spans are rejected by monotonicity upstream
-        return bootstrap_retarget(bs[epoch_start-1].difficulty, span);
+    std::lock_guard<std::mutex> lock(book->mutex);
+    book->dialing.erase(entry);
+    --book->outbound;
+    if (gave_up) {
+        // Expire the unreachable peer from the book (and rewrite the peers
+        // file without it) so dead endpoints do not accumulate forever.
+        const bool was_persisted = book->persisted.erase(entry) > 0;
+        book->known.erase(entry);
+        book->last_seen.erase(entry);
+        book->learned_at.erase(entry);
+        book->states.erase(entry);
+        book->quality.erase(entry);
+        if (was_persisted && !book->file.empty()) {
+            std::ofstream out(book->file, std::ios::trunc);
+            for (const auto& e : book->persisted) out << e << "\n";
+        }
+        std::cerr << "peer expired from book: " << entry << "\n";
     }
-    std::vector<std::string> validate() const {
-        std::vector<std::string> errs;
-        for (size_t i=1;i<blocks.size();++i){
-            if (blocks[i].prev_hash != blocks[i-1].hash) errs.push_back("prev_hash mismatch at "+std::to_string(blocks[i].height));
-            if (blocks[i].hash != block_hash_of(blocks[i])) errs.push_back("hash mismatch at "+std::to_string(blocks[i].height));
-            if (blocks[i].timestamp < blocks[i-1].timestamp) errs.push_back("timestamp goes backwards at "+std::to_string(blocks[i].height));
-            // PoW: the stored hash must actually meet the block's claimed difficulty.
-            // (Recomputing the hash above already binds nonce->hash; this binds hash->work.)
-            if (!meets_difficulty(blocks[i].hash, blocks[i].difficulty))
-                errs.push_back("PoW target not met at "+std::to_string(blocks[i].height));
-            // Difficulty schedule: claimed difficulty must equal the retarget rule's output.
-            if (i>=2){
-                double want = expected_difficulty_at(blocks, i);
-                double got = blocks[i].difficulty;
-                double tol = want*1e-9 + 1e-12;
-                if (std::fabs(got-want) > tol)
-                    errs.push_back("difficulty schedule mismatch at "+std::to_string(blocks[i].height)+" (want "+fmt_double(want)+", got "+fmt_double(got)+")");
-            }
-        }
-        // full economic replay: rewards + every embedded tx must validate in order
-        {
-            std::map<std::string,int64_t> bal; std::map<std::string,uint64_t> non;
-            int64_t issued=0;
-            for(size_t i=1;i<blocks.size();i++){
-                const Block& b=blocks[i];
-                if(b.reward_micro != reward_micro_at_height(b.height)) { errs.push_back("reward schedule mismatch at "+std::to_string(b.height)); continue; }
-                int64_t mp=0,tr=0; split_reward(b.reward_micro, mp, tr);
-                try{
-                    auto payouts = split_by_shares(mp, b.shares);
-                    if(payouts.size()!=b.share_names.size()){ errs.push_back("payee count mismatch at "+std::to_string(b.height)); continue; }
-                    for(size_t k=0;k<payouts.size();k++) bal[b.share_names[k]] += payouts[k];
-                }catch(...){ errs.push_back("bad shares at "+std::to_string(b.height)); continue; }
-                bal["__treasury__"] += tr; issued += b.reward_micro;
-                for(auto& t: b.txs){
-                    std::string why;
-                    if(!validate_tx(t, bal, non, why)){ errs.push_back("invalid tx at height "+std::to_string(b.height)+": "+why); }
-                    else apply_tx(t, bal, non, b.miner);
-                }
-            }
-            if(issued != issued_micro) errs.push_back("issued mismatch on replay");
-            // replayed balances must equal live balances exactly
-            if(bal.size()!=balances.size()) errs.push_back("balance key count mismatch on replay");
-            else for(auto& kv: bal){ auto it=balances.find(kv.first); if(it==balances.end()||it->second!=kv.second){ errs.push_back("balance mismatch for "+kv.first); break; } }
-        }
-        for (auto& kv : checkpoints){
-            int64_t h=kv.first;
-            if (h>=0 && h<int64_t(blocks.size()) && blocks[size_t(h)].hash!=kv.second)
-                errs.push_back("checkpoint rewritten at "+std::to_string(h));
-        }
-        return errs;
-    }
-    bool try_reorg(int64_t from_height) const {
-        int64_t depth = int64_t(blocks.size())-1-from_height;
-        return depth <= 100;
-    }
-    // --- persistence (chain_store.h line format, 13 fields) ---
-    // Field 11 (share_names) makes reward replay exact; field 12 = block timestamp;
-    // field 13 = embedded txs (";"-joined canonical txs, empty for reward-only blocks).
-    bool save_chain(const std::string& path) const {
-        // Atomic replace: crash/power loss mid-write must never leave a torn
-        // chain file. Write <path>.tmp fully, flush+close, then rename over.
-        std::string tmp = path + ".tmp";
-        std::ofstream out(tmp);
-        if(!out) return false;
-        for(size_t i=0;i<blocks.size();i++){
-            const Block& b = blocks[i];
-            std::string names_csv;
-            for(size_t k=0;k<b.share_names.size();k++){ if(k) names_csv+=","; names_csv+=b.share_names[k]; }
-            std::string txs_csv;
-            for(size_t k=0;k<b.txs.size();k++){ if(k) txs_csv+=";"; txs_csv+=tx_canonical(b.txs[k]); }
-            out << b.height << "|" << b.prev_hash << "|" << b.hash << "|" << b.miner << "|"
-                << b.nonce << "|" << shares_to_csv(b.shares) << "|" << fmt_double(b.difficulty) << "|"
-                << fmt_double(b.delta_seconds) << "|" << fmt_double(b.hashrate_hs) << "|" << b.reward_micro
-                << "|" << names_csv << "|" << b.timestamp << "|" << txs_csv << "\n";
-        }
-        out.flush();
-        bool okw = out.good();
-        out.close();
-        if(!okw){ std::remove(tmp.c_str()); return false; }
-        // Windows std::rename will not overwrite an existing destination; remove
-        // it first (the fully-written .tmp is already complete at this point).
-        std::remove(path.c_str());
-        if(std::rename(tmp.c_str(), path.c_str()) != 0){ std::remove(tmp.c_str()); return false; }
-        return true;
-    }
-    // Load + fully re-validate. Returns true only if every line validates and the
-    // replayed balances match the stored payout rules. On any bad line: stop, false.
-    bool load_chain(const std::string& path, std::string& why){
-        std::ifstream in(path);
-        if(!in){ why="no store file"; return false; }
-        std::vector<Block> nb;
-        std::string line;
-        while(std::getline(in,line)){
-            if(line.empty()) continue;
-            std::vector<std::string> f = split_pipe(line);
-            if(f.size()!=13){ why="bad field count"; return false; }
-            Block b; bool ok=true;
-            ok = ok && parse_i64_strict(f[0], b.height);
-            b.prev_hash=f[1]; b.hash=f[2]; b.miner=f[3];
-            ok = ok && parse_u64_strict(f[4], b.nonce);
-            bool sok=true; b.shares = parse_shares_csv(f[5], sok); ok = ok && sok;
-            ok = ok && parse_double_strict(f[6], b.difficulty);
-            ok = ok && parse_double_strict(f[7], b.delta_seconds);
-            ok = ok && parse_double_strict(f[8], b.hashrate_hs);
-            ok = ok && parse_i64_strict(f[9], b.reward_micro);
-            ok = ok && parse_i64_strict(f[11], b.timestamp);
-            // field 13: embedded txs v2 ("from~pk~to~amount~fee~nonce~sig" joined by ';')
-            if(!f[12].empty()){
-                size_t p=0;
-                while(p<=f[12].size()){
-                    size_t semi=f[12].find(';',p);
-                    std::string one = (semi==std::string::npos)? f[12].substr(p) : f[12].substr(p,semi-p);
-                    std::vector<std::string> tf=split_tx_fields(one);
-                    if(tf.size()!=7){ why="bad tx field count at "+f[0]; return false; }
-                    Tx t; t.from=tf[0]; t.pk_hex=tf[1]; t.to=tf[2];
-                    ok = ok && parse_i64_strict(tf[3], t.amount);
-                    ok = ok && parse_i64_strict(tf[4], t.fee);
-                    ok = ok && parse_u64_strict(tf[5], t.nonce);
-                    t.sig_hex=tf[6];
-                    b.txs.push_back(t);
-                    if(semi==std::string::npos) break;
-                    p=semi+1;
-                }
-            }
-            // field 11: share payee names. Genesis (height 0, reward 0) legitimately has
-            // empty shares/payees; every reward-bearing block must have them, length-matched.
-            if(b.height>0 && f[10].empty()){ why="missing share_names at "+f[0]; return false; }
-            if(!f[10].empty()){ size_t p=0; while(p<=f[10].size()){ size_t c=f[10].find(',',p); if(c==std::string::npos){ b.share_names.push_back(f[10].substr(p)); break; } b.share_names.push_back(f[10].substr(p,c-p)); p=c+1; } }
-            if(b.share_names.size()!=b.shares.size()){ why="share_names/shares length mismatch at "+f[0]; return false; }
-            if(b.height>0 && b.shares.empty()){ why="reward block with no shares at "+f[0]; return false; }
-            if(!ok){ why="unparsable line"; return false; }
-            if(b.height != (int64_t)nb.size()){ why="height gap at "+f[0]; return false; }
-            if(b.height==0){
-                if(b.prev_hash != std::string(64,'0') || b.reward_micro!=0){ why="bad genesis"; return false; }
-            } else {
-                if(b.prev_hash != nb.back().hash){ why="prev mismatch at "+f[0]; return false; }
-                if(b.reward_micro != reward_micro_at_height(b.height)){ why="reward mismatch at "+f[0]; return false; }
-                if(b.timestamp < nb.back().timestamp){ why="timestamp backwards at "+f[0]; return false; }
-            }
-            if(b.height==0){
-                // Canonical genesis pin: exact record, not just internal consistency.
-                if(b.miner!="genesis" || b.nonce!=0 || b.timestamp!=0 || !b.shares.empty() || !b.share_names.empty() || !b.txs.empty())
-                { why="non-canonical genesis record"; return false; }
-            }
-            if(b.hash != block_hash_of(b)){ why="hash mismatch at "+f[0]; return false; }
-            // PoW + difficulty schedule enforcement on load (same rules as validate())
-            if(b.height>=1 && !meets_difficulty(b.hash, b.difficulty)){ why="PoW target not met at "+f[0]; return false; }
-            if(b.height>=2){
-                double want = expected_difficulty_at(nb, nb.size());
-                double tol = want*1e-9 + 1e-12;
-                if(std::fabs(b.difficulty-want) > tol){ why="difficulty schedule mismatch at "+f[0]; return false; }
-            }
-            nb.push_back(b);
-        }
-        if(nb.empty()){ why="empty store"; return false; }
-        blocks = nb;
-        // Replay economics EXACTLY as mine() did: rewards by shares to persisted payees,
-        // then every embedded tx validated + applied in order. Any failure = refuse load.
-        balances.clear(); tx_nonces.clear(); pending_txs.clear();
-        issued_micro=0; checkpoints.clear(); checkpoints[0]=blocks[0].hash;
-        for(size_t i=1;i<blocks.size();i++){
-            const Block& b = blocks[i];
-            int64_t mp=0,tr=0; split_reward(b.reward_micro, mp, tr);
-            std::vector<int64_t> payouts;
-            try{ payouts = split_by_shares(mp, b.shares); }
-            catch(...){ why="bad shares at "+std::to_string(b.height); return false; }
-            if(payouts.size()!=b.share_names.size()){ why="payout/name count mismatch at "+std::to_string(b.height); return false; }
-            for(size_t k=0;k<payouts.size();k++) balances[b.share_names[k]] += payouts[k];
-            balances["__treasury__"] += tr;
-            issued_micro += b.reward_micro;
-            for(const Tx& t: b.txs){
-                std::string tw;
-                if(!validate_tx(t, balances, tx_nonces, tw)){ why="invalid tx at height "+std::to_string(b.height)+": "+tw; return false; }
-                Tx tc = t; apply_tx(tc, balances, tx_nonces, b.miner);
-            }
-            if(b.height % 1000 == 0) checkpoints[b.height]=b.hash;
-        }
-        difficulty = blocks.back().difficulty;
-        return true;
-    }
-};
-
-static void cmd_info(){
-    std::cout << "AURELIA (AER) independent chain - public parameters\n"
-              << "  cap_coins        = " << CAP_COIN << "\n"
-              << "  premine          = 0 (genesis reward 0)\n"
-              << "  initial_reward   = 100 AER/don-vi (miner 95% / treasury 5%)\n"
-              << "  emission_epoch   = " << EMISSION_EPOCH_BLOCKS << " don-vi-phat-hanh (~951 nam)\n"
-              << "  target_block     = " << TARGET_SECONDS << "s, retarget every " << RETARGET_BLOCKS << " don-vi\n"
-              << "  min_difficulty   = " << MIN_DIFFICULTY << " (lab normalized)\n"
-              << "  network_deps     = NONE (own genesis, own rules)\n";
 }
 
-static int cmd_test(){
-    assert(sha256_hex("")=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-    assert(sha256_hex("abc")=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    assert(reward_micro_at_height(0)==0);
-    assert(reward_micro_at_height(1)==INITIAL_REWARD_MICRO);
-    assert(reward_micro_at_height(EMISSION_EPOCH_BLOCKS)==INITIAL_REWARD_MICRO/2);
-    for (int64_t amt : {int64_t(0),int64_t(1),int64_t(3),int64_t(100),INITIAL_REWARD_MICRO}){
-        int64_t m=0,t=0; split_reward(amt,m,t); assert(m+t==amt);
-    }
+static void book_spawn_dial(const std::shared_ptr<PeerBookState>& book, const std::string& host,
+                            uint16_t sport) {
+    const std::string entry = host + ":" + std::to_string(sport);
     {
-        auto out = split_by_shares(500000000LL, {10,10,10,10,10,10,10,10,10,10});
-        int64_t s=0; for(auto v:out) s+=v; assert(s==500000000LL);
-    }
-    assert(std::fabs(bootstrap_retarget(100.0, double(RETARGET_BLOCKS*TARGET_SECONDS))-100.0)<1e-9);
-    assert(bootstrap_retarget(100.0, double(RETARGET_BLOCKS*TARGET_SECONDS*10))<100.0);
-    assert(bootstrap_retarget(MIN_DIFFICULTY, double(RETARGET_BLOCKS*TARGET_SECONDS*1000))>=MIN_DIFFICULTY);
-    Chain c(42);
-    c.mine(600, {{"alice",50},{"bob",30},{"carol",20}}, 1.0);
-    assert(c.validate().empty());
-    int64_t bal_sum=0; for(auto& kv:c.balances) bal_sum+=kv.second;
-    assert(bal_sum==c.issued_micro);
-    assert(c.try_reorg(50)==false);
-    // persistence round-trip: save multi-miner chain, reload, balances must match EXACTLY
-    {
-        Chain d(7);
-        d.mine(25, {{"alice",50},{"bob",30},{"carol",20}}, 1.0);
-        assert(d.save_chain("test_chain_store.txt"));
-        Chain e(99); std::string why;
-        assert(e.load_chain("test_chain_store.txt", why));
-        assert(e.blocks.size()==d.blocks.size());
-        assert(e.blocks.back().hash==d.blocks.back().hash);
-        assert(e.issued_micro==d.issued_micro);
-        int64_t esum=0; for(auto& kv:e.balances) esum+=kv.second;
-        assert(esum==e.issued_micro);
-        for(auto& kv:d.balances){ auto it=e.balances.find(kv.first); assert(it!=e.balances.end() && it->second==kv.second); }
-        assert(e.balances.size()==d.balances.size());
-        // tamper: flip one hash char -> load must refuse
-        {
-            std::ifstream t("test_chain_store.txt"); std::vector<std::string> lines; std::string l;
-            while(std::getline(t,l)) lines.push_back(l);
-            if(!lines.empty() && lines.size()>2){ lines[2][10] = (lines[2][10]=='a'?'b':'a'); }
-            std::ofstream o("test_chain_bad.txt"); for(auto& x:lines) o<<x<<"\n";
+        std::lock_guard<std::mutex> lock(book->mutex);
+        if (book->outbound >= 16) return;
+        const auto qit = book->quality.find(entry);
+        if (qit != book->quality.end() && qit->second < 0.2) return; // low-quality peer: don't spend dial slots
+        // Eclipse resistance: at most 2 concurrent outbound dials per host.
+        int same_host = 0;
+        const std::string prefix = host + ":";
+        for (const auto& d : book->dialing) {
+            if (d.rfind(prefix, 0) == 0) ++same_host;
         }
-        Chain f(5); std::string why2;
-        assert(!f.load_chain("test_chain_bad.txt", why2));
-        std::remove("test_chain_store.txt"); std::remove("test_chain_bad.txt");
-    }
-    // signed transfers end-to-end: fund via mining, sign, mempool, mined block applies them
-    {
-        unsigned char sa[32], sb[32];
-        for(int i=0;i<32;i++){ sa[i]=(unsigned char)(i+1); sb[i]=(unsigned char)(200-i); }
-        Wallet wa = Wallet::from_seed(sa);
-        Wallet wb = Wallet::from_seed(sb);
-        Chain t(3);
-        t.difficulty = 1.0; // instant blocks for the test (grind path is covered elsewhere)
-        t.mine(3, {{wa.address,100}}, 1.0);
-        int64_t funds = t.balances[wa.address];
-        assert(funds >= 100LL*MICRO_PER_COIN);
-        // valid transfer of 10 AER with a 0.5 AER fee paid to the miner (signed, v2)
-        unsigned char sig[64]; wa.sign_transfer(sig, wb.address, 10LL*MICRO_PER_COIN, MICRO_PER_COIN/2, 0);
-        Tx good; good.from=wa.address; good.pk_hex=tohex_str(wa.pk,32); good.to=wb.address;
-        good.amount=10LL*MICRO_PER_COIN; good.fee=MICRO_PER_COIN/2; good.nonce=0; good.sig_hex=tohex_str(sig,64);
-        std::string why;
-        assert(t.submit_tx(good, why));
-        // replay of the same signed tx must be rejected while pending (nonce already used)
-        assert(!t.submit_tx(good, why));
-        // forged signature must be rejected
-        Tx forged = good; forged.nonce=1; forged.sig_hex[0]=(forged.sig_hex[0]=='0'?'1':'0');
-        assert(!t.submit_tx(forged, why));
-        // fee tampering (raise fee without re-signing) must be rejected
-        Tx tampered = good; tampered.fee = good.fee + MICRO_PER_COIN;
-        assert(!t.submit_tx(tampered, why));
-        // mine it into a block: balances must move exactly 10 AER, nonce advances
-        t.mine(1, {{wa.address,100}}, 1.0);
-        assert(t.balances[wb.address] >= 10LL*MICRO_PER_COIN);
-        assert(t.tx_nonces[wa.address]==1);
-        assert(t.validate().empty());
-        int64_t tsum=0; for(auto& kv:t.balances) tsum+=kv.second;
-        assert(tsum==t.issued_micro); // conservation: txs move value, never create it
-        // replay AFTER inclusion must also fail
-        assert(!t.submit_tx(good, why));
-        // persistence with txs: reload must replay identically
-        assert(t.save_chain("test_chain_tx.txt"));
-        Chain u(8); std::string why3;
-        assert(u.load_chain("test_chain_tx.txt", why3));
-        assert(u.blocks.back().hash==t.blocks.back().hash);
-        assert(u.balances[wb.address]==t.balances[wb.address]);
-        assert(u.tx_nonces[wa.address]==1);
-        assert(u.validate().empty());
-        std::remove("test_chain_tx.txt");
-    }
-    // ATTACK TESTS: forged difficulty + fake PoW must be rejected by validate() and load_chain()
-    {
-        // Honest chain at difficulty 16 (real grind, ~16 hashes/block).
-        Chain atk(11);
-        atk.difficulty = 16.0;
-        atk.mine(5, {{"alice",100}}, 1.0);
-        assert(atk.validate().empty());
-        // Attack 1: claim difficulty 1.0 for block 3 (easier lie).
-        // Re-hash block 3 AND re-link blocks 4,5 so the ONLY defect is the schedule lie.
-        Chain c1 = atk;
-        c1.blocks[3].difficulty = 1.0;
-        c1.blocks[3].hash = block_hash_of(c1.blocks[3]);
-        for(size_t i=4;i<c1.blocks.size();i++){ c1.blocks[i].prev_hash = c1.blocks[i-1].hash; c1.blocks[i].hash = block_hash_of(c1.blocks[i]); }
-        auto e1 = c1.validate();
-        bool saw_sched=false; for(auto& e:e1) if(e.find("difficulty schedule mismatch")!=std::string::npos) saw_sched=true;
-        assert(saw_sched);
-        // Attack 2: keep claimed difficulty 16 but use a nonce whose hash does NOT meet target.
-        // Re-link the tail so the only defect is the broken PoW.
-        Chain c2 = atk;
-        c2.blocks[2].nonce += 1;
-        c2.blocks[2].hash = block_hash_of(c2.blocks[2]);
-        int guard=0;
-        while(meets_difficulty(c2.blocks[2].hash, 16.0) && guard<10000){ c2.blocks[2].nonce++; c2.blocks[2].hash = block_hash_of(c2.blocks[2]); guard++; }
-        assert(guard<10000 && !meets_difficulty(c2.blocks[2].hash, 16.0));
-        for(size_t i=3;i<c2.blocks.size();i++){ c2.blocks[i].prev_hash = c2.blocks[i-1].hash; c2.blocks[i].hash = block_hash_of(c2.blocks[i]); }
-        auto e2 = c2.validate();
-        bool saw_pow=false; for(auto& e:e2) if(e.find("PoW target not met")!=std::string::npos) saw_pow=true;
-        assert(saw_pow);
-        // Attack 3: persist the schedule-lying chain; load_chain must refuse it.
-        assert(c1.save_chain("test_chain_atk.txt"));
-        Chain c3(1); std::string why4;
-        assert(!c3.load_chain("test_chain_atk.txt", why4));
-        std::remove("test_chain_atk.txt");
-        // Attack 4: honest difficulty-1 hashes but claim difficulty 1e6 upward.
-        Chain c4(21);
-        c4.difficulty = 1.0;
-        c4.mine(4, {{"mallory",100}}, 1.0);
-        for(size_t i=2;i<c4.blocks.size();i++) c4.blocks[i].difficulty = 1000000.0;
-        auto e4 = c4.validate();
-        bool saw_either=false; for(auto& e:e4) if(e.find("PoW target not met")!=std::string::npos || e.find("difficulty schedule mismatch")!=std::string::npos) saw_either=true;
-        assert(saw_either);
-        // Attack 5 (retarget): miner lies in delta_seconds to force difficulty DOWN.
-        // Schedule uses committed timestamps now, so lying about delta must NOT
-        // change the expected difficulty: a relinked chain whose ONLY lie is delta
-        // must still validate ONLY if its claimed difficulty matches timestamps.
-        {
-            Chain c5(31);
-            c5.difficulty = 16.0;
-            c5.mine(4, {{"alice",100}}, 1.0);
-            assert(c5.validate().empty());
-            // lie: pretend blocks took 1000x longer (delta huge) -> old rule would drop difficulty
-            Chain c5b = c5;
-            for(size_t i=1;i<c5b.blocks.size();i++) c5b.blocks[i].delta_seconds = 1e9;
-            // delta is NOT hash-bound (diagnostic only): chain must STILL validate,
-            // and expected difficulty must be unchanged (timestamps unchanged).
-            assert(c5b.validate().empty());
-            double w1 = Chain::expected_difficulty_at(c5.blocks, 2);
-            double w2 = Chain::expected_difficulty_at(c5b.blocks, 2);
-            assert(std::fabs(w1-w2) < 1e-12);
+        if (same_host >= 2) return;
+        // Eclipse resistance: cap concurrent dials per IPv4 first octet.
+        const size_t dot = host.find('.');
+        if (dot != std::string::npos) {
+            const std::string first_octet = host.substr(0, dot) + ".";
+            int same_octet = 0;
+            for (const auto& d : book->dialing) {
+                if (d.rfind(first_octet, 0) == 0) ++same_octet;
+            }
+            if (same_octet >= 8) return;
         }
-        // Attack 6 (genesis swap): relinked chain with a different genesis miner string.
-        {
-            Chain c6 = atk; // atk is the D=16 honest chain from above
-            c6.blocks[0].miner = "attacker-genesis";
-            c6.blocks[0].hash = block_hash_of(c6.blocks[0]);
-            for(size_t i=1;i<c6.blocks.size();i++){ c6.blocks[i].prev_hash = c6.blocks[i-1].hash; c6.blocks[i].hash = block_hash_of(c6.blocks[i]); }
-            // validate() alone cannot know canonical genesis; load_chain is the gate.
-            assert(c6.save_chain("test_chain_gen.txt"));
-            Chain c7(3); std::string why6;
-            assert(!c7.load_chain("test_chain_gen.txt", why6));
-            std::remove("test_chain_gen.txt");
-        }
+        book->dialing.insert(entry);
+        book->states[entry] = PeerState::Connecting;
+        ++book->outbound;
     }
-    std::cout << "ALL TESTS PASS (tong AER da phat hanh=" << c.issued_micro/double(MICRO_PER_COIN) << " AER)" << std::endl;
-    return 0;
+    std::thread([book, host, sport]() { dial_peer_loop(book, host, sport); }).detach();
 }
 
-static int cmd_demo(int n){
-    Chain c(42);
-    c.mine(n, {{"alice",50},{"bob",30},{"carol",20}}, 1.0);
-    std::cout << "tong_AER_da_phat_hanh=" << c.issued_micro/double(MICRO_PER_COIN) << " AER" << std::endl;
-    std::cout << "treasury_AER=" << c.balances["__treasury__"]/double(MICRO_PER_COIN) << std::endl;
-    std::cout << "difficulty=" << c.difficulty << std::endl;
-    std::cout << "validate_errors=" << c.validate().size() << std::endl;
-    std::cout << "tip=" << c.blocks.back().hash.substr(0,16) << "..." << std::endl;
-    return 0;
-}
-
-// Real miner flow (BIP39): mnemonic in miner_mnemonic.txt is the ONLY recovery secret.
-//   - First run: generate 256-bit entropy (OS RNG) -> 24-word BIP39 mnemonic -> seed
-//     via PBKDF2-HMAC-SHA512 (2048 rounds, standard) -> Ed25519 wallet. The 24 words
-//     are written to miner_mnemonic.txt and printed once. Anyone with those words
-//     owns the wallet -- same rule as every BIP39 wallet.
-//   - Later runs: read the 24 words, re-derive the same wallet. (Legacy miner_wallet.txt
-//     hex-seed wallets are still readable as a fallback if no mnemonic file exists.)
-// Chain persists to aurelia_chain.txt: reopening the node reloads + re-validates it.
-static int cmd_minehere(int nblocks){
-    const char* mn_path = "miner_mnemonic.txt";
-    const char* legacy_path = "miner_wallet.txt";
-    Wallet w;
+// Adds "host:port" to the book if new/valid, optionally persists immediately
+// (gossip-learned entries), and spawns a dial thread. Returns true if new.
+static bool book_learn(const std::shared_ptr<PeerBookState>& book, const std::string& host,
+                       uint16_t sport, bool persist_now) {
+    if (host.empty() || host.size() > 253 || sport == 0) return false;
+    for (char c : host) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u <= 32 || u == 127) return false;
+    }
+    const std::string entry = host + ":" + std::to_string(sport);
+    bool added = false;
+    bool should_dial = false;
     {
-        std::ifstream in(mn_path);
-        std::string mn;
-        if(in){
-            std::ostringstream ss; ss << in.rdbuf(); mn = ss.str();
-            // trim trailing newline/space
-            while(!mn.empty() && (mn.back()=='\n'||mn.back()=='\r'||mn.back()==' ')) mn.pop_back();
-            unsigned char ent[32];
-            if(bip39_mnemonic_to_entropy(mn, ent)){
-                auto seed64 = bip39_mnemonic_to_seed(mn, "");
-                w = Wallet::from_seed(seed64.data());
-                std::cout << "Loaded BIP39 wallet: " << w.address << std::endl;
-            } else {
-                std::cout << "ERROR: miner_mnemonic.txt is not a valid 24-word BIP39 phrase. Refusing to mine." << std::endl;
-                return 3;
+        std::lock_guard<std::mutex> lock(book->mutex);
+        if (book->known.count(entry) == 0 && book->known.size() >= 256) {
+            // Evict the least recently learned entry to bound the book
+            // (its line may remain in the peers file; the in-memory book
+            // is the working set and relearns are deduped on load).
+            auto victim = book->last_seen.begin();
+            for (auto it = book->last_seen.begin(); it != book->last_seen.end(); ++it) {
+                if (victim == book->last_seen.end() || it->second < victim->second) victim = it;
+            }
+            if (victim != book->last_seen.end()) {
+                book->known.erase(victim->first);
+                book->persisted.erase(victim->first);
+                book->last_seen.erase(victim);
+            } else if (!book->known.empty()) {
+                book->known.erase(book->known.begin());
+            }
+        }
+        if (book->known.insert(entry).second) {
+            added = true;
+            should_dial = true;
+            book->last_seen[entry] = ++book->tick;
+            book->learned_at[entry] = std::chrono::steady_clock::now();
+            book->states[entry] = PeerState::Candidate;
+            if (!book->quality.count(entry)) book->quality[entry] = 0.5;
+            if (persist_now && !book->file.empty()) {
+                book->persisted.insert(entry);
+                std::ofstream out(book->file, std::ios::app);
+                out << entry << "\n";
             }
         } else {
-            // legacy hex seed fallback (pre-BIP39 wallets keep working)
-            std::ifstream lin(legacy_path);
-            std::string seedhex;
-            if(lin) std::getline(lin, seedhex);
-            auto hv = [](char c)->int{ if(c>='0'&&c<='9') return c-'0'; if(c>='a'&&c<='f') return c-'a'+10; return c-'A'+10; };
-            if(seedhex.size()==64){
-                unsigned char seed[32];
-                for(int i=0;i<32;i++) seed[i]=(unsigned char)((hv(seedhex[2*i])<<4)|hv(seedhex[2*i+1]));
-                w = Wallet::from_seed(seed);
-                std::cout << "Loaded legacy hex-seed wallet: " << w.address << std::endl;
-                std::cout << "(Tip: delete miner_wallet.txt and rerun to migrate to a 24-word BIP39 phrase.)" << std::endl;
-            } else {
-                unsigned char ent[32];
-                ed::secure_random_bytes(ent,32); // OS CSPRNG (see ed25519_sodium.h)
-                std::string mn2 = bip39_entropy_to_mnemonic(ent);
-                auto seed64 = bip39_mnemonic_to_seed(mn2, "");
-                w = Wallet::from_seed(seed64.data());
-                std::ofstream out(mn_path);
-                out << mn2 << std::endl;
-                out.close();
-                std::cout << "NEW BIP39 wallet created: " << w.address << std::endl;
-                std::cout << "YOUR 24-WORD RECOVERY PHRASE (write it down, keep secret -- this phrase IS the wallet):" << std::endl;
-                std::cout << mn2 << std::endl;
-                std::cout << "Saved to miner_mnemonic.txt (KEEP SECRET). Delete that file and the wallet is gone unless you saved the words." << std::endl;
+            book->last_seen[entry] = ++book->tick;
+            book->learned_at[entry] = std::chrono::steady_clock::now();
+            // Refresh: gossip re-teaches us this peer; revive dialing if a
+            // previous dial loop gave up after repeated failures.
+            if (book->dialing.count(entry) == 0) should_dial = true;
+            if (book->states[entry] != PeerState::Active) book->states[entry] = PeerState::Candidate;
+            if (!book->quality.count(entry)) book->quality[entry] = 0.5;
+        }
+    }
+    if (should_dial) book_spawn_dial(book, host, sport);
+    return added;
+}
+
+static bool decode_addr_payload(const Bytes& payload,
+                                std::vector<std::pair<std::string, uint16_t>>& addrs) {
+    try {
+        Reader r(payload);
+        const size_t n = r.compact_size();
+        if (n > 256) return false;
+        addrs.clear();
+        for (size_t i = 0; i < n; ++i) {
+            const size_t hlen = r.compact_size();
+            if (hlen == 0 || hlen > 253) return false;
+            Bytes hb = r.bytes(hlen);
+            const uint16_t port = r.u16();
+            if (port == 0) return false;
+            addrs.emplace_back(std::string(hb.begin(), hb.end()), port);
+        }
+        return r.empty();
+    } catch (const SerializeError&) {
+        return false;
+    }
+}
+
+static bool send_addr_snapshot(TcpConnection& conn, const std::shared_ptr<PeerBookState>& book,
+                               std::string& err) {
+    std::vector<std::pair<std::string, uint16_t>> snapshot;
+    if (book) {
+        std::lock_guard<std::mutex> lock(book->mutex);
+        for (const auto& entry : book->known) {
+            if (snapshot.size() >= 16) break;
+            const size_t colon = entry.rfind(':');
+            if (colon == std::string::npos) continue;
+            uint16_t pnum = 0;
+            try {
+                pnum = static_cast<uint16_t>(std::stoul(entry.substr(colon + 1)));
+            } catch (...) {
+                continue;
+            }
+            if (pnum != 0) snapshot.emplace_back(entry.substr(0, colon), pnum);
+        }
+    }
+    Writer w;
+    w.compact_size(snapshot.size());
+    for (const auto& [h, p] : snapshot) {
+        w.compact_size(h.size());
+        w.bytes(h.data(), h.size());
+        w.u16(p);
+    }
+    return send_net_message(conn, NetMessageType::kAddr, w.take(), err);
+}
+
+// Receives the next non-gossip message, learning from (and answering)
+// gossip interleaved by the peer. Used by sync clients so unsolicited
+// address gossip cannot break request/response flows.
+static bool recv_skip_gossip(TcpConnection& conn, NetMessage& out, std::string& err,
+                             const std::shared_ptr<PeerBookState>& book) {
+    while (true) {
+        if (!conn.recv_message(out, err)) return false;
+        if (out.type == NetMessageType::kAddr) {
+            if (book) {
+                std::vector<std::pair<std::string, uint16_t>> addrs;
+                if (decode_addr_payload(out.payload, addrs)) {
+                    for (const auto& [h, p] : addrs) book_learn(book, h, p, false);
+                }
+            }
+            continue;
+        }
+        if (out.type == NetMessageType::kGetAddr) {
+            if (book) {
+                std::string serr;
+                (void)send_addr_snapshot(conn, book, serr);
+            }
+            continue;
+        }
+        return true;
+    }
+}
+
+//_gossip-only discovery loop: periodically asks a few known peers for their
+//address books without syncing blocks. Learning is deduped by the book set,
+//bounded per round, and entries only persist via the dial loop after a
+//successful sync (poisoning resistance). Runs independently of the sync
+//dial threads but shares the same book/dial lifecycle.
+static void discovery_loop(const std::shared_ptr<PeerBookState>& book) {
+    std::mt19937 rng(static_cast<unsigned>(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    while (!g_shutdown) {
+        std::this_thread::sleep_for(std::chrono::seconds(20));
+        if (g_shutdown) break;
+        std::vector<std::string> candidates;
+        {
+            std::lock_guard<std::mutex> lock(book->mutex);
+            const auto now = std::chrono::steady_clock::now();
+            // Expiration sweep: gossip-only entries not re-learned for >1h.
+            for (auto it = book->learned_at.begin(); it != book->learned_at.end();) {
+                if (book->persisted.count(it->first) == 0 && book->dialing.count(it->first) == 0 &&
+                    now - it->second > std::chrono::hours(1)) {
+                    book->known.erase(it->first);
+                    book->last_seen.erase(it->first);
+                    book->states.erase(it->first);
+                    book->quality.erase(it->first);
+                    it = book->learned_at.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            candidates.assign(book->known.begin(), book->known.end());
+        }
+        std::shuffle(candidates.begin(), candidates.end(), rng);
+        int queried = 0;
+        for (const auto& entry : candidates) {
+            if (queried >= 3 || g_shutdown) break;
+            const size_t colon = entry.rfind(':');
+            if (colon == std::string::npos) continue;
+            const std::string host = entry.substr(0, colon);
+            uint16_t sport = 0;
+            try {
+                sport = static_cast<uint16_t>(std::stoul(entry.substr(colon + 1)));
+            } catch (...) {
+                continue;
+            }
+            if (sport == 0) continue;
+            TcpConnection conn;
+            std::string err;
+            if (!conn.connect_to(host, sport, err)) continue;
+            HelloPayload hello = make_hello(*book->node);
+            hello.version = 3; // gossip-capable client
+            HelloPayload remote;
+            if (!perform_hello(conn, hello, remote, err)) continue;
+            Writer w;
+            w.u64(0);
+            if (!send_net_message(conn, NetMessageType::kGetAddr, w.take(), err)) continue;
+            NetMessage msg;
+            if (!conn.recv_message(msg, err) || msg.type != NetMessageType::kAddr) continue;
+            ++queried;
+            std::vector<std::pair<std::string, uint16_t>> addrs;
+            if (decode_addr_payload(msg.payload, addrs)) {
+                for (const auto& [h, p] : addrs) book_learn(book, h, p, false);
             }
         }
     }
-    Chain c(12345);
-    // Reload persisted chain if present (previous mining sessions continue seamlessly).
-    {
-        std::string why;
-        if(c.load_chain("aurelia_chain.txt", why)){
-            std::cout << "Loaded persisted chain: height=" << (c.blocks.size()-1)
-                      << " issued=" << c.issued_micro/double(MICRO_PER_COIN) << " AER validate_errors=" << c.validate().size() << std::endl;
-        } else {
-            std::cout << "No valid persisted chain (" << why << ") -- starting from genesis." << std::endl;
-            c = Chain(12345);
-        }
+}
+
+static void handle_peer(TcpConnection& conn, const ConsensusParams& params, NodeContext& node,
+                        const std::shared_ptr<PeerBookState>& book) {
+    std::string err;
+    HelloPayload remote;
+    Bytes remote_pub;
+    if (!perform_hello(conn, make_hello(node), remote, err, &remote_pub) ||
+        remote.chain_id != params.chain_id) {
+        std::cerr << "handshake failed: " << err << "\n";
+        // Only peers that actually sent bytes count toward the ban: idle
+        // connections that simply close must not poison a shared IP.
+        if (conn.rx_bytes() > 0) ip_note_handshake_failure(conn.peer_address());
+        return;
     }
-    if(c.blocks.size()<=1) c.difficulty = 100000000.0; // REAL grind start (~600s/block pace on large miners)
-    // Mine one unit at a time and persist after EVERY unit (atomic save).
-    // A crash/kill/power loss mid-session then loses at most the single unit
-    // currently being ground -- never the whole session's earnings.
-    auto mine_t0 = std::chrono::steady_clock::now();
-    int mined_this_session = 0;
-    for(int i=0;i<nblocks;i++){
-        c.mine(1, {{w.address, 100}}, 1.0);
-        mined_this_session++;
-        if(!c.save_chain("aurelia_chain.txt")){
-            std::cout << "ERROR: could not save chain at height " << (c.blocks.size()-1) << " -- stopping" << std::endl;
+    ip_handshake_reset(conn.peer_address());
+    std::cout << "peer height=" << remote.height << " nonce=" << remote.nonce << "\n";
+    if (book && remote.version >= 3) {
+        // Gossip-capable peer (v3 sync client): share our known endpoints
+        // unsolicited-newstyle. Clients below v3 never receive unsolicited
+        // messages, so their request/response flows cannot break.
+        (void)send_addr_snapshot(conn, book, err);
+    }
+    // Address gossip is query/response only (kGetAddr -> kAddr, handled in
+    // the message loop below): unsolicited messages here would corrupt the
+    // request/response flows of fetch/headers/gettx clients.
+    // Peer score: malformed/unknown messages deduct points; at <= 0 the
+    // connection is dropped. Syntactically valid but mempool-rejected
+    // transactions are NOT penalized (they may be valid for another tip).
+    int peer_score = 100;
+    while (true) {
+        NetMessage msg;
+        if (!conn.recv_message(msg, err)) break;
+        if (msg.type == NetMessageType::kBlock) {
+            Block block;
+            if (!decode_block_payload(msg.payload, block)) {
+                std::cerr << "bad block payload\n";
+                break;
+            }
+            uint64_t now = 0; // 0 = ChainState uses the current system time
+            if (!node.accept_block_persist(block, now, err)) {
+                if (err.find("duplicate") != std::string::npos) continue;
+                std::cerr << "reject block: " << err << "\n";
+                break;
+            }
+            std::cout << "height=" << node.chain_height() << "\n";
+        } else if (msg.type == NetMessageType::kGetBlock) {
+            Block requested;
+            bool found = false;
+            if (msg.payload.size() == 64) {
+                Hash512 hash;
+                std::copy(msg.payload.begin(), msg.payload.end(), hash.begin());
+                found = node.load_block_by_hash(hash, requested, err);
+            } else if (msg.payload.size() >= 8) {
+                Reader r(msg.payload);
+                uint64_t height = 0;
+                try { height = r.u64(); } catch (...) { height = 0; }
+                found = node.load_block_by_height(static_cast<uint32_t>(height), requested, err);
+            }
+            if (found) {
+                (void)send_net_message(conn, NetMessageType::kBlock, encode_block_payload(requested), err);
+            } else {
+                (void)send_net_message(conn, NetMessageType::kBlockNotFound, {}, err);
+            }
+        } else if (msg.type == NetMessageType::kGetTx) {
+            if (msg.payload.size() == 32) {
+                Hash256 txid;
+                std::copy(msg.payload.begin(), msg.payload.end(), txid.begin());
+                Transaction found_tx;
+                uint32_t height = 0;
+                if (node.find_transaction(txid, found_tx, height, err)) {
+                    (void)send_net_message(conn, NetMessageType::kTx, found_tx.serialize_full(), err);
+                } else {
+                    (void)send_net_message(conn, NetMessageType::kTxNotFound, {}, err);
+                }
+            }
+        } else if (msg.type == NetMessageType::kGetHeaders) {
+            uint64_t start = 0;
+            if (msg.payload.size() >= 8) {
+                Reader r(msg.payload);
+                try { start = r.u64(); } catch (...) { start = 0; }
+            }
+            std::vector<BlockHeader> headers;
+            uint64_t tip = node.chain_height();
+            // Overflow-safe cap: start is peer-controlled and may be near
+            // UINT64_MAX, where start + 2000 would wrap.
+            uint64_t end = tip;
+            if (start <= tip && tip - start >= 1999) end = start + 1999;
+            for (uint64_t h = start; h <= end; ++h) {
+                Block b;
+                if (!node.load_block_by_height(static_cast<uint32_t>(h), b, err)) break;
+                headers.push_back(b.header);
+            }
+            (void)send_net_message(conn, NetMessageType::kHeaders,
+                                   encode_headers_payload(headers), err);
+        } else if (msg.type == NetMessageType::kTx) {
+            Transaction tx;
+            if (tx.deserialize_full(msg.payload)) {
+                (void)node.accept_transaction(tx, err);
+            } else if ((peer_score -= 15) <= 0) {
+                std::cerr << "peer score exhausted (malformed tx)\n";
+                { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                break;
+            }
+        } else if (msg.type == NetMessageType::kPing) {
+            (void)send_net_message(conn, NetMessageType::kPong, {}, err);
+        } else if (msg.type == NetMessageType::kGetAddr) {
+            (void)send_addr_snapshot(conn, book, err);
+        } else if (msg.type == NetMessageType::kAddr) {
+            std::vector<std::pair<std::string, uint16_t>> addrs;
+            if (!decode_addr_payload(msg.payload, addrs)) {
+                if ((peer_score -= 15) <= 0) {
+                    std::cerr << "peer score exhausted (malformed addr gossip)\n";
+                    { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                    break;
+                }
+            } else if (book) {
+                for (const auto& [h, p] : addrs) book_learn(book, h, p, false);
+            }
+        } else if ((peer_score -= 15) <= 0) {
+            std::cerr << "peer score exhausted (unknown message type)\n";
+            { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                ip_ban(conn.peer_address(), std::chrono::seconds(300));
             break;
         }
-        std::cout << "Da dao don-vi thu " << (c.blocks.size()-1) << " (saved)" << std::endl;
     }
-    auto mine_t1 = std::chrono::steady_clock::now();
-    double mine_secs = std::chrono::duration<double>(mine_t1-mine_t0).count();
-    double bal_aer = c.balances[w.address] / double(MICRO_PER_COIN);
-    std::cout << "Thoi gian dao AER: " << mine_secs << " giay" << std::endl;
-    std::cout << "Da dao them phien nay: " << mined_this_session << " don-vi phat hanh" << std::endl;
-    std::cout << "Wallet " << w.address << " balance: " << bal_aer << " AER" << std::endl;
-    double treas_aer = c.balances["__treasury__"] / double(MICRO_PER_COIN);
-    std::cout << "Treasury (5%): " << treas_aer << " AER" << std::endl;
-    std::cout << "Issued total: " << c.issued_micro/double(MICRO_PER_COIN) << " AER, validate_errors=" << c.validate().size() << std::endl;
-    // (No demo/self transfers fired here: minehere ONLY mines. Real transfers
-    // go through `send` / web-wallet `sendraw`, signed by the owner.)
-    {
-        std::ofstream st("miner_state.txt");
-        st << "wallet=" << w.address << std::endl;
-        st << "height=" << (c.blocks.size()-1) << std::endl;
-        st << "balance_micro=" << c.balances[w.address] << std::endl;
-        st << "treasury_micro=" << c.balances["__treasury__"] << std::endl;
-        st << "issued_micro=" << c.issued_micro << std::endl;
-        st << "tip=" << c.blocks.back().hash << std::endl;
-    }
-    // Persist the full chain, then prove it reloads cleanly (round-trip check).
-    bool saved = c.save_chain("aurelia_chain.txt");
-    std::cout << "State saved to miner_state.txt; chain " << (saved?"saved to":"FAILED to save to") << " aurelia_chain.txt" << std::endl;
-    if(saved){
-        Chain verify(999);
-        std::string why;
-        bool ok = verify.load_chain("aurelia_chain.txt", why);
-        bool tipmatch = ok && verify.blocks.back().hash == c.blocks.back().hash;
-        std::cout << "Chain reload check: " << (ok&&tipmatch?"OK (tip matches, balances replayed)":"FAIL "+why) << std::endl;
-        if(!(ok&&tipmatch)) return 4;
-    }
-    return c.validate().empty()?0:2;
 }
 
-// Shared BIP39 wallet load/create used by wallet/balance/send/minehere.
-// Returns false only on a corrupt mnemonic file (refuses to guess).
-static bool load_or_create_wallet(Wallet& w, bool create_if_missing){
-    const char* mn_path = "miner_mnemonic.txt";
-    std::ifstream in(mn_path);
-    if(in){
-        std::ostringstream ss; ss << in.rdbuf(); std::string mn = ss.str();
-        while(!mn.empty() && (mn.back()=='\n'||mn.back()=='\r'||mn.back()==' ')) mn.pop_back();
-        unsigned char ent[32];
-        if(!bip39_mnemonic_to_entropy(mn, ent)){
-            std::cout << "ERROR: miner_mnemonic.txt is not a valid 24-word BIP39 phrase. Refusing." << std::endl;
-            return false;
-        }
-        auto seed64 = bip39_mnemonic_to_seed(mn, "");
-        w = Wallet::from_seed(seed64.data());
-        return true;
+constexpr size_t kHeaderWireSize = 216;
+
+static Bytes encode_headers_payload(const std::vector<BlockHeader>& headers) {
+    Writer w;
+    w.compact_size(headers.size());
+    for (const auto& h : headers) w.bytes(h.serialize());
+    return w.take();
+}
+
+static bool decode_headers_payload(const Bytes& payload, std::vector<BlockHeader>& headers) {
+    Reader r(payload);
+    size_t count = 0;
+    try { count = r.compact_size(); } catch (...) { return false; }
+    if (count > kMaxBlockTransactions || r.remaining() != count * kHeaderWireSize) return false;
+    headers.clear();
+    headers.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        Bytes raw;
+        try { raw = r.bytes(kHeaderWireSize); } catch (...) { return false; }
+        BlockHeader h;
+        if (!h.deserialize(raw)) return false;
+        headers.push_back(h);
     }
-    if(!create_if_missing) return false;
-    unsigned char ent[32];
-    ed::secure_random_bytes(ent,32); // OS CSPRNG (see ed25519_sodium.h)
-    std::string mn2 = bip39_entropy_to_mnemonic(ent);
-    auto seed64 = bip39_mnemonic_to_seed(mn2, "");
-    w = Wallet::from_seed(seed64.data());
-    std::ofstream out(mn_path); out << mn2 << std::endl; out.close();
-    std::cout << "NEW BIP39 wallet created: " << w.address << std::endl;
-    std::cout << "YOUR 24-WORD RECOVERY PHRASE (keep secret -- this phrase IS the wallet):" << std::endl;
-    std::cout << mn2 << std::endl;
-    std::cout << "Saved to miner_mnemonic.txt (KEEP SECRET)." << std::endl;
     return true;
 }
-static bool open_chain(Chain& c){
-    std::string why;
-    if(c.load_chain("aurelia_chain.txt", why)) return true;
-    c = Chain(12345);
-    return false;
-}
-static int64_t parse_aer_amount(const std::string& s, bool& ok){
-    ok=false; if(s.empty()) return 0;
-    // decimal AER -> micro, exact (max 8 decimal places)
-    size_t dot = s.find('.');
-    std::string ip = dot==std::string::npos ? s : s.substr(0,dot);
-    std::string fp = dot==std::string::npos ? "" : s.substr(dot+1);
-    if(fp.size()>8) return 0;
-    if(ip.empty()) ip="0";
-    for(char ch: ip) if(ch<'0'||ch>'9') return 0;
-    for(char ch: fp) if(ch<'0'||ch>'9') return 0;
-    while(fp.size()<8) fp+="0";
-    try{
-        int64_t v = std::stoll(ip)*MICRO_PER_COIN + (fp.empty()?0:std::stoll(fp));
-        ok=true; return v;
-    }catch(...){ return 0; }
-}
 
-static int cmd_wallet(){
-    Wallet w;
-    if(!load_or_create_wallet(w, true)) return 3;
-    Chain c(12345); bool had = open_chain(c);
-    int64_t bal=0; auto it=c.balances.find(w.address); if(it!=c.balances.end()) bal=it->second;
-    std::cout << "address: " << w.address << std::endl;
-    std::cout << "balance: " << bal/double(MICRO_PER_COIN) << " AER" << std::endl;
-    std::cout << "chain: " << (had?"loaded height=":"fresh genesis, height=0 (no aurelia_chain.txt yet)") << std::endl;
-    if(had) std::cout << (c.blocks.size()-1) << " tip=" << c.blocks.back().hash.substr(0,16) << "..." << std::endl;
-    std::cout << "recovery: 24 words in miner_mnemonic.txt (KEEP SECRET)" << std::endl;
-    return 0;
-}
-static int cmd_balance(const std::string& addr_arg){
-    Chain c(12345); bool had = open_chain(c);
-    std::string addr = addr_arg;
-    if(addr.empty()){
-        Wallet w; if(!load_or_create_wallet(w,false)){ std::cout<<"no wallet found (run: wallet)"<<std::endl; return 3; }
-        addr = w.address;
+// Header-first sync against one peer; defined below with cmd_sync.
+static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& node, std::string& err,
+                           const std::shared_ptr<PeerBookState>& book = nullptr);
+
+static int cmd_serve(uint16_t port, const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    // Heap-owned so detached peer threads keep the node alive by shared_ptr
+    // capture instead of referencing this stack frame.
+    auto node_ptr = std::make_shared<NodeContext>(params);
+    NodeContext& node = *node_ptr;
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
     }
-    int64_t bal=0; auto it=c.balances.find(addr); if(it!=c.balances.end()) bal=it->second;
-    std::cout << "address: " << addr << std::endl;
-    std::cout << "balance: " << bal/double(MICRO_PER_COIN) << " AER (" << bal << " micro)" << std::endl;
-    std::cout << "chain_height: " << (c.blocks.size()-1) << (had?"":" (genesis only -- no chain file)") << std::endl;
-    return 0;
-}
-static int cmd_send(const std::string& to, const std::string& amt_s, const std::string& fee_s){
-    if(to.empty()||amt_s.empty()){ std::cout<<"usage: send <to_address> <amount_AER> [fee_AER]"<<std::endl; return 3; }
-    bool ok1=false, ok2=true;
-    int64_t amount = parse_aer_amount(amt_s, ok1);
-    int64_t fee = fee_s.empty() ? (MICRO_PER_COIN/100) : parse_aer_amount(fee_s, ok2);
-    if(!ok1||!ok2||amount<=0||fee<0){ std::cout<<"bad amount/fee"<<std::endl; return 3; }
-    Wallet w; if(!load_or_create_wallet(w,false)){ std::cout<<"no wallet (run: wallet first)"<<std::endl; return 3; }
-    Chain c(12345); open_chain(c);
-    if(c.blocks.size()<=1) c.difficulty = 100000000.0;
-    uint64_t nonce = c.tx_nonces[w.address];
-    unsigned char sig[64];
-    w.sign_transfer(sig, to, amount, fee, nonce);
-    Tx t; t.from=w.address; t.pk_hex=tohex_str(w.pk,32); t.to=to; t.amount=amount; t.fee=fee; t.nonce=nonce; t.sig_hex=tohex_str(sig,64);
-    std::string why;
-    if(!c.submit_tx(t, why)){ std::cout<<"send rejected: "<<why<<std::endl; return 2; }
-    std::cout << "signed tx queued (nonce " << nonce << ", amount " << amount/double(MICRO_PER_COIN)
-              << " AER, fee " << fee/double(MICRO_PER_COIN) << " AER); mining 1 block to include it..." << std::endl;
-    c.mine(1, {{w.address,100}}, 1.0);
-    if(!c.save_chain("aurelia_chain.txt")){ std::cout<<"ERROR: could not save chain"<<std::endl; return 4; }
-    auto errs = c.validate();
-    std::cout << "included at height " << (c.blocks.size()-1) << " validate_errors=" << errs.size() << std::endl;
-    for(auto& e: errs) std::cout << "  - " << e << std::endl;
-    std::cout << "sender balance: " << c.balances[w.address]/double(MICRO_PER_COIN) << " AER" << std::endl;
+    TcpListener listener;
+    if (!listener.listen(port, err)) {
+        std::cerr << "listen failed: " << err << "\n";
+        return 1;
+    }
     {
-        auto it=c.balances.find(to);
-        std::cout << "recipient balance: " << (it==c.balances.end()?0:it->second)/double(MICRO_PER_COIN) << " AER" << std::endl;
+        // Optional P2P transport TLS (server side): set both
+        // AURELIA_P2P_TLS_CERT and AURELIA_P2P_TLS_KEY (self-signed fine for
+        // regtest; CA chain in production). Clients opt in with
+        // AURELIA_P2P_TLS_PIN_SHA256 and/or AURELIA_P2P_TLS_CA. AUTH2 identity
+        // authentication runs inside TLS; TLS does not replace it.
+        const char* p2p_cert = std::getenv("AURELIA_P2P_TLS_CERT");
+        const char* p2p_key = std::getenv("AURELIA_P2P_TLS_KEY");
+        const bool have_cert = p2p_cert && *p2p_cert;
+        const bool have_key = p2p_key && *p2p_key;
+        if (have_cert != have_key) {
+            std::cerr << "P2P TLS requires both AURELIA_P2P_TLS_CERT and AURELIA_P2P_TLS_KEY\n";
+            return 1;
+        }
+        const char* tls_mode_env = std::getenv("AURELIA_P2P_TLS_MODE");
+        if (!have_cert && tls_mode_env && std::strcmp(tls_mode_env, "required") == 0) {
+            std::cerr << "P2P TLS required but no certificate configured\n";
+            return 1;
+        }
+        if (have_cert && std::getenv("AURELIA_P2P_TLS_AUTOPROVISION") &&
+            std::getenv("AURELIA_P2P_TLS_AUTOPROVISION")[0] == '1') {
+            if (!ensure_self_signed_cert(p2p_cert, p2p_key, "localhost", err)) {
+                std::cerr << "P2P TLS autoprovision failed: " << err << "\n";
+                return 1;
+            }
+            std::cout << "P2P TLS: self-signed certificate provisioned (regtest/dev)\n";
+        }
+        if (have_cert && !listener.enable_tls(p2p_cert, p2p_key, err)) {
+            std::cerr << "P2P TLS setup failed: " << err << "\n";
+            return 1;
+        }
+        if (have_cert) std::cout << "P2P transport: TLS enabled\n";
     }
-    return errs.empty()?0:2;
-}
-// Next valid tx nonce for an address (0 for a fresh address). The browser web
-// wallet signs offline, so the user reads this from their node and signs with
-// it; the node re-checks it on submission (replay/gap still rejected).
-static int cmd_nonce(const std::string& addr_arg){
-    Chain c(12345); open_chain(c);
-    std::string addr = addr_arg;
-    if(addr.empty()){
-        Wallet w; if(!load_or_create_wallet(w,false)){ std::cout<<"no wallet found (run: wallet)"<<std::endl; return 3; }
-        addr = w.address;
+    std::cout << "serving chain_id=" << params.chain_id << " height=" << node.chain_height()
+              << " port=" << port << " (multi-peer)\n";
+    // Seed-peer bootstrapping with a persistent peer book. Outbound peers
+    // come from (a) the peers file next to storage (<storage>.peers, one
+    // "host:port" per line) and (b) AURELIA_SEED_PEERS="host:port,...".
+    // Each peer gets a thread that header-first syncs now and re-syncs every
+    // 15 seconds while the node runs; seeds that sync successfully are
+    // appended to the peers file so the next restart dials them again.
+    auto book = std::make_shared<PeerBookState>();
+    book->node = node_ptr;
+    {
+        if (!storage_path.empty()) book->file = storage_path + ".peers";
+        std::vector<std::pair<std::string, uint16_t>> dial;
+        auto consider = [&](const std::string& entry, bool from_file) {
+            const size_t colon = entry.rfind(':');
+            if (colon == std::string::npos || colon + 1 >= entry.size()) return;
+            uint16_t sport = 0;
+            try {
+                sport = static_cast<uint16_t>(std::stoul(entry.substr(colon + 1)));
+            } catch (...) {
+                return;
+            }
+            if (sport == 0) return;
+            const std::string host = entry.substr(0, colon);
+            const std::string key = host + ":" + std::to_string(sport);
+            std::lock_guard<std::mutex> lock(book->mutex);
+            if (book->known.insert(key).second) {
+                dial.emplace_back(host, sport);
+                if (from_file) book->persisted.insert(key);
+            }
+        };
+        if (!book->file.empty()) {
+            std::ifstream in(book->file);
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                consider(line, true);
+            }
+        }
+        if (const char* seeds_env = std::getenv("AURELIA_SEED_PEERS")) {
+            std::string seeds(seeds_env);
+            size_t pos = 0;
+            while (pos <= seeds.size()) {
+                const size_t comma = seeds.find(',', pos);
+                consider(seeds.substr(pos, comma == std::string::npos ? std::string::npos
+                                                                      : comma - pos),
+                         false);
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+        for (const auto& [host, sport] : dial) {
+            book_spawn_dial(book, host, sport);
+        }
+        std::thread([book]() { discovery_loop(book); }).detach();
     }
-    uint64_t n=0; auto it=c.tx_nonces.find(addr); if(it!=c.tx_nonces.end()) n=it->second;
-    std::cout << "address: " << addr << std::endl;
-    std::cout << "nonce: " << n << std::endl;
+    listener.set_nonblocking(true);
+    constexpr int kMaxPeers = 64;
+    while (!g_shutdown) {
+        auto* conn = new TcpConnection();
+        if (!listener.accept(*conn, err)) {
+            delete conn;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        const std::string peer_ip = conn->peer_address();
+        if (ip_banned(peer_ip)) {
+            delete conn;
+            continue;
+        }
+        if (!ip_acquire(peer_ip)) {
+            delete conn;
+            continue;
+        }
+        int current = g_peer_count.fetch_add(1);
+        if (current >= kMaxPeers) {
+            g_peer_count.fetch_sub(1);
+            ip_release(peer_ip);
+            delete conn;
+            continue;
+        }
+        std::thread([conn, &params, node_ptr, book, peer_ip]() {
+            handle_peer(*conn, params, *node_ptr, book);
+            conn->close();
+            delete conn;
+            ip_release(peer_ip);
+            g_peer_count.fetch_sub(1);
+        }).detach();
+    }
+    // Graceful drain: peer threads keep the node alive via shared_ptr and
+    // exit on their socket timeouts; wait (bounded) so shutdown does not
+    // abort in-flight block acceptance mid-write.
+    for (int waited_ms = 0; g_peer_count.load() > 0 && waited_ms < 65000; waited_ms += 100) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (g_peer_count.load() > 0) {
+        std::cerr << "shutdown: giving up on " << g_peer_count.load()
+                  << " peer thread(s) after timeout\n";
+    }
     return 0;
 }
-// Submit an externally-signed transfer (canonical form from the web wallet:
-// from~pk~to~amount~fee~nonce~sig) WITHOUT holding the sender's keys here.
-// Everything is re-validated exactly like a local send (address<->pk binding,
-// Ed25519 signature, nonce, balance); then 1 block is mined to include it and
-// the chain is saved atomically and reloaded as proof.
-static int cmd_sendraw(const std::string& canon_arg){
-    std::string canon = canon_arg;
-    // trim surrounding whitespace/quotes/newlines a copy-paste may add
-    while(!canon.empty()){ char ch=canon.front(); if(ch==' '||ch=='\t'||ch=='\r'||ch=='\n'||ch=='"'||ch=='\'') canon.erase(canon.begin()); else break; }
-    while(!canon.empty()){ char ch=canon.back(); if(ch==' '||ch=='\t'||ch=='\r'||ch=='\n'||ch=='"'||ch=='\'') canon.pop_back(); else break; }
-    if(canon.empty()){ std::cout<<"usage: sendraw <from~pk~to~amount~fee~nonce~sig> (paste the signed string from the web wallet)"<<std::endl; return 3; }
-    if(canon.find('~')==std::string::npos){ std::cout<<"sendraw rejected: not in canonical from~pk~to~amount~fee~nonce~sig form"<<std::endl; return 3; }
-    std::vector<std::string> tf = split_tx_fields(canon);
-    if(tf.size()!=7){ std::cout<<"sendraw rejected: expected 7 '~'-separated fields, got "<<tf.size()<<std::endl; return 3; }
-    Tx t; t.from=tf[0]; t.pk_hex=tf[1]; t.to=tf[2]; t.sig_hex=tf[6];
-    if(!parse_i64_strict(tf[3], t.amount) || !parse_i64_strict(tf[4], t.fee) || !parse_u64_strict(tf[5], t.nonce)){
-        std::cout<<"sendraw rejected: unparsable amount/fee/nonce"<<std::endl; return 3;
+
+static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
+                    const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
     }
-    Chain c(12345); bool had = open_chain(c);
-    if(c.blocks.size()<=1){
-        // No store file yet: keep the lab start difficulty so the mined block is
-        // real PoW work, same rule as cmd_send.
-        c.difficulty = 100000000.0;
+    auto wallet = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    if (!wallet) {
+        std::cerr << "wallet unavailable\n";
+        return 1;
     }
-    std::string why;
-    if(!c.submit_tx(t, why)){ std::cout<<"sendraw rejected: "<<why<<std::endl; return 2; }
-    // Include it by mining 1 block paying the local wallet (fee goes to it).
-    Wallet w; std::string payee = t.from;
-    if(load_or_create_wallet(w,false)) payee = w.address;
-    c.mine(1, {{payee,100}}, 1.0);
-    if(!c.save_chain("aurelia_chain.txt")){ std::cout<<"ERROR: could not save chain"<<std::endl; return 4; }
-    // Reload from disk: proves the atomic save round-trips and the tx validates
-    // from the persisted form.
-    Chain v(12345); std::string why2;
-    if(!v.load_chain("aurelia_chain.txt", why2)){ std::cout<<"ERROR: saved chain failed to reload: "<<why2<<std::endl; return 4; }
-    auto errs = v.validate();
-    std::cout << "accepted externally-signed tx (nonce " << t.nonce << ", amount " << t.amount/double(MICRO_PER_COIN)
-              << " AER, fee " << t.fee/double(MICRO_PER_COIN) << " AER); included at height " << (v.blocks.size()-1)
-              << " validate_errors=" << errs.size() << std::endl;
-    std::cout << "chain had store file=" << (had?1:0) << " sender balance now: "
-              << v.balances[t.from]/double(MICRO_PER_COIN) << " AER, recipient: "
-              << v.balances[t.to]/double(MICRO_PER_COIN) << " AER" << std::endl;
-    for(auto& e: errs) std::cout << "  - " << e << std::endl;
-    return errs.empty()?0:2;
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "connect failed: " << err << "\n";
+        return 1;
+    }
+    HelloPayload remote;
+    if (!perform_hello(conn, make_hello(node), remote, err) || remote.chain_id != params.chain_id) {
+        std::cerr << "handshake failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "connected peer height=" << remote.height << "\n";
+    const uint64_t genesis_time = node.chain().tip().header.timestamp;
+    for (uint64_t i = 0; i < blocks; ++i) {
+        uint64_t height = node.chain().height() + 1;
+        uint64_t timestamp = genesis_time + params.block_interval_seconds * height;
+        Block block;
+        if (!mine_block(params, node.chain(), wallet->locking_script, {}, timestamp, 0, 1000000,
+                        block, err)) {
+            std::cerr << "mining failed: " << err << "\n";
+            return 1;
+        }
+        uint64_t now = 0; // 0 = ChainState uses the current system time
+        if (!node.accept_block_persist(block, now, err)) {
+            std::cerr << "accept failed: " << err << "\n";
+            return 1;
+        }
+        if (!send_net_message(conn, NetMessageType::kBlock, encode_block_payload(block), err)) {
+            std::cerr << "send failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "sent height=" << height << "\n";
+    }
+    std::cout << "height=" << node.chain().height() << " tip=" << hex_encode(node.chain().tip_hash())
+              << "\n";
+    return 0;
 }
-static int cmd_audit(){
-    Chain c(12345); bool had = open_chain(c);
-    if(!had && c.blocks.size()<=1){ std::cout<<"no chain file yet (genesis only). audit: trivially consistent."<<std::endl; return 0; }
-    auto errs = c.validate();
-    int64_t supply = c.issued_micro;
-    int64_t treasury=0; auto it=c.balances.find("__treasury__"); if(it!=c.balances.end()) treasury=it->second;
-    int64_t bal_sum=0; for(auto& kv:c.balances) bal_sum+=kv.second;
-    std::cout << "height=" << (c.blocks.size()-1) << " tip=" << c.blocks.back().hash << std::endl;
-    std::cout << "issued=" << supply/double(MICRO_PER_COIN) << " AER treasury=" << treasury/double(MICRO_PER_COIN)
-              << " AER accounts=" << c.balances.size() << std::endl;
-    std::cout << "conservation: sum(balances)==issued -> " << (bal_sum==supply?"OK":"FAIL") << std::endl;
-    std::cout << "cap check: issued<=10B -> " << (supply<=CAP_MICRO?"OK":"FAIL") << std::endl;
-    std::cout << "validate_errors=" << errs.size() << (errs.empty()?" -- CHAIN VALID":"") << std::endl;
-    for(auto& e: errs) std::cout << "  - " << e << std::endl;
-    return errs.empty()?0:2;
+
+static int cmd_rpc(uint16_t port, const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    auto node_ptr = std::make_shared<NodeContext>(params);
+    NodeContext& node = *node_ptr;
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    RpcServer server(node, node_ptr);
+    return server.run(port, err);
 }
-static int cmd_explorer(int64_t n){
-    Chain c(12345); bool had = open_chain(c);
-    (void)had;
-    int64_t tip = c.blocks.size()-1;
-    int64_t from = n>0 ? std::max<int64_t>(0, tip-n+1) : 0;
-    if(n<=0) from = std::max<int64_t>(0, tip-9);
-    for(int64_t h=from; h<=tip; h++){
-        const Block& b = c.blocks[size_t(h)];
-        std::cout << "block " << h << " hash=" << b.hash.substr(0,16) << "... miner=" << b.miner
-                  << " reward=" << b.reward_micro/double(MICRO_PER_COIN) << " AER txs=" << b.txs.size()
-                  << " diff=" << b.difficulty << " ts=" << b.timestamp << std::endl;
-        for(auto& t: b.txs){
-            std::cout << "   tx: " << t.amount/double(MICRO_PER_COIN) << " AER (fee " << t.fee/double(MICRO_PER_COIN)
-                      << ") " << t.from.substr(0,12) << "... -> " << t.to.substr(0,12) << "... nonce=" << t.nonce << std::endl;
+
+static std::string read_password_hidden() {
+#ifdef _WIN32
+    std::string password;
+    while (true) {
+        int c = _getch();
+        if (c == '\r' || c == '\n') break;
+        if (c == 8 || c == 127) {
+            if (!password.empty()) password.pop_back();
+        } else if (c >= 32) {
+            password.push_back(static_cast<char>(c));
         }
     }
-    std::cout << "tip height=" << tip << " issued_total=" << c.issued_micro/double(MICRO_PER_COIN) << " AER" << std::endl;
+    std::cout << "\n";
+    return password;
+#else
+    std::string password;
+#if defined(__has_include) && __has_include(<termios.h>)
+    struct termios old_term {};
+    const bool have_term = tcgetattr(STDIN_FILENO, &old_term) == 0;
+    if (have_term) {
+        struct termios no_echo = old_term;
+        no_echo.c_lflag &= static_cast<tcflag_t>(~ECHO);
+        tcsetattr(STDIN_FILENO, TCSANOW, &no_echo);
+    }
+    std::getline(std::cin, password);
+    if (have_term) {
+        tcsetattr(STDIN_FILENO, TCSANOW, &old_term);
+        std::cout << "\n";
+    }
+#else
+    std::getline(std::cin, password);
+#endif
+    if (!password.empty() && password.back() == '\r') password.pop_back();
+    return password;
+#endif
+}
+
+static std::string wallet_password_arg(const std::string& arg) {
+    if (arg != "-") return arg;
+    return read_password_hidden();
+}
+
+static SignatureAlgorithm wallet_alg_arg(const std::string& arg) {
+    return arg == "mldsa" ? SignatureAlgorithm::kMlDsa65 : SignatureAlgorithm::kEd25519Legacy;
+}
+
+static int cmd_wallet_copy(const std::string& src_path, const std::string& dst_path, bool overwrite,
+                           std::string& err) {
+    std::error_code ec;
+    if (!overwrite && std::filesystem::exists(dst_path, ec)) {
+        err = "destination already exists: " + dst_path;
+        return 1;
+    }
+    std::filesystem::copy_file(src_path, dst_path, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    if (ec) {
+        err = "wallet copy failed: " + ec.message();
+        return 1;
+    }
     return 0;
 }
 
-static int cmd_hd(int64_t account, int64_t index){
-    // Load BIP39 wallet seed (existing file only; never creates silently here)
-    std::ifstream in("miner_mnemonic.txt");
-    if(!in){ std::cout<<"no miner_mnemonic.txt (run: wallet first)"<<std::endl; return 3; }
-    std::ostringstream ss; ss<<in.rdbuf(); std::string mn=ss.str();
-    while(!mn.empty()&&(mn.back()=='\n'||mn.back()=='\r'||mn.back()==' ')) mn.pop_back();
-    unsigned char ent[32];
-    if(!bip39_mnemonic_to_entropy(mn, ent)){ std::cout<<"invalid mnemonic file"<<std::endl; return 3; }
-    auto seed64 = bip39_mnemonic_to_seed(mn, "");
-    Chain c(12345); open_chain(c);
-    Wallet legacy = Wallet::from_seed(seed64.data());
-    int64_t lb=0; auto it=c.balances.find(legacy.address); if(it!=c.balances.end()) lb=it->second;
-    std::cout << "legacy account (seed[0..32]): " << legacy.address << " balance=" << lb/double(MICRO_PER_COIN) << " AER" << std::endl;
-    std::cout << "HD derivation m/44'/0xA0E1'/account'/0'/index':" << std::endl;
-    for(int64_t a=0;a<=account;a++){
-        for(int64_t i=0;i<=index;i++){
-            Wallet w = hd_wallet_from_bip39_seed(seed64.data(), (uint32_t)a, (uint32_t)i);
-            int64_t b=0; auto jt=c.balances.find(w.address); if(jt!=c.balances.end()) b=jt->second;
-            std::cout << "  account " << a << " index " << i << ": " << w.address << " balance=" << b/double(MICRO_PER_COIN) << " AER" << std::endl;
+static int cmd_wallet_backup(const std::string& path, const std::string& backup_path) {
+    std::string err;
+    const int rc = cmd_wallet_copy(path, backup_path, false, err);
+    if (rc != 0) {
+        std::cerr << "backup failed: " << err << "\n";
+        return rc;
+    }
+    std::cout << "backup=" << backup_path << "\n";
+    return 0;
+}
+
+static int cmd_wallet_restore(const std::string& backup_path, const std::string& path) {
+    std::string err;
+    const int rc = cmd_wallet_copy(backup_path, path, true, err);
+    if (rc != 0) {
+        std::cerr << "restore failed: " << err << "\n";
+        return rc;
+    }
+    std::cout << "restored=" << path << "\n";
+    return 0;
+}
+
+static int cmd_wallet_new(const std::string& path, const std::string& alg_arg) {
+    auto key = create_wallet_key(wallet_alg_arg(alg_arg));
+    if (!key) {
+        std::cerr << "key generation failed\n";
+        return 1;
+    }
+    std::string err;
+    if (!save_wallet(*key, path, err)) {
+        std::cerr << "save failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "address=" << key->address << "\npath=" << path << "\n";
+    return 0;
+}
+
+static int cmd_wallet_newenc(const std::string& path, const std::string& password,
+                             const std::string& alg_arg) {
+    auto key = create_wallet_key(wallet_alg_arg(alg_arg));
+    if (!key) {
+        std::cerr << "key generation failed\n";
+        return 1;
+    }
+    std::string err;
+    if (!save_wallet_encrypted(*key, path, password, err)) {
+        std::cerr << "save failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "address=" << key->address << "\npath=" << path << "\n";
+    return 0;
+}
+
+static int cmd_wallet_info(const std::string& path, const std::string& password) {
+    WalletKey key;
+    std::string err;
+    if (!load_wallet_auto(path, password, key, err)) {
+        std::cerr << "load failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "address=" << key.address << "\nalgorithm="
+              << signature_algorithm_name(key.algorithm) << "\n";
+    return 0;
+}
+
+static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, const Bytes& to_locking,
+                                 uint64_t amount, Transaction& tx_out, std::string& err) {
+    const ConsensusParams& params = node.chain().params();
+    uint32_t spend_height = node.chain().height() + 1;
+    std::vector<std::pair<OutPoint, Coin>> selected;
+    unsigned __int128 total = 0;
+    for (const auto& [op, c] : node.chain().utxo().coins()) {
+        if (c.locking_script != wallet.locking_script || c.value == 0) continue;
+        if (c.coinbase && spend_height - c.height < params.coinbase_maturity_blocks) continue;
+        selected.push_back({op, c});
+        total += c.value;
+        if (total > amount) break;
+    }
+    if (selected.empty() || total < amount) {
+        err = "insufficient spendable wallet balance";
+        return false;
+    }
+    Transaction tx;
+    tx.version = kTxVersion1;
+    tx.chain_id = params.chain_id;
+    for (const auto& [op, c] : selected) {
+        TxInput in;
+        in.previous = op;
+        in.sequence = 0;
+        tx.inputs.push_back(in);
+    }
+    TxOutput pay;
+    pay.value = amount;
+    pay.locking_script = to_locking;
+    tx.outputs.push_back(pay);
+    uint64_t change_value = static_cast<uint64_t>(total) - amount;
+    if (change_value > 0) {
+        TxOutput change;
+        change.value = change_value;
+        change.locking_script = wallet.locking_script;
+        tx.outputs.push_back(change);
+    }
+    for (size_t i = 0; i < selected.size(); ++i) {
+        if (!sign_transaction_input(params, tx, static_cast<uint32_t>(i), selected[i].second,
+                                    wallet.keypair)) {
+            err = "sign failed";
+            return false;
         }
     }
+    tx_out = std::move(tx);
+    return true;
+}
+
+static int cmd_wallet_send(const std::string& wallet_path, const std::string& to_address,
+                           uint64_t amount, const std::string& storage_path,
+                           const std::string& password) {
+    WalletKey wallet;
+    std::string err;
+    if (!load_wallet_auto(wallet_path, password, wallet, err)) {
+        std::cerr << "load wallet failed: " << err << "\n";
+        return 1;
+    }
+    SignatureAlgorithm to_alg = SignatureAlgorithm::kNone;
+    Bytes to_commitment;
+    if (!decode_address(to_address, to_alg, to_commitment)) {
+        std::cerr << "invalid recipient address\n";
+        return 1;
+    }
+    Bytes to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
+    if (to_locking.empty()) {
+        std::cerr << "cannot build recipient locking script\n";
+        return 1;
+    }
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    Transaction tx;
+    if (!build_signed_payment(node, wallet, to_locking, amount, tx, err)) {
+        std::cerr << err << "\n";
+        return 1;
+    }
+    if (!node.accept_transaction(tx, err)) {
+        std::cerr << "mempool reject: " << err << "\n";
+        return 1;
+    }
+    std::vector<Transaction> txs = node.mempool().select_for_block(node.chain().utxo(), node.mempool().size());
+    uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
+    Block block;
+    if (!mine_block(params, node.chain(), wallet.locking_script, txs, timestamp, 0, 1000000, block, err)) {
+        std::cerr << "mining failed: " << err << "\n";
+        return 1;
+    }
+    uint64_t now = 0; // 0 = ChainState uses the current system time
+    if (!node.accept_block_persist(block, now, err)) {
+        std::cerr << "accept failed: " << err << "\n";
+        return 1;
+    }
+    node.mempool().remove(tx.txid());
+    std::cout << "txid=" << hex_encode(tx.txid()) << "\nheight=" << node.chain().height()
+              << " amount=" << amount << "\n";
     return 0;
 }
-static std::string json_escape(const std::string& s){
-    std::string o; for(char ch: s){ if(ch=='"'||ch=='\\') o+='\\'; o+=ch; } return o;
-}
 
-// Extract params[0] as a string from a JSON-RPC request.
-// Handles: {"params":["AER..."]} {"params":[2]} {"params":"AER..."} {"params":2}
-static std::string rpc_param0(const std::string& req){
-    size_t pp = req.find("\"params\"");
-    if(pp==std::string::npos) return "";
-    size_t colon = req.find(':', pp);
-    if(colon==std::string::npos) return "";
-    size_t v = req.find_first_not_of(" 	", colon+1);
-    if(v==std::string::npos) return "";
-    if(req[v]=='['){
-        size_t s = req.find_first_not_of(" 	[", v);
-        if(s==std::string::npos) return "";
-        if(req[s]=='"'){ size_t e=req.find('"', s+1); return e==std::string::npos?"":req.substr(s+1,e-s-1); }
-        size_t e=req.find_first_of(",}] 	", s); return req.substr(s, e==std::string::npos?std::string::npos:e-s);
+static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::string& wallet_path,
+                            const std::string& to_address, uint64_t amount,
+                            const std::string& storage_path, const std::string& password) {
+    WalletKey wallet;
+    std::string err;
+    if (!load_wallet_auto(wallet_path, password, wallet, err)) {
+        std::cerr << "load wallet failed: " << err << "\n";
+        return 1;
     }
-    if(req[v]=='"'){ size_t e=req.find('"', v+1); return e==std::string::npos?"":req.substr(v+1,e-v-1); }
-    size_t e=req.find_first_of(",}] 	", v); return req.substr(v, e==std::string::npos?std::string::npos:e-v);
-}
-
-static int cmd_rpc(const std::string& req){
-    // One-shot JSON-RPC-style queries over stdin-file request string via argv:
-    //   rpc {"method":"getbalance","params":["<addr>"]}
-    //   rpc {"method":"getblockcount"} / getblock <h> / getinfo
-    Chain c(12345); bool had=open_chain(c); (void)had;
-    auto field=[&](const std::string& key)->std::string{
-        std::string pat="\""+key+"\"";
-        size_t p=req.find(pat); if(p==std::string::npos) return "";
-        size_t q=req.find(':',p+pat.size()); if(q==std::string::npos) return "";
-        size_t s=req.find_first_not_of(" \t",q+1); if(s==std::string::npos) return "";
-        if(req[s]=='"'){ size_t e=req.find('"',s+1); return e==std::string::npos?"":req.substr(s+1,e-s-1); }
-        size_t e=req.find_first_of(",}] \t",s); return req.substr(s,e==std::string::npos?std::string::npos:e-s);
-    };
-    std::string method=field("method");
-    if(method=="getblockcount"){
-        std::cout << "{\"result\":" << (c.blocks.size()-1) << "}" << std::endl; return 0;
+    SignatureAlgorithm to_alg = SignatureAlgorithm::kNone;
+    Bytes to_commitment;
+    if (!decode_address(to_address, to_alg, to_commitment)) {
+        std::cerr << "invalid recipient address\n";
+        return 1;
     }
-    if(method=="getinfo"){
-        int64_t tr=0; auto it=c.balances.find(TREASURY_ACCOUNT); if(it!=c.balances.end()) tr=it->second;
-        std::cout << "{\"result\":{\"height\":" << (c.blocks.size()-1)
-                  << ",\"tip\":\"" << c.blocks.back().hash << "\""
-                  << ",\"issued_micro\":" << c.issued_micro
-                  << ",\"treasury_micro\":" << tr
-                  << ",\"cap_micro\":" << CAP_MICRO
-                  << ",\"premine\":0}}" << std::endl;
-        return 0;
+    Bytes to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
+    if (to_locking.empty()) {
+        std::cerr << "cannot build recipient locking script\n";
+        return 1;
     }
-    if(method=="getbalance"){
-        // params array form: take the params value itself (string or first array element).
-        // BUGFIX: previously find('"') from "params" hit the opening quote of "params"
-        // itself, yielding "[" as the address.
-        std::string addr=rpc_param0(req);
-        if(addr.empty()){ std::cout << "{\"error\":\"missing address\"}" << std::endl; return 2; }
-        int64_t b=0; auto it=c.balances.find(addr); if(it!=c.balances.end()) b=it->second;
-        uint64_t non=0; auto nt=c.tx_nonces.find(addr); if(nt!=c.tx_nonces.end()) non=nt->second;
-        std::cout << "{\"result\":{\"address\":\"" << json_escape(addr) << "\",\"balance_micro\":" << b << ",\"nonce\":" << non << "}}" << std::endl;
-        return 0;
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
     }
-    if(method=="getblock"){
-        std::string hs=rpc_param0(req);
-        int64_t h=0; try{ h=std::stoll(hs); }catch(...){ std::cout<<"{\"error\":\"bad height\"}"<<std::endl; return 2; }
-        if(h<0||h>=(int64_t)c.blocks.size()){ std::cout<<"{\"error\":\"height out of range\"}"<<std::endl; return 2; }
-        const Block& b=c.blocks[size_t(h)];
-        std::cout << "{\"result\":{\"height\":" << b.height << ",\"hash\":\"" << b.hash << "\""
-                  << ",\"prev_hash\":\"" << b.prev_hash << "\",\"miner\":\"" << json_escape(b.miner) << "\""
-                  << ",\"reward_micro\":" << b.reward_micro << ",\"timestamp\":" << b.timestamp
-                  << ",\"difficulty\":" << fmt_double(b.difficulty)
-                  << ",\"txs\":" << b.txs.size() << "}}" << std::endl;
-        return 0;
+    Transaction tx;
+    if (!build_signed_payment(node, wallet, to_locking, amount, tx, err)) {
+        std::cerr << err << "\n";
+        return 1;
     }
-    std::cout << "{\"error\":\"unknown method: " << json_escape(method) << "\"}" << std::endl;
-    return 2;
-}
-
-int main(int argc, char** argv){
-    std::string cmd = argc>1 ? argv[1] : "info";
-    if (cmd=="test") return cmd_test();
-    if (cmd=="demo"){ int n = argc>2 ? std::atoi(argv[2]) : 300; return cmd_demo(n); }
-    if (cmd=="minehere"){ int n = argc>2 ? std::atoi(argv[2]) : 500; return cmd_minehere(n); }
-    if (cmd=="wallet") return cmd_wallet();
-    if (cmd=="balance"){ return cmd_balance(argc>2?argv[2]:""); }
-    if (cmd=="send"){ return cmd_send(argc>2?argv[2]:"", argc>3?argv[3]:"", argc>4?argv[4]:""); }
-    if (cmd=="sendraw"){ return cmd_sendraw(argc>2?argv[2]:""); }
-    if (cmd=="nonce"){ return cmd_nonce(argc>2?argv[2]:""); }
-    if (cmd=="audit") return cmd_audit();
-    if (cmd=="explorer"){ return cmd_explorer(argc>2?std::atoll(argv[2]):10); }
-    if (cmd=="hd"){ return cmd_hd(argc>2?std::atoll(argv[2]):0, argc>3?std::atoll(argv[3]):3); }
-    if (cmd=="rpc"){ std::string req; for(int i=2;i<argc;i++){ if(i>2) req+=" "; req+=argv[i]; } return cmd_rpc(req); }
-    cmd_info();
+    if (!node.accept_transaction(tx, err)) {
+        std::cerr << "mempool reject: " << err << "\n";
+        return 1;
+    }
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "connect failed: " << err << "\n";
+        return 1;
+    }
+    HelloPayload remote;
+    if (!perform_hello(conn, make_hello(node), remote, err) || remote.chain_id != params.chain_id) {
+        std::cerr << "handshake failed: " << err << "\n";
+        return 1;
+    }
+    if (!send_net_message(conn, NetMessageType::kTx, tx.serialize_full(), err)) {
+        std::cerr << "broadcast failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "txid=" << hex_encode(tx.txid()) << " broadcast to " << host << ":" << port << "\n";
     return 0;
+}
+
+static int cmd_wallet_balance(const std::string& wallet_path, const std::string& storage_path,
+                              const std::string& password) {
+    WalletKey wallet;
+    std::string err;
+    if (!load_wallet_auto(wallet_path, password, wallet, err)) {
+        std::cerr << "load wallet failed: " << err << "\n";
+        return 1;
+    }
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    uint64_t total = 0;
+    size_t count = 0;
+    uint32_t spend_height = node.chain().height() + 1;
+    for (const auto& [op, coin] : node.chain().utxo().coins()) {
+        if (coin.locking_script != wallet.locking_script) continue;
+        if (coin.coinbase && spend_height - coin.height < params.coinbase_maturity_blocks) continue;
+        total += coin.value;
+        ++count;
+    }
+    std::cout << "address=" << wallet.address << "\nspendable=" << total
+              << " utxos=" << count << "\n";
+    return 0;
+}
+
+static int cmd_mine(uint64_t blocks, const std::string& wallet_path,
+                    const std::string& storage_path, const std::string& password) {
+    WalletKey wallet;
+    std::string err;
+    if (!load_wallet_auto(wallet_path, password, wallet, err)) {
+        std::cerr << "load wallet failed: " << err << "\n";
+        return 1;
+    }
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    for (uint64_t i = 0; i < blocks; ++i) {
+        uint64_t height = node.chain().height() + 1;
+        uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
+        Block block;
+        if (!mine_block(params, node.chain(), wallet.locking_script, {}, timestamp, 0, 1000000,
+                        block, err)) {
+            std::cerr << "mining failed at height " << height << ": " << err << "\n";
+            return 1;
+        }
+        uint64_t now = 0; // 0 = ChainState uses the current system time
+        if (!node.accept_block_persist(block, now, err)) {
+            std::cerr << "accept failed at height " << height << ": " << err << "\n";
+            return 1;
+        }
+    }
+    std::cout << "height=" << node.chain().height() << " tip=" << hex_encode(node.chain().tip_hash())
+              << "\n";
+    return 0;
+}
+
+static int cmd_fetch(const std::string& host, uint16_t port, uint64_t from, uint64_t to,
+                     const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "connect failed: " << err << "\n";
+        return 1;
+    }
+    HelloPayload remote;
+    if (!perform_hello(conn, make_hello(node), remote, err) || remote.chain_id != params.chain_id) {
+        std::cerr << "handshake failed: " << err << "\n";
+        return 1;
+    }
+    for (uint64_t h = from; h <= to; ++h) {
+        Writer w;
+        w.u64(h);
+        if (!send_net_message(conn, NetMessageType::kGetBlock, w.take(), err)) {
+            std::cerr << "send failed: " << err << "\n";
+            return 1;
+        }
+        NetMessage msg;
+        if (!conn.recv_message(msg, err)) {
+            std::cerr << "recv failed: " << err << "\n";
+            return 1;
+        }
+        if (msg.type == NetMessageType::kBlockNotFound) {
+            std::cout << "missing height=" << h << "\n";
+            break;
+        }
+        if (msg.type != NetMessageType::kBlock) {
+            std::cerr << "unexpected message type\n";
+            return 1;
+        }
+        Block block;
+        if (!decode_block_payload(msg.payload, block)) {
+            std::cerr << "bad block payload\n";
+            return 1;
+        }
+        uint64_t now = 0; // 0 = ChainState uses the current system time
+        if (!node.accept_block_persist(block, now, err)) {
+            std::cerr << "reject block height=" << h << ": " << err << "\n";
+            return 1;
+        }
+        std::cout << "got height=" << node.chain().height() << "\n";
+    }
+    std::cout << "height=" << node.chain().height() << " tip=" << hex_encode(node.chain().tip_hash())
+              << "\n";
+    return 0;
+}
+
+static int cmd_gettx(const std::string& host, uint16_t port, const std::string& txid_hex) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    if (!node.initialize(err)) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    Bytes txid_bytes = hex_decode(txid_hex);
+    if (txid_bytes.size() != 32) {
+        std::cerr << "bad txid\n";
+        return 1;
+    }
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "connect failed: " << err << "\n";
+        return 1;
+    }
+    HelloPayload remote;
+    if (!perform_hello(conn, make_hello(node), remote, err) || remote.chain_id != params.chain_id) {
+        std::cerr << "handshake failed: " << err << "\n";
+        return 1;
+    }
+    if (!send_net_message(conn, NetMessageType::kGetTx, txid_bytes, err)) {
+        std::cerr << "send failed: " << err << "\n";
+        return 1;
+    }
+    NetMessage msg;
+    if (!conn.recv_message(msg, err)) {
+        std::cerr << "recv failed: " << err << "\n";
+        return 1;
+    }
+    if (msg.type == NetMessageType::kTxNotFound) {
+        std::cout << "tx not found\n";
+        return 0;
+    }
+    if (msg.type != NetMessageType::kTx) {
+        std::cerr << "unexpected message type\n";
+        return 1;
+    }
+    Transaction tx;
+    if (!tx.deserialize_full(msg.payload)) {
+        std::cerr << "bad tx payload\n";
+        return 1;
+    }
+    std::cout << "txid=" << hex_encode(tx.txid()) << " inputs=" << tx.inputs.size()
+              << " outputs=" << tx.outputs.size() << "\n";
+    return 0;
+}
+
+static bool validate_header_chain(const std::vector<BlockHeader>& headers,
+                                  const ConsensusParams& params, const NodeContext& node,
+                                  uint64_t start, std::string& err) {
+    Hash512 prev;
+    uint64_t prev_timestamp = 0;
+    bool first = true;
+    for (const auto& h : headers) {
+        if (target_is_zero(h.target) ||
+            std::memcmp(h.target.data(), params.pow_limit.data(), h.target.size()) > 0) {
+            err = "header target invalid";
+            return false;
+        }
+        if (first) {
+            if (start == static_cast<uint64_t>(node.chain_height()) + 1 &&
+                h.previous_hash != node.tip_hash()) {
+                err = "first header does not extend local tip";
+                return false;
+            }
+        } else {
+            if (h.previous_hash != prev) {
+                err = "header chain linkage broken";
+                return false;
+            }
+            if (h.timestamp <= prev_timestamp) {
+                err = "header timestamp not increasing";
+                return false;
+            }
+        }
+        if (!hash_meets_target(h.hash(), h.target)) {
+            err = "header PoW invalid";
+            return false;
+        }
+        prev = h.hash();
+        prev_timestamp = h.timestamp;
+        first = false;
+    }
+    return true;
+}
+
+// Header-first sync: headers are fetched and fully validated in batches of
+// at most 2000 before any block body is requested, so a peer advertising a
+// bogus fork is rejected cheaply. Block bodies in a validated batch are then
+// downloaded and accepted (full validation by ChainState) in height order.
+static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& node,
+                           std::string& err, const std::shared_ptr<PeerBookState>& book) {
+    const ConsensusParams& params = node.chain().params();
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) return false;
+    HelloPayload remote;
+    HelloPayload hello = make_hello(node);
+    if (book) hello.version = 3; // gossip-capable sync client
+    if (!perform_hello(conn, hello, remote, err)) return false;
+    if (remote.chain_id != params.chain_id) {
+        err = "peer chain_id mismatch";
+        return false;
+    }
+    std::cout << "peer height=" << remote.height << " local=" << node.chain_height() << "\n";
+    while (static_cast<uint64_t>(node.chain_height()) < remote.height) {
+        uint64_t start = static_cast<uint64_t>(node.chain_height()) + 1;
+        if (node.chain_height() > 0) {
+            // Fork-aware sync start. If the peer's block at our tip height
+            // is not our tip, the chains diverged at some earlier height
+            // (e.g. both accepted different branches pushed directly to
+            // each node). Blindly requesting headers from local_height+1
+            // then fails the tip-extension check forever, so seed sync
+            // could never heal divergent tips. Instead, binary-search the
+            // highest common ancestor (peer block hash by height vs local
+            // ancestors) and sync from just above it; accepting the first
+            // post-fork block performs the reorg. When the fork point lies
+            // below the local snapshot horizon the ancestors are not in
+            // memory and the sync fails with a clear resync message.
+            auto fetch_peer_hash = [&](uint64_t h, Hash512& out) -> int {
+                Writer bw;
+                bw.u64(h);
+                if (!send_net_message(conn, NetMessageType::kGetBlock, bw.take(), err)) return -1;
+                NetMessage m;
+                if (!recv_skip_gossip(conn, m, err, book)) return -1;
+                if (m.type == NetMessageType::kBlockNotFound) return 0;
+                if (m.type != NetMessageType::kBlock) {
+                    err = "unexpected message type";
+                    return -1;
+                }
+                Block b;
+                if (!decode_block_payload(m.payload, b)) {
+                    err = "bad block payload";
+                    return -1;
+                }
+                out = b.header.hash();
+                return 1;
+            };
+            const uint64_t local_h = node.chain_height();
+            Hash512 peer_tip;
+            const int tip_probe = fetch_peer_hash(local_h, peer_tip);
+            if (tip_probe < 0) return false;
+            if (tip_probe == 0 || peer_tip != node.tip_hash()) {
+                uint64_t lo = 1, hi = local_h - 1, common = 0;
+                bool below_horizon = false;
+                while (lo <= hi) {
+                    const uint64_t mid = lo + (hi - lo) / 2;
+                    const Block* local_blk =
+                        node.chain().ancestor_at_height(static_cast<uint32_t>(mid));
+                    if (!local_blk) {
+                        below_horizon = true;
+                        hi = mid - 1;
+                        continue;
+                    }
+                    Hash512 ph;
+                    const int pr = fetch_peer_hash(mid, ph);
+                    if (pr < 0) return false;
+                    if (pr == 1 && ph == local_blk->header.hash()) {
+                        common = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi = mid - 1;
+                    }
+                }
+                if (common == 0 && below_horizon) {
+                    err = "sync fork point below local snapshot horizon; resync required";
+                    return false;
+                }
+                start = common + 1;
+                std::cout << "fork detected: common ancestor height=" << common
+                          << ", syncing from " << start << "\n";
+            }
+        }
+        Writer w;
+        w.u64(start);
+        if (!send_net_message(conn, NetMessageType::kGetHeaders, w.take(), err)) return false;
+        NetMessage msg;
+        if (!recv_skip_gossip(conn, msg, err, book)) return false;
+        if (msg.type != NetMessageType::kHeaders) {
+            err = "unexpected message type";
+            return false;
+        }
+        std::vector<BlockHeader> headers;
+        if (!decode_headers_payload(msg.payload, headers)) {
+            err = "bad headers payload";
+            return false;
+        }
+        if (headers.empty()) {
+            err = "peer returned no headers";
+            return false;
+        }
+        if (!validate_header_chain(headers, params, node, start, err)) return false;
+        const uint64_t batch_end = start + headers.size() - 1;
+        for (uint64_t h = start; h <= batch_end; ++h) {
+            Writer bw;
+            bw.u64(h);
+            if (!send_net_message(conn, NetMessageType::kGetBlock, bw.take(), err)) return false;
+            NetMessage bmsg;
+            if (!recv_skip_gossip(conn, bmsg, err, book)) return false;
+            if (bmsg.type == NetMessageType::kBlockNotFound) {
+                err = "missing block at height " + std::to_string(h);
+                return false;
+            }
+            if (bmsg.type != NetMessageType::kBlock) {
+                err = "unexpected message type";
+                return false;
+            }
+            Block block;
+            if (!decode_block_payload(bmsg.payload, block)) {
+                err = "bad block payload";
+                return false;
+            }
+            // 0 = ChainState uses the current system time for the future check.
+            if (!node.accept_block_persist(block, 0, err)) {
+                // Already have this block (e.g. received earlier via a
+                // direct push onto a then-side branch): not fatal.
+                if (err.find("duplicate") != std::string::npos) continue;
+                err = "reject block at height " + std::to_string(h) + ": " + err;
+                return false;
+            }
+        }
+        if (headers.size() < 2000) break;
+    }
+    if (book) {
+        // Best-effort address gossip: ask the peer for its known endpoints
+        // and learn any new ones (persisted + dialed by book_learn).
+        // Failures here never fail the sync itself.
+        std::string gerr;
+        Writer gw;
+        gw.u64(0);
+        NetMessage gmsg;
+        if (send_net_message(conn, NetMessageType::kGetAddr, gw.take(), gerr) &&
+            conn.recv_message(gmsg, gerr) && gmsg.type == NetMessageType::kAddr) {
+            std::vector<std::pair<std::string, uint16_t>> addrs;
+            if (decode_addr_payload(gmsg.payload, addrs)) {
+                for (const auto& [h, p] : addrs) book_learn(book, h, p, false);
+            }
+        }
+    }
+    return true;
+}
+
+static int cmd_sync(const std::string& host, uint16_t port, const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    bool ok = storage_path.empty() ? node.initialize(err)
+                                   : node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    if (!sync_from_peer(host, port, node, err)) {
+        std::cerr << "sync failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "height=" << node.chain_height() << " tip=" << hex_encode(node.tip_hash()) << "\n";
+    return 0;
+}
+
+static int cmd_headers(const std::string& host, uint16_t port, const std::string& storage_path) {
+    const ConsensusParams& params = regtest_params();
+    NodeContext node(params);
+    std::string err;
+    if (!node.initialize(err)) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "connect failed: " << err << "\n";
+        return 1;
+    }
+    HelloPayload remote;
+    if (!perform_hello(conn, make_hello(node), remote, err) || remote.chain_id != params.chain_id) {
+        std::cerr << "handshake failed: " << err << "\n";
+        return 1;
+    }
+    uint64_t start = static_cast<uint64_t>(node.chain_height()) + 1;
+    Writer w;
+    w.u64(start);
+    if (!send_net_message(conn, NetMessageType::kGetHeaders, w.take(), err)) {
+        std::cerr << "send failed: " << err << "\n";
+        return 1;
+    }
+    NetMessage msg;
+    if (!conn.recv_message(msg, err)) {
+        std::cerr << "recv failed: " << err << "\n";
+        return 1;
+    }
+    if (msg.type != NetMessageType::kHeaders) {
+        std::cerr << "unexpected message type\n";
+        return 1;
+    }
+    std::vector<BlockHeader> headers;
+    if (!decode_headers_payload(msg.payload, headers)) {
+        std::cerr << "bad headers payload\n";
+        return 1;
+    }
+    Hash512 prev;
+    uint64_t prev_timestamp = 0;
+    bool first = true;
+    for (const auto& h : headers) {
+        if (target_is_zero(h.target) ||
+            std::memcmp(h.target.data(), params.pow_limit.data(), h.target.size()) > 0) {
+            std::cerr << "header target invalid\n";
+            return 1;
+        }
+        if (first) {
+            // Headers were requested from local height+1: the first header
+            // must extend the local tip.
+            if (start == static_cast<uint64_t>(node.chain_height()) + 1 &&
+                h.previous_hash != node.tip_hash()) {
+                std::cerr << "first header does not extend local tip\n";
+                return 1;
+            }
+        } else {
+            if (h.previous_hash != prev) {
+                std::cerr << "header chain linkage broken\n";
+                return 1;
+            }
+            if (h.timestamp <= prev_timestamp) {
+                std::cerr << "header timestamp not increasing\n";
+                return 1;
+            }
+        }
+        if (!hash_meets_target(h.hash(), h.target)) {
+            std::cerr << "header PoW invalid\n";
+            return 1;
+        }
+        prev = h.hash();
+        prev_timestamp = h.timestamp;
+        first = false;
+    }
+    std::cout << "headers=" << headers.size();
+    if (!headers.empty()) std::cout << " tip=" << hex_encode(headers.back().hash());
+    std::cout << "\n";
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (!app_init()) {
+        std::cerr << "crypto init failed\n";
+        return 1;
+    }
+    std::signal(SIGINT, on_shutdown_signal);
+    std::signal(SIGTERM, on_shutdown_signal);
+    // std::stoul/std::stoull on argv below throw on malformed numbers; convert
+    // that into a clean usage error instead of an uncaught-exception abort.
+    try {
+    if (argc < 2) {
+        print_usage(argv[0]);
+        return 0;
+    }
+    std::string cmd = argv[1];
+    if (cmd == "stats") {
+        std::string storage = argc >= 3 ? argv[2] : "";
+        return cmd_stats(storage);
+    }
+    if (cmd == "utxodigest") {
+        std::string storage = argc >= 3 ? argv[2] : "";
+        return cmd_utxodigest(storage);
+    }
+    if (cmd == "info") {
+        uint32_t chain_id = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : regtest_params().chain_id;
+        return cmd_info(chain_id);
+    }
+    if (cmd == "demo") {
+        if (argc < 3) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint64_t blocks = std::stoull(argv[2]);
+        uint32_t chain_id = argc >= 4 ? static_cast<uint32_t>(std::stoul(argv[3])) : regtest_params().chain_id;
+        return cmd_demo(blocks, chain_id);
+    }
+    if (cmd == "serve") {
+        if (argc < 3) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[2]));
+        std::string storage = argc >= 4 ? argv[3] : "";
+        return cmd_serve(port, storage);
+    }
+    if (cmd == "push") {
+        if (argc < 5) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string host = argv[2];
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        uint64_t blocks = std::stoull(argv[4]);
+        std::string storage = argc >= 6 ? argv[5] : "";
+        return cmd_push(host, port, blocks, storage);
+    }
+    if (cmd == "fetch") {
+        if (argc < 6) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string host = argv[2];
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        uint64_t from = std::stoull(argv[4]);
+        uint64_t to = std::stoull(argv[5]);
+        std::string storage = argc >= 7 ? argv[6] : "";
+        return cmd_fetch(host, port, from, to, storage);
+    }
+    if (cmd == "gettx") {
+        if (argc < 5) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string host = argv[2];
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        return cmd_gettx(host, port, argv[4]);
+    }
+    if (cmd == "sync") {
+        if (argc < 4) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string host = argv[2];
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        std::string storage = argc >= 5 ? argv[4] : "";
+        return cmd_sync(host, port, storage);
+    }
+    if (cmd == "headers") {
+        if (argc < 4) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string host = argv[2];
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        std::string storage = argc >= 5 ? argv[4] : "";
+        return cmd_headers(host, port, storage);
+    }
+    if (cmd == "rpc") {
+        if (argc < 3) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[2]));
+        std::string storage = argc >= 4 ? argv[3] : "";
+        return cmd_rpc(port, storage);
+    }
+    if (cmd == "mine") {
+        if (argc < 4) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint64_t blocks = std::stoull(argv[2]);
+        std::string storage = argc >= 5 ? argv[4] : "";
+        std::string password = wallet_password_arg(argc >= 6 ? argv[5] : "");
+        return cmd_mine(blocks, argv[3], storage, password);
+    }
+    if (cmd == "txbroadcast") {
+        if (argc < 7) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        uint64_t amount = std::stoull(argv[6]);
+        std::string storage = argc >= 8 ? argv[7] : "";
+        std::string password = wallet_password_arg(argc >= 9 ? argv[8] : "");
+        return cmd_tx_broadcast(argv[2], port, argv[4], argv[5], amount, storage, password);
+    }
+    if (cmd == "wallet") {
+        if (argc < 3) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string sub = argv[2];
+        if (sub == "backup" && argc >= 5) {
+            return cmd_wallet_backup(argv[3], argv[4]);
+        }
+        if (sub == "restore" && argc >= 5) {
+            return cmd_wallet_restore(argv[3], argv[4]);
+        }
+        if (sub == "new" && argc >= 4) {
+            return cmd_wallet_new(argv[3], argc >= 5 ? argv[4] : "");
+        }
+        if (sub == "newenc" && argc >= 5) {
+            return cmd_wallet_newenc(argv[3], wallet_password_arg(argv[4]), argc >= 6 ? argv[5] : "");
+        }
+        if (sub == "info" && argc >= 4) {
+            std::string password = wallet_password_arg(argc >= 5 ? argv[4] : "");
+            return cmd_wallet_info(argv[3], password);
+        }
+        if (sub == "balance" && argc >= 4) {
+            std::string storage = argc >= 5 ? argv[4] : "";
+            std::string password = wallet_password_arg(argc >= 6 ? argv[5] : "");
+            return cmd_wallet_balance(argv[3], storage, password);
+        }
+        if (sub == "send" && argc >= 6) {
+            uint64_t amount = std::stoull(argv[5]);
+            std::string storage = argc >= 7 ? argv[6] : "";
+            std::string password = wallet_password_arg(argc >= 8 ? argv[7] : "");
+            return cmd_wallet_send(argv[3], argv[4], amount, storage, password);
+        }
+        print_usage(argv[0]);
+        return 1;
+    }
+    print_usage(argv[0]);
+    return 1;
+    } catch (const std::exception& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        print_usage(argv[0]);
+        return 1;
+    }
 }

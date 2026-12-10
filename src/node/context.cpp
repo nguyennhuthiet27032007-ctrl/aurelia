@@ -1,0 +1,471 @@
+#include "node/context.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
+
+#include "consensus/validation.h"
+#include "crypto/hash.h"
+#include "util/serialize.h"
+
+#ifdef AURELIA_FAULT_INJECT
+// Test-only crash point (see blockstorage.cpp): AURELIA_CRASH_AT=<point>
+// aborts the process so crash-recovery can be exercised at exact points in
+// the snapshot/prune sequence. Never compiled into release builds.
+static void fault_crash_point(const char* point) {
+    const char* env = std::getenv("AURELIA_CRASH_AT");
+    if (env && std::string_view(point) == std::string_view(env)) {
+        std::fprintf(stderr, "FAULT-INJECT crash at %s\n", point);
+        std::fflush(stderr);
+        std::abort();
+    }
+}
+#endif
+
+namespace aurelia {
+
+NodeContext::NodeContext(const ConsensusParams& params) : chain_(params) {}
+
+bool NodeContext::initialize(std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return chain_.initialize(err);
+}
+
+bool NodeContext::initialize_with_storage(const std::string& path, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.open(path, true, err)) return false;
+    const uint64_t prune_through = storage_.prune_through();
+    uint64_t snap_index = 0;
+    BlockHeader snap_header;
+    BigUInt snap_work;
+    CoinsView snap_utxo;
+    std::string snap_err;
+    const bool have_snapshot =
+        storage_.load_utxo_snapshot(snap_index, snap_header, snap_work, snap_utxo, snap_err);
+    uint64_t skip_through = 0;
+    bool have_skip = false;
+    if (have_snapshot) {
+        Block tip_block;
+        tip_block.header = snap_header;
+        tip_block.transactions.clear();
+        if (!chain_.initialize_from_snapshot(static_cast<uint32_t>(snap_index + 1), tip_block,
+                                              snap_work, std::move(snap_utxo), err)) {
+            return false;
+        }
+        skip_through = snap_index;
+        have_skip = true;
+    } else {
+        if (prune_through != 0 && !snap_err.empty()) {
+            err = "UTXO snapshot corrupt and block bodies pruned: " + snap_err;
+            return false;
+        }
+        if (prune_through != 0) {
+            err = "block bodies pruned without UTXO snapshot";
+            return false;
+        }
+        if (!chain_.initialize(err)) return false;
+    }
+    std::string read_err;
+    std::vector<Block> blocks = storage_.read_all(read_err);
+    uint64_t append_index = prune_through;
+    for (const auto& block : blocks) {
+        const uint64_t this_index = append_index++;
+        if (have_skip && this_index <= skip_through) continue;
+        // Historical blocks loaded from disk are in the past; passing 0 lets
+        // ChainState apply the future-timestamp rule against the real clock.
+        if (!chain_.accept_block(block, 0, err)) {
+            err = "storage replay failed at append index " + std::to_string(this_index) +
+                  ": " + err +
+                  " (database written by an older build may miss blocks accepted via the "
+                  "orphan-retry path; resync into a fresh storage to recover)";
+            return false;
+        }
+    }
+    if (have_snapshot && prune_through == 0) {
+        const char* verify_env = std::getenv("AURELIA_VERIFY_SNAPSHOT");
+        if (verify_env && verify_env[0] == '1') {
+            // Snapshot verification mode: replay the full retained chain into
+            // a scratch chainstate and require identical tip + UTXO state.
+            // Only possible when no bodies were pruned (prune_through == 0).
+            ChainState verify_chain(chain_.params());
+            std::string verr;
+            if (!verify_chain.initialize(verr)) {
+                err = "snapshot verification init failed: " + verr;
+                return false;
+            }
+            for (const auto& block : blocks) {
+                if (!verify_chain.accept_block(block, 0, verr)) {
+                    err = "snapshot verification replay failed: " + verr;
+                    return false;
+                }
+            }
+            if (verify_chain.tip_hash() != chain_.tip_hash() ||
+                verify_chain.height() != chain_.height()) {
+                err = "snapshot verification tip mismatch";
+                return false;
+            }
+            const auto& expected = verify_chain.utxo().coins();
+            const auto& actual = chain_.utxo().coins();
+            if (expected.size() != actual.size()) {
+                err = "snapshot verification UTXO size mismatch";
+                return false;
+            }
+            for (const auto& [op, coin] : expected) {
+                const auto it_other = actual.find(op);
+                const Coin* other = it_other == actual.end() ? nullptr : &it_other->second;
+                if (!other || other->value != coin.value ||
+                    other->locking_script != coin.locking_script || other->height != coin.height ||
+                    other->coinbase != coin.coinbase) {
+                    err = "snapshot verification UTXO mismatch";
+                    return false;
+                }
+            }
+        }
+    }
+    if (!read_err.empty()) {
+        // Non-fatal: read_all stops at the first missing/corrupt record and
+        // returns the intact prefix, which has been accepted above.
+        err.clear();
+    }
+    return true;
+}
+
+bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& err,
+                               std::vector<std::pair<OutPoint, Coin>>* spent_out,
+                               std::vector<std::pair<Block, std::vector<std::pair<OutPoint, Coin>>>>* accepted_out) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<std::pair<OutPoint, Coin>> top_spent;
+    auto* const top_spent_ptr = spent_out ? spent_out : (accepted_out ? &top_spent : nullptr);
+    if (!chain_.accept_block(block, now, err, top_spent_ptr)) {
+        if (err.find("unknown parent") != std::string::npos) {
+            const Hash512 orphan_hash = block.header.hash();
+            bool duplicate = false;
+            for (const auto& orphan : orphans_) {
+                if (orphan.header.hash() == orphan_hash) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                if (orphans_.size() >= 64) orphans_.pop_front();
+                orphans_.push_back(block);
+            }
+        }
+        return false;
+    }
+    if (accepted_out) accepted_out->emplace_back(block, spent_out ? *spent_out : top_spent);
+    for (const auto& tx : block.transactions) {
+        if (!tx.is_coinbase()) mempool_.remove(tx.txid());
+    }
+    // Retry orphans that may now connect (bounded passes over the pool).
+    bool progressed = true;
+    while (progressed) {
+        progressed = false;
+        for (auto it = orphans_.begin(); it != orphans_.end();) {
+            std::string oerr;
+            std::vector<std::pair<OutPoint, Coin>> ospent;
+            if (chain_.accept_block(*it, now, oerr, accepted_out ? &ospent : nullptr)) {
+                if (accepted_out) accepted_out->emplace_back(*it, ospent);
+                for (const auto& tx : it->transactions) {
+                    if (!tx.is_coinbase()) mempool_.remove(tx.txid());
+                }
+                it = orphans_.erase(it);
+                progressed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
+    return true;
+}
+
+bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    std::vector<std::pair<Block, std::vector<std::pair<OutPoint, Coin>>>> accepted;
+    if (!accept_block(block, now, err, nullptr, &accepted)) return false;
+    if (storage_.is_open()) {
+        // Persist EVERY block accepted by this call (top-level plus orphans
+        // accepted by the retry), in acceptance order so parents always
+        // land before children. Persisting only the top-level block was a
+        // brick-the-node bug: a child of a retry-accepted orphan was
+        // stored without its parent, and restart replay then failed
+        // permanently with "unknown parent block".
+        for (auto& [blk, blk_spent] : accepted) {
+            std::vector<std::pair<uint64_t, uint64_t>> canonical_updates;
+            // Atomic canonical-chain fixup: when this block is on the
+            // current tip chain, every height up to it gets its append
+            // index in the same batch, so the index can never point at a
+            // stale branch after a crash. Side-branch blocks get none.
+            uint32_t blk_h = 0;
+            if (blk.header.hash() == chain_.tip_hash()) {
+                blk_h = chain_.height();
+            } else {
+                for (uint32_t h = 1; h <= chain_.height(); ++h) {
+                    const Block* anc = chain_.ancestor_at_height(h);
+                    if (!anc) break;
+                    if (anc->header.hash() == blk.header.hash()) {
+                        blk_h = h;
+                        break;
+                    }
+                }
+            }
+            if (blk_h > 0) {
+                for (uint32_t h = 1; h <= blk_h; ++h) {
+                    const Block* ancestor = chain_.ancestor_at_height(h);
+                    if (!ancestor) break;
+                    uint64_t idx = 0;
+                    if (storage_.find_block_offset(ancestor->header.hash(), idx)) {
+                        canonical_updates.emplace_back(h, idx);
+                    }
+                }
+                canonical_updates.emplace_back(blk_h, storage_.block_count());
+            }
+            if (!storage_.append_block_with_undo(blk, blk_spent, err, canonical_updates)) {
+                return false;
+            }
+        }
+    }
+    if (storage_.is_open() && chain_.height() != 0 && chain_.height() % 1000 == 0) {
+        std::string snap_err;
+        const char* no_prune = std::getenv("AURELIA_DISABLE_AUTO_PRUNE");
+        uint64_t keep_blocks = 1000;
+        if (const char* keep_env = std::getenv("AURELIA_PRUNE_KEEP_BLOCKS")) {
+            try {
+                keep_blocks = std::stoull(keep_env);
+            } catch (...) {
+                keep_blocks = 1000;
+            }
+            if (keep_blocks < 100) keep_blocks = 100;
+        }
+#ifdef AURELIA_FAULT_INJECT
+        fault_crash_point("auto_before_snapshot");
+#endif
+        const bool snap_ok = snapshot_tip(snap_err);
+#ifdef AURELIA_FAULT_INJECT
+        fault_crash_point("auto_after_snapshot");
+#endif
+        if (snap_ok && chain_.height() > keep_blocks &&
+            !(no_prune && no_prune[0] == '1')) {
+            // Automatic pruning policy: keep the most recent
+            // AURELIA_PRUNE_KEEP_BLOCKS bodies (default 1000, min 100);
+            // older bodies are deleted once a snapshot covers them, which
+            // bounds recoverable reorg depth to the retained window plus
+            // the snapshot segment. Archive/seed nodes opt out with
+            // AURELIA_DISABLE_AUTO_PRUNE=1.
+            std::string prune_err;
+            (void)prune_below_height(
+                chain_.height() - static_cast<uint32_t>(keep_blocks), prune_err);
+#ifdef AURELIA_FAULT_INJECT
+            fault_crash_point("auto_after_prune");
+#endif
+        }
+    }
+    return true;
+}
+
+bool NodeContext::snapshot_tip(std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.is_open()) {
+        err = "block storage is not open";
+        return false;
+    }
+    const uint32_t height = chain_.height();
+    if (height == 0) {
+        err = "nothing to snapshot at genesis";
+        return false;
+    }
+    return storage_.store_utxo_snapshot(height - 1, chain_.tip().header, chain_.tip_chainwork(),
+                                         chain_.utxo(), err);
+}
+
+bool NodeContext::prune_below_height(uint32_t height, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.is_open()) {
+        err = "block storage is not open";
+        return false;
+    }
+    if (height <= 1) return true;
+    uint64_t snap_index = 0;
+    BlockHeader snap_header;
+    BigUInt snap_work;
+    CoinsView snap_utxo;
+    std::string snap_err;
+    if (!storage_.load_utxo_snapshot(snap_index, snap_header, snap_work, snap_utxo, snap_err)) {
+        err = snap_err.empty() ? "no UTXO snapshot to prune from" : snap_err;
+        return false;
+    }
+    const uint64_t snap_chain_height = snap_index + 1;
+    if (height > snap_chain_height) {
+        err = "cannot prune above UTXO snapshot height " + std::to_string(snap_chain_height);
+        return false;
+    }
+    return storage_.prune_below(height - 1, err);
+}
+
+std::string utxo_digest_hex(const CoinsView& utxo) {
+    Writer w;
+    const char domain[] = "AUR-UTXO-DIGEST-v1";
+    w.bytes(domain, sizeof(domain) - 1);
+    w.compact_size(utxo.size());
+    for (const auto& [op, coin] : utxo.coins()) {
+        w.bytes(op.txid);
+        w.u32(op.index);
+        w.u64(coin.value);
+        w.compact_size(coin.locking_script.size());
+        w.bytes(coin.locking_script);
+        w.u32(coin.height);
+        w.u8(coin.coinbase ? 1 : 0);
+    }
+    return hex_encode(sha3_256(w.take()));
+}
+
+bool NodeContext::load_block_by_height(uint32_t height, Block& out, std::string& err) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.is_open()) {
+        err = "block storage is not open";
+        return false;
+    }
+    if (height == 0) {
+        err = "block height not found";
+        return false;
+    }
+    // Preferred: canonical-chain index (chain height -> append index),
+    // written atomically with the block when it became the tip.
+    uint64_t append_index = 0;
+    if (storage_.load_canonical_index(height, append_index) &&
+        storage_.read_block_at(append_index, out, err)) {
+        return true;
+    }
+    // Fallback: storage append order matches canonical height for the
+    // regtest chain; the stored block at chain height h lives at index h-1.
+    err.clear();
+    if (!storage_.read_block_at(height - 1, out, err)) {
+        err = "block height not found";
+        return false;
+    }
+    return true;
+}
+
+bool NodeContext::load_block_by_hash(const Hash512& hash, Block& out, std::string& err) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.is_open()) {
+        err = "block storage is not open";
+        return false;
+    }
+    uint64_t offset = 0;
+    if (storage_.find_block_offset(hash, offset)) {
+        return storage_.read_block_at(offset, out, err);
+    }
+    err = "block hash not found";
+    return false;
+}
+
+bool NodeContext::find_transaction(const Hash256& txid, Transaction& out, uint32_t& height,
+                                   std::string& err) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.is_open()) {
+        err = "block storage is not open";
+        return false;
+    }
+    // Fast path: LevelDB transaction index (txid -> append index), populated
+    // atomically for every block appended since the index existed.
+    uint64_t tx_index = 0;
+    if (storage_.find_tx_index(txid, tx_index)) {
+        Block block;
+        if (storage_.read_block_at(tx_index, block, err)) {
+            for (const auto& tx : block.transactions) {
+                if (tx.txid() == txid) {
+                    out = tx;
+                    height = static_cast<uint32_t>(tx_index + 1);
+                    return true;
+                }
+            }
+        }
+        // Index pointed at a block not containing the txid (should not
+        // happen); fall through to the scan below.
+    }
+    // Fallback scan for legacy databases whose blocks predate the tx index.
+    // Height is append index + 1 under the append-order assumption, offset
+    // by the prune horizon (read_all starts there).
+    std::string read_err;
+    std::vector<Block> blocks = storage_.read_all(read_err);
+    const uint64_t first = storage_.prune_through();
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        for (const auto& tx : blocks[i].transactions) {
+            if (tx.txid() == txid) {
+                out = tx;
+                height = static_cast<uint32_t>(first + i + 1);
+                return true;
+            }
+        }
+    }
+    err = "transaction not found";
+    return false;
+}
+
+std::vector<std::pair<uint32_t, Transaction>> NodeContext::transactions_for_script(
+    const Bytes& locking_script, size_t limit) const {
+    std::vector<std::pair<uint32_t, Transaction>> out;
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!storage_.is_open() || limit == 0) return out;
+    const std::vector<uint64_t> indices = storage_.find_script_blocks(locking_script);
+    if (!indices.empty()) {
+        for (const uint64_t idx : indices) {
+            Block block;
+            std::string err;
+            if (!storage_.read_block_at(idx, block, err)) continue;
+            for (const auto& tx : block.transactions) {
+                for (const auto& o : tx.outputs) {
+                    if (o.locking_script == locking_script) {
+                        out.emplace_back(static_cast<uint32_t>(idx + 1), tx);
+                        break;
+                    }
+                }
+                if (out.size() >= limit) return out;
+            }
+        }
+        return out;
+    }
+    // Legacy fallback: scan retained blocks (heights are append-order based).
+    std::string read_err;
+    std::vector<Block> blocks = storage_.read_all(read_err);
+    const uint64_t first = storage_.prune_through();
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        for (const auto& tx : blocks[i].transactions) {
+            for (const auto& o : tx.outputs) {
+                if (o.locking_script == locking_script) {
+                    out.emplace_back(static_cast<uint32_t>(first + i + 1), tx);
+                    break;
+                }
+            }
+            if (out.size() >= limit) return out;
+        }
+    }
+    return out;
+}
+
+uint32_t NodeContext::chain_height() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return chain_.height();
+}
+
+uint32_t NodeContext::chain_id() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return chain_.params().chain_id;
+}
+
+Hash512 NodeContext::tip_hash() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return chain_.tip_hash();
+}
+
+bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    // Mempool acceptance validates against the current UTXO set but does not
+    // connect the transaction; block validation remains authoritative.
+    CoinsView simulated = chain_.utxo();
+    if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err)) return false;
+    return mempool_.add(tx, err);
+}
+
+} // namespace aurelia

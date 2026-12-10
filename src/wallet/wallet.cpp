@@ -1,0 +1,91 @@
+#include "wallet/wallet.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+
+#include "consensus/validation.h"
+#include "crypto/hash.h"
+#include "script/script.h"
+
+namespace aurelia {
+
+static Bytes address_payload(SignatureAlgorithm alg, const Bytes& public_key) {
+    Bytes commitment = public_key_commitment(alg, public_key, kScriptCommitmentLen);
+    Writer w;
+    w.u16(static_cast<uint16_t>(alg));
+    w.bytes(commitment);
+    return w.take();
+}
+
+std::string encode_address(SignatureAlgorithm alg, const Bytes& public_key) {
+    Bytes payload = address_payload(alg, public_key);
+    Hash256 checksum_hash = sha3_256(payload);
+    std::string out = "aur1";
+    char buf[5];
+    std::snprintf(buf, sizeof(buf), "%04x", static_cast<unsigned>(static_cast<uint16_t>(alg)));
+    out += buf;
+    out += hex_encode(payload.data() + 2, payload.size() - 2);
+    out += hex_encode(checksum_hash.data(), 4);
+    return out;
+}
+
+bool decode_address(const std::string& address, SignatureAlgorithm& alg, Bytes& public_key_hash) {
+    if (address.size() != 4 + 4 + 64 + 8 || address.substr(0, 4) != "aur1") return false;
+    uint16_t alg_u16 = 0;
+    try {
+        size_t pos = 0;
+        unsigned long v = std::stoul(address.substr(4, 4), &pos, 16);
+        // Require the whole 4-char field to be hex digits; stoul would
+        // otherwise silently accept a numeric prefix of a malformed field.
+        if (pos != 4 || v > 0xffffUL) return false;
+        alg_u16 = static_cast<uint16_t>(v);
+    } catch (...) {
+        return false;
+    }
+    if (alg_u16 == static_cast<uint16_t>(SignatureAlgorithm::kNone)) return false;
+    Bytes commitment = hex_decode(address.substr(8, 64));
+    if (commitment.size() != kScriptCommitmentLen) return false;
+    Bytes checksum = hex_decode(address.substr(72, 8));
+    if (checksum.size() != 4) return false;
+    Writer w;
+    w.u16(alg_u16);
+    w.bytes(commitment);
+    Hash256 expected_hash = sha3_256(w.take());
+    if (!std::equal(checksum.begin(), checksum.end(), expected_hash.begin())) return false;
+    alg = static_cast<SignatureAlgorithm>(alg_u16);
+    public_key_hash = commitment;
+    return signature_algorithm_known(alg);
+}
+
+std::optional<WalletKey> create_wallet_key(SignatureAlgorithm alg) {
+    auto kp = signature_generate_keypair(alg);
+    if (!kp) return std::nullopt;
+    WalletKey key;
+    key.algorithm = alg;
+    key.keypair = *kp;
+    key.locking_script = locking_script_for_key(key);
+    key.address = encode_address(alg, key.keypair.public_key);
+    return key;
+}
+
+Bytes locking_script_for_key(const WalletKey& key) {
+    return make_p2sig_locking_script(key.algorithm, key.keypair.public_key);
+}
+
+bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size_t input_index,
+                            const Coin& spent_coin, const KeyPair& key) {
+    if (input_index >= tx.inputs.size()) return false;
+    TxInput& in = tx.inputs[input_index];
+    ParsedLockingScript script;
+    if (!parse_p2sig_locking_script(spent_coin.locking_script, script)) return false;
+    if (key.algorithm != script.algorithm || !signature_algorithm_supported(script.algorithm)) return false;
+    if (in.sig_hash_type == 0) in.sig_hash_type = kSigHashAll;
+    in.sig_algorithm = script.algorithm;
+    in.public_key = key.public_key;
+    Hash512 digest = sighash_digest(params, tx, input_index, spent_coin, in.sig_hash_type);
+    Bytes digest_bytes(digest.begin(), digest.end());
+    return signature_sign(script.algorithm, key.secret_key, digest_bytes, in.signature);
+}
+
+} // namespace aurelia

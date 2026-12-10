@@ -1,0 +1,1572 @@
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "consensus/biguint.h"
+#include "consensus/chainwork.h"
+#include "consensus/params.h"
+#include "consensus/subsidy.h"
+#include "consensus/validation.h"
+#include "crypto/ml_dsa.h"
+#include "crypto/slh_dsa.h"
+#include "crypto/hash.h"
+#include "crypto/signature.h"
+#include "kernel/chainstate.h"
+#include "mining/miner.h"
+#include "mempool/txmempool.h"
+#include "net/protocol.h"
+#include "node/blockstorage.h"
+#include "rpc/server.h"
+#include "net/net.h"
+#include <leveldb/db.h>
+#include "util/serialize.h"
+#include <chrono>
+#include <functional>
+#include <limits>
+#include <stdexcept>
+#include <thread>
+#include "node/context.h"
+#include "primitives/block.h"
+#include "primitives/merkle.h"
+#include "primitives/transaction.h"
+#include "script/script.h"
+#include "util/bytes.h"
+#include "util/serialize.h"
+#include "wallet/store.h"
+#include "wallet/wallet.h"
+
+using namespace aurelia;
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond) do { ++checks; if (!(cond)) { ++failures; std::cerr << "FAIL " << __FILE__ << ":" << __LINE__ << " " << #cond << "\n"; } } while (0)
+
+static const ConsensusParams& params() { return regtest_params(); }
+static constexpr uint64_t kNow = 2000000000ULL;
+
+static uint64_t timestamp_for(const ChainState& chain, uint32_t height) {
+    const Block* genesis = chain.ancestor_at_height(0);
+    uint64_t base = genesis ? genesis->header.timestamp : 1735689600ULL;
+    return base + params().block_interval_seconds * height;
+}
+
+static bool accept(ChainState& chain, const Block& block, std::string* err = nullptr) {
+    std::string e;
+    bool ok = chain.accept_block(block, kNow, e);
+    if (err) *err = e;
+    return ok;
+}
+
+static bool mine_and_accept(ChainState& chain, const Bytes& locking_script,
+                            const std::vector<Transaction>& txs = {}, uint64_t* nonce_out = nullptr) {
+    uint32_t height = chain.height() + 1;
+    Block block;
+    std::string err;
+    if (!mine_block(params(), chain, locking_script, txs, timestamp_for(chain, height), 0, 1000000,
+                    block, err)) {
+        std::cerr << "mine failed: " << err << "\n";
+        return false;
+    }
+    if (nonce_out) *nonce_out = block.header.nonce;
+    return accept(chain, block, &err);
+}
+
+static void test_serialization() {
+    Transaction tx;
+    tx.version = 1;
+    tx.chain_id = params().chain_id;
+    TxInput in;
+    in.previous.txid.fill(0x11);
+    in.previous.index = 3;
+    in.sequence = 0xfffffffe;
+    in.sig_algorithm = SignatureAlgorithm::kEd25519Legacy;
+    in.sig_hash_type = kSigHashAll;
+    in.signature = {1, 2, 3};
+    in.public_key = {4, 5, 6};
+    tx.inputs.push_back(in);
+    TxOutput out;
+    out.value = 123456789;
+    out.locking_script = {0xaa, 0xbb, 0xcc};
+    tx.outputs.push_back(out);
+    tx.lock_time = 42;
+
+    Bytes full = tx.serialize_full();
+    Transaction decoded;
+    CHECK(decoded.deserialize_full(full));
+    CHECK(decoded.txid() == tx.txid());
+    CHECK(decoded.inputs[0].signature == tx.inputs[0].signature);
+    CHECK(decoded.inputs[0].public_key == tx.inputs[0].public_key);
+    CHECK(decoded.outputs[0].value == tx.outputs[0].value);
+
+    Bytes truncated(full.begin(), full.end() - 1);
+    Transaction bad;
+    CHECK(!bad.deserialize_full(truncated));
+
+    Bytes noncanon{0xfd, 0x05, 0x00};
+    try {
+        Reader r(noncanon);
+        (void)r.varint();
+        CHECK(false);
+    } catch (const SerializeError&) {
+        CHECK(true);
+    }
+}
+
+static void test_merkle() {
+    std::vector<Hash256> ids(3);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i].fill(static_cast<uint8_t>(i + 1));
+    Hash512 root = merkle_root(ids);
+    CHECK(!is_zero(root));
+    CHECK(merkle_root(ids) == root);
+    std::vector<Hash256> ids2 = ids;
+    ids2.push_back([] { Hash256 x; x.fill(9); return x; }());
+    CHECK(merkle_root(ids2) != merkle_root(ids));
+    std::vector<Hash256> dup = {ids[0], ids[1], ids[2], ids[2]};
+    CHECK(merkle_root(dup) == root);
+}
+
+static void test_deep_reorg() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto a = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto b = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(a && b);
+    // Linear chain: 3 easy blocks.
+    for (int i = 0; i < 3; ++i) CHECK(mine_and_accept(chain, a->locking_script));
+    CHECK(chain.height() == 3);
+
+    // Side chain shares the same first block, then overtakes with harder targets.
+    ChainState builder(params());
+    CHECK(builder.initialize(err));
+    CHECK(mine_and_accept(builder, a->locking_script)); // identical to chain height 1
+    std::vector<Block> side_blocks;
+    for (uint32_t h = 2; h <= 4; ++h) {
+        Block block = create_block(params(), builder, b->locking_script, {}, timestamp_for(builder, h));
+        block.header.target = biguint_to_target(target_to_biguint(max_target()) / BigUInt(4));
+        block.header.merkle_root = block.merkle_root_from_transactions();
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            block.header.nonce = nonce;
+            found = hash_meets_target(block.header.hash(), block.header.target);
+        }
+        CHECK(found);
+        CHECK(accept(builder, block));
+        side_blocks.push_back(block);
+    }
+    CHECK(builder.height() == 4);
+
+    for (const auto& block : side_blocks) CHECK(accept(chain, block));
+    CHECK(chain.height() == 4);
+    CHECK(chain.utxo().size() == 4); // first coinbase + 3 side coinbases
+    int b_coins = 0;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == b->locking_script) ++b_coins;
+    }
+    CHECK(b_coins == 3);
+}
+
+static void test_wallet_address() {
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    std::string addr = encode_address(key->algorithm, key->keypair.public_key);
+    CHECK(addr.size() == 80);
+    SignatureAlgorithm alg = SignatureAlgorithm::kNone;
+    Bytes commitment;
+    CHECK(decode_address(addr, alg, commitment));
+    CHECK(alg == key->algorithm);
+    CHECK(commitment == public_key_commitment(key->algorithm, key->keypair.public_key, kScriptCommitmentLen));
+    std::string bad = addr;
+    bad[10] = (bad[10] == '0') ? '1' : '0';
+    CHECK(!decode_address(bad, alg, commitment));
+}
+
+static void test_biguint() {
+    BigUInt zero;
+    CHECK(zero.is_zero());
+    BigUInt one(1);
+    BigUInt max_bytes = BigUInt::from_bytes_be(std::vector<uint8_t>(64, 0xff));
+    CHECK(max_bytes.bit_length() == 512);
+    Bytes round = max_bytes.to_bytes_be(64);
+    CHECK(round.size() == 64 && round[0] == 0xff && round[63] == 0xff);
+    CHECK(BigUInt::from_bytes_be(round) == max_bytes);
+
+    BigUInt a = BigUInt::from_bytes_be(std::vector<uint8_t>{0, 0, 0, 0, 0, 0, 0, 1}); // 2^56? actually BE bytes -> 1? check below
+    BigUInt b(1000);
+    BigUInt c = a.add(b);
+    CHECK(c.sub(b) == a);
+    BigUInt prod = b.mul(BigUInt(7));
+    CHECK(prod.divmod(BigUInt(7)).first == b);
+    auto dm = max_bytes.divmod(BigUInt::from_bytes_be(std::vector<uint8_t>(32, 0xff)));
+    CHECK(dm.first >= BigUInt(1));
+    CHECK(dm.second < BigUInt::from_bytes_be(std::vector<uint8_t>(32, 0xff)));
+
+    auto from_u128 = [](unsigned __int128 v) {
+        Bytes b(16, 0);
+        for (int i = 0; i < 16; ++i) b[15 - i] = static_cast<uint8_t>(v >> (8 * i));
+        return BigUInt::from_bytes_be(b);
+    };
+    uint64_t state = 0x123456789abcdefULL;
+    auto next = [&]() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state;
+    };
+    for (int i = 0; i < 200; ++i) {
+        unsigned __int128 x = ((unsigned __int128)next() << 64) | next();
+        unsigned __int128 y = (((unsigned __int128)next() << 64) | next()) | 1;
+        x &= ((((unsigned __int128)1) << 127) - 1);
+        y &= ((((unsigned __int128)1) << 127) - 1);
+        if (y == 0) y = 1;
+        BigUInt bx = from_u128(x), by = from_u128(y);
+        if (x >= y) CHECK(bx.sub(by) == from_u128(x - y));
+        CHECK(bx.add(by) == from_u128(x + y));
+        CHECK(bx.divmod(by).first == from_u128(x / y));
+        CHECK(bx.divmod(by).second == from_u128(x % y));
+
+        uint64_t mx = next() | 1, my = (next() | 1) + 1;
+        BigUInt bmx(mx), bmy(my);
+        CHECK(bmx.mul(bmy) == from_u128((unsigned __int128)mx * my));
+    }
+}
+
+static void test_subsidy() {
+    CHECK(subsidy_at_height(params(), 0) == 0);
+    uint64_t n = params().emission_blocks;
+    CHECK(cumulative_issuance(params(), n) == params().total_supply_units);
+    CHECK(cumulative_issuance(params(), n + 1) == params().total_supply_units);
+    CHECK(subsidy_at_height(params(), n + 1) == 0);
+    uint64_t sum = 0;
+    for (uint64_t h = 1; h <= 1000; ++h) sum += subsidy_at_height(params(), h);
+    CHECK(sum == cumulative_issuance(params(), 1000));
+    CHECK(cumulative_issuance(params(), 1) > 0);
+}
+
+static void test_pow_target() {
+    Target t = max_target();
+    Hash512 h{};
+    CHECK(hash_meets_target(h, t));
+    h.fill(0xff);
+    CHECK(hash_meets_target(h, t));
+    Target half = biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
+    Hash512 high{};
+    high.fill(0xff);
+    CHECK(!hash_meets_target(high, half));
+    Target zero{};
+    CHECK(target_is_zero(zero));
+    CHECK(clamp_target(mainnet_params(), BigUInt(1)) == mainnet_params().min_target);
+    CHECK(clamp_target(mainnet_params(), target_to_biguint(max_target())) == mainnet_params().pow_limit);
+}
+
+static void test_chain_mine() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    CHECK(chain.height() == 0);
+    auto wallet = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(wallet.has_value());
+    CHECK(mine_and_accept(chain, wallet->locking_script));
+    CHECK(chain.height() == 1);
+    CHECK(chain.utxo().size() == 1);
+    CHECK(total_issued_after(params(), 1) == subsidy_at_height(params(), 1));
+    for (int i = 0; i < 5; ++i) CHECK(mine_and_accept(chain, wallet->locking_script));
+    CHECK(chain.height() == 6);
+}
+
+static OutPoint first_coinbase_outpoint(const Block& block) {
+    return OutPoint{block.transactions[0].txid(), 0};
+}
+
+static Transaction make_transfer(const ConsensusParams& p, const Coin& coin, const OutPoint& prev,
+                                  const Bytes& to_script, uint64_t amount, const KeyPair& key) {
+    Transaction tx;
+    tx.version = kTxVersion1;
+    tx.chain_id = p.chain_id;
+    TxInput in;
+    in.previous = prev;
+    in.sequence = 0;
+    tx.inputs.push_back(in);
+    TxOutput out;
+    out.value = amount;
+    out.locking_script = to_script;
+    tx.outputs.push_back(out);
+    std::string err;
+    CHECK(sign_transaction_input(p, tx, 0, coin, key));
+    (void)err;
+    return tx;
+}
+
+static void test_spend_after_maturity() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob);
+
+    Block first;
+    CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, 1), 0, 1000000,
+                     first, err));
+    CHECK(accept(chain, first));
+    OutPoint cb = first_coinbase_outpoint(first);
+    const Coin* coin = chain.utxo().get(cb);
+    CHECK(coin != nullptr);
+
+    // Immature spend must fail.
+    Transaction early = make_transfer(params(), *coin, cb, bob->locking_script, coin->value / 2, alice->keypair);
+    std::string verr;
+    CHECK(!validate_transaction(params(), early, chain.utxo(), chain.height() + 1, verr));
+
+    for (uint32_t h = chain.height() + 1; h <= params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(chain, alice->locking_script));
+    }
+    coin = chain.utxo().get(cb);
+    CHECK(coin != nullptr);
+    uint64_t amount = coin->value / 2;
+    Transaction tx = make_transfer(params(), *coin, cb, bob->locking_script, amount, alice->keypair);
+    CHECK(validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, verr));
+    CHECK(mine_and_accept(chain, bob->locking_script, {tx}));
+    const Coin* spent = chain.utxo().get(cb);
+    CHECK(spent == nullptr);
+    bool found_bob = false;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == bob->locking_script) found_bob = true;
+    }
+    CHECK(found_bob);
+}
+
+static void test_invalid_blocks() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w);
+    Block good;
+    CHECK(mine_block(params(), chain, w->locking_script, {}, timestamp_for(chain, 1), 0, 1000000, good, err));
+
+    Block bad_merkle = good;
+    bad_merkle.header.merkle_root.fill(0x55);
+    std::string e1;
+    CHECK(!accept(chain, bad_merkle, &e1));
+
+    Block bad_time = good;
+    bad_time.header.timestamp = chain.tip().header.timestamp;
+    std::string e2;
+    CHECK(!accept(chain, bad_time, &e2));
+
+    Block bad_target = good;
+    bad_target.header.target.fill(0);
+    std::string e3;
+    CHECK(!accept(chain, bad_target, &e3));
+
+    Block over = good;
+    over.transactions[0].outputs[0].value += 1;
+    over.header.merkle_root = over.merkle_root_from_transactions();
+    std::string e4;
+    CHECK(!accept(chain, over, &e4));
+
+    Block two_cb = good;
+    two_cb.transactions.push_back(two_cb.transactions[0]);
+    two_cb.header.tx_count = static_cast<uint32_t>(two_cb.transactions.size());
+    two_cb.header.merkle_root = two_cb.merkle_root_from_transactions();
+    std::string e5;
+    CHECK(!accept(chain, two_cb, &e5));
+
+    CHECK(accept(chain, good));
+    CHECK(chain.height() == 1);
+}
+
+static void test_ml_dsa() {
+    CHECK(signature_algorithm_supported(SignatureAlgorithm::kMlDsa65));
+    CHECK(signature_public_key_size(SignatureAlgorithm::kMlDsa65) == ml_dsa_65::kPublicKeyBytes);
+    CHECK(signature_size(SignatureAlgorithm::kMlDsa65) == ml_dsa_65::kSignatureBytes);
+    auto kp = signature_generate_keypair(SignatureAlgorithm::kMlDsa65);
+    CHECK(kp.has_value());
+    CHECK(kp->public_key.size() == ml_dsa_65::kPublicKeyBytes);
+    CHECK(kp->secret_key.size() == ml_dsa_65::kSecretKeyBytes);
+    Bytes msg = {'a', 'u', 'r', 'e', 'l', 'i', 'a'};
+    Bytes sig;
+    CHECK(signature_sign(kp->algorithm, kp->secret_key, msg, sig));
+    CHECK(sig.size() == ml_dsa_65::kSignatureBytes);
+    CHECK(signature_verify(kp->algorithm, kp->public_key, msg, sig));
+    Bytes tampered = sig;
+    tampered[0] ^= 0x01;
+    CHECK(!signature_verify(kp->algorithm, kp->public_key, msg, tampered));
+    Bytes other_msg = msg;
+    other_msg.push_back('!');
+    CHECK(!signature_verify(kp->algorithm, kp->public_key, other_msg, sig));
+    // Seeded keygen must be deterministic for seed-derived wallets.
+    uint8_t seed[ml_dsa_65::kSeedBytes];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = static_cast<uint8_t>(i * 7 + 1);
+    Bytes pk1, sk1, pk2, sk2;
+    CHECK(ml_dsa_65_keygen_from_seed(seed, pk1, sk1));
+    CHECK(ml_dsa_65_keygen_from_seed(seed, pk2, sk2));
+    CHECK(pk1 == pk2);
+    CHECK(sk1 == sk2);
+}
+
+static void test_slh_dsa() {
+    CHECK(signature_algorithm_supported(SignatureAlgorithm::kSlhDsa));
+    CHECK(signature_public_key_size(SignatureAlgorithm::kSlhDsa) == slh_dsa::kPublicKeyBytes);
+    CHECK(signature_size(SignatureAlgorithm::kSlhDsa) == slh_dsa::kSignatureBytes);
+    auto kp = signature_generate_keypair(SignatureAlgorithm::kSlhDsa);
+    CHECK(kp.has_value());
+    CHECK(kp->public_key.size() == slh_dsa::kPublicKeyBytes);
+    CHECK(kp->secret_key.size() == slh_dsa::kSecretKeyBytes);
+    Bytes msg = {'a', 'u', 'r', 'e', 'l', 'i', 'a'};
+    Bytes sig;
+    CHECK(signature_sign(kp->algorithm, kp->secret_key, msg, sig));
+    CHECK(sig.size() == slh_dsa::kSignatureBytes);
+    CHECK(signature_verify(kp->algorithm, kp->public_key, msg, sig));
+    Bytes tampered = sig;
+    tampered[0] ^= 0x01;
+    CHECK(!signature_verify(kp->algorithm, kp->public_key, msg, tampered));
+    Bytes other_msg = msg;
+    other_msg.push_back('!');
+    CHECK(!signature_verify(kp->algorithm, kp->public_key, other_msg, sig));
+    // Size-mismatched keys and signatures must be rejected before any crypto runs.
+    Bytes short_pk = kp->public_key;
+    short_pk.pop_back();
+    CHECK(!signature_verify(kp->algorithm, short_pk, msg, sig));
+    Bytes short_sig = sig;
+    short_sig.pop_back();
+    CHECK(!signature_verify(kp->algorithm, kp->public_key, msg, short_sig));
+    // Seeded keygen must be deterministic for seed-derived wallets.
+    uint8_t seed[slh_dsa::kSeedBytes];
+    for (size_t i = 0; i < sizeof(seed); ++i) seed[i] = static_cast<uint8_t>(i * 11 + 3);
+    Bytes pk1, sk1, pk2, sk2;
+    CHECK(slh_dsa_keygen_from_seed(seed, pk1, sk1));
+    CHECK(slh_dsa_keygen_from_seed(seed, pk2, sk2));
+    CHECK(pk1 == pk2);
+    CHECK(sk1 == sk2);
+    CHECK(pk1.size() == slh_dsa::kPublicKeyBytes);
+    Bytes seed_sig;
+    CHECK(signature_sign(SignatureAlgorithm::kSlhDsa, sk1, msg, seed_sig));
+    CHECK(signature_verify(SignatureAlgorithm::kSlhDsa, pk1, msg, seed_sig));
+    // Keys of a different algorithm must not be accepted by this backend.
+    CHECK(!signature_verify(SignatureAlgorithm::kSlhDsa, kp->public_key, msg,
+                            Bytes(slh_dsa::kSignatureBytes, 0)));
+}
+
+static void test_signature_tamper() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(mine_and_accept(chain, alice->locking_script));
+    for (uint32_t h = chain.height() + 1; h <= params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(chain, alice->locking_script));
+    }
+    // Find alice's mature coinbase.
+    const Coin* coin = nullptr;
+    OutPoint prev;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == alice->locking_script && c.coinbase) { coin = &c; prev = op; break; }
+    }
+    CHECK(coin != nullptr);
+    Transaction tx = make_transfer(params(), *coin, prev, bob->locking_script, coin->value - 1, alice->keypair);
+    Transaction bad_type = tx;
+    bad_type.inputs[0].sig_hash_type = 0x02;
+    std::string verr;
+    CHECK(!validate_transaction(params(), bad_type, chain.utxo(), chain.height() + 1, verr));
+    // Tamper signature after signing.
+    CHECK(!tx.inputs[0].signature.empty());
+    tx.inputs[0].signature[0] ^= 0x01;
+    CHECK(!validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, verr));
+}
+
+static void test_mempool_conflict() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(mine_and_accept(chain, alice->locking_script));
+    for (uint32_t h = chain.height() + 1; h <= params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(chain, alice->locking_script));
+    }
+    const Coin* coin = nullptr;
+    OutPoint prev;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == alice->locking_script && c.coinbase) { coin = &c; prev = op; break; }
+    }
+    CHECK(coin != nullptr);
+    Transaction tx1 = make_transfer(params(), *coin, prev, bob->locking_script, 1, alice->keypair);
+    Transaction tx2 = make_transfer(params(), *coin, prev, bob->locking_script, 2, alice->keypair);
+    TxMempool pool;
+    CHECK(pool.add(tx1, err));
+    CHECK(!pool.add(tx2, err));
+}
+
+static void test_duplicate_inputs() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(mine_and_accept(chain, alice->locking_script));
+    for (uint32_t h = chain.height() + 1; h <= params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(chain, alice->locking_script));
+    }
+    const Coin* coin = nullptr;
+    OutPoint prev;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == alice->locking_script && c.coinbase) { coin = &c; prev = op; break; }
+    }
+    CHECK(coin != nullptr);
+
+    Transaction tx;
+    tx.version = kTxVersion1;
+    tx.chain_id = params().chain_id;
+    for (int i = 0; i < 2; ++i) {
+        TxInput in;
+        in.previous = prev;
+        in.sequence = 0;
+        tx.inputs.push_back(in);
+    }
+    TxOutput out;
+    out.value = coin->value;
+    out.locking_script = bob->locking_script;
+    tx.outputs.push_back(out);
+    for (size_t i = 0; i < tx.inputs.size(); ++i) {
+        CHECK(sign_transaction_input(params(), tx, i, *coin, alice->keypair));
+    }
+    std::string verr;
+    CHECK(!validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, verr));
+
+    Transaction bad_script;
+    bad_script.version = kTxVersion1;
+    bad_script.chain_id = params().chain_id;
+    TxInput bin;
+    bin.previous = prev;
+    bin.sequence = 0;
+    bad_script.inputs.push_back(bin);
+    TxOutput bout;
+    bout.value = coin->value - 1;
+    bout.locking_script = {0x01, 0x01, 0x00, 0x00}; // p2sig header with zero commitment len
+    bad_script.outputs.push_back(bout);
+    CHECK(sign_transaction_input(params(), bad_script, 0, *coin, alice->keypair));
+    CHECK(!validate_transaction(params(), bad_script, chain.utxo(), chain.height() + 1, verr));
+}
+
+static void test_reorg() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto a = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto b = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto c = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(a && b && c);
+    CHECK(mine_and_accept(chain, a->locking_script));
+    Hash512 base_tip = chain.tip_hash();
+
+    // Linear child with normal (easy) target.
+    Block linear;
+    CHECK(mine_block(params(), chain, a->locking_script, {}, timestamp_for(chain, 2), 0, 1000000, linear, err));
+    CHECK(accept(chain, linear));
+    CHECK(chain.height() == 2);
+    Hash512 linear_tip = chain.tip_hash();
+
+    // Equal-work side block must not reorg.
+    ChainState side_chain(params());
+    CHECK(side_chain.initialize(err));
+    CHECK(mine_and_accept(side_chain, a->locking_script));
+    Block easy_side = create_block(params(), side_chain, b->locking_script, {}, timestamp_for(side_chain, 2));
+    CHECK(accept(chain, easy_side));
+    CHECK(chain.tip_hash() == linear_tip);
+    CHECK(chain.height() == 2);
+
+    // Harder-target side block on the same parent has more chainwork and must reorg.
+    Block side = create_block(params(), side_chain, c->locking_script, {}, timestamp_for(side_chain, 2));
+    Target half_work_target = biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
+    side.header.target = half_work_target;
+    side.header.merkle_root = side.merkle_root_from_transactions();
+    bool found = false;
+    for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+        side.header.nonce = nonce;
+        found = hash_meets_target(side.header.hash(), side.header.target);
+    }
+    CHECK(found);
+    CHECK(accept(chain, side));
+    CHECK(chain.tip_hash() != linear_tip);
+    CHECK(chain.height() == 2);
+    CHECK(chain.utxo().size() == 2);
+    const Coin* coin = nullptr;
+    for (const auto& [outpoint, coin_ref] : chain.utxo().coins()) {
+        if (coin_ref.locking_script == c->locking_script) coin = &coin_ref;
+    }
+    CHECK(coin != nullptr);
+    (void)base_tip;
+}
+
+static void test_wallet_store() {
+    const char* path = "build/test_wallet.dat";
+    std::remove(path);
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    std::string err;
+    CHECK(save_wallet(*key, path, err));
+    WalletKey loaded;
+    CHECK(load_wallet(path, loaded, err));
+    CHECK(loaded.address == key->address);
+    CHECK(loaded.algorithm == key->algorithm);
+    CHECK(loaded.locking_script == key->locking_script);
+    CHECK(loaded.keypair.public_key == key->keypair.public_key);
+    CHECK(loaded.keypair.secret_key == key->keypair.secret_key);
+    std::remove(path);
+}
+
+static void test_wallet_encrypted() {
+    const char* path = "build/test_wallet_enc.dat";
+    std::remove(path);
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    std::string err;
+    CHECK(save_wallet_encrypted(*key, path, "correct horse", err));
+    WalletKey loaded;
+    CHECK(load_wallet_encrypted(path, "correct horse", loaded, err));
+    CHECK(loaded.address == key->address);
+    CHECK(loaded.locking_script == key->locking_script);
+    CHECK(loaded.keypair.secret_key == key->keypair.secret_key);
+    CHECK(!load_wallet_encrypted(path, "wrong", loaded, err));
+    const char* bad = "build/test_wallet_bad.dat";
+    {
+        std::ofstream out(bad, std::ios::binary | std::ios::trunc);
+        out << "AURENC1\nsalt=00\nnonce=00\nct=00\n";
+    }
+    CHECK(!load_wallet_encrypted(bad, "correct horse", loaded, err));
+    std::remove(bad);
+    std::remove(path);
+}
+
+static void test_net_protocol() {
+    HelloPayload hello;
+    hello.chain_id = 2;
+    hello.version = kNetVersion;
+    hello.height = 7;
+    hello.tip_hash.fill(0x11);
+    hello.nonce = 12345;
+    Bytes hello_bytes = encode_hello(hello);
+    HelloPayload decoded;
+    CHECK(decode_hello(hello_bytes, decoded));
+    CHECK(decoded.chain_id == hello.chain_id && decoded.height == hello.height && decoded.nonce == hello.nonce);
+    CHECK(decoded.tip_hash == hello.tip_hash);
+
+    Block block;
+    block.header.version = kBlockVersion1;
+    block.header.previous_hash.fill(0x22);
+    block.header.merkle_root.fill(0x33);
+    block.header.timestamp = 1000;
+    block.header.target = regtest_params().pow_limit;
+    block.header.nonce = 0;
+    block.header.tx_count = 0;
+    Bytes payload = encode_block_payload(block);
+    Bytes msg = encode_message(NetMessageType::kBlock, payload);
+    NetMessage out;
+    std::string err;
+    CHECK(decode_message(msg, out, err));
+    CHECK(out.type == NetMessageType::kBlock);
+    Block decoded_block;
+    CHECK(decode_block_payload(out.payload, decoded_block));
+    CHECK(decoded_block.header.timestamp == block.header.timestamp);
+    CHECK(decoded_block.header.previous_hash == block.header.previous_hash);
+
+    msg.back() ^= 0x01;
+    CHECK(!decode_message(msg, out, err));
+
+    Bytes bad = msg;
+    bad[0] ^= 0xff;
+    CHECK(!decode_message(bad, out, err));
+}
+
+static void set_env_portable(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+static void test_peer_auth_helpers() {
+    // Node identity load-or-create persists a stable ML-DSA-65 keypair, and
+    // the AUTH2 signature primitive roundtrips with those keys.
+    const char* id_path = "build/test_node_identity.dat";
+    const char* trust_path = "build/test_node_trust.txt";
+    {
+        // Windows AV/indexing can briefly lock just-written files; retry the
+        // cleanup a few times instead of trusting a single remove_all.
+        auto cleanup_file = [](const char* p) {
+            std::error_code ec;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                std::filesystem::remove_all(p, ec);
+                if (!ec) break;
+                ec.clear();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+        cleanup_file(id_path);
+        cleanup_file(trust_path);
+    }
+    Bytes pub1, sec1, pub2, sec2;
+    std::string err;
+    CHECK(node_identity_load_or_create(id_path, pub1, sec1, err));
+    CHECK(pub1.size() == signature_public_key_size(SignatureAlgorithm::kMlDsa65));
+    CHECK(sec1.size() == ml_dsa_65::kSecretKeyBytes);
+    CHECK(node_identity_load_or_create(id_path, pub2, sec2, err));
+    CHECK(pub1 == pub2);
+    CHECK(sec1 == sec2);
+    const Bytes msg = {1, 2, 3, 4};
+    Bytes sig;
+    CHECK(signature_sign(SignatureAlgorithm::kMlDsa65, sec1, msg, sig));
+    CHECK(signature_verify(SignatureAlgorithm::kMlDsa65, pub1, msg, sig));
+    Bytes tampered_sig = sig;
+    tampered_sig[0] ^= 0x01;
+    CHECK(!signature_verify(SignatureAlgorithm::kMlDsa65, pub1, msg, tampered_sig));
+    // TOFU learns a new pin; strict accepts pinned keys and rejects unknown.
+    CHECK(peer_trust_check(trust_path, pub1, 1, err));
+    CHECK(peer_trust_check(trust_path, pub1, 2, err));
+    auto other = signature_generate_keypair(SignatureAlgorithm::kMlDsa65);
+    CHECK(other.has_value());
+    if (other) {
+        CHECK(!peer_trust_check(trust_path, other->public_key, 2, err));
+        CHECK(peer_trust_check(trust_path, other->public_key, 1, err));
+        CHECK(peer_trust_check(trust_path, other->public_key, 2, err));
+    }
+    {
+        // Windows AV/indexing can briefly lock just-written files; retry the
+        // cleanup a few times instead of trusting a single remove_all.
+        auto cleanup_file = [](const char* p) {
+            std::error_code ec;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                std::filesystem::remove_all(p, ec);
+                if (!ec) break;
+                ec.clear();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        };
+        cleanup_file(id_path);
+        cleanup_file(trust_path);
+    }
+}
+
+static void test_rpc_plain_refused() {
+    // Without TLS certificate/key and without AURELIA_RPC_ALLOW_PLAIN=1,
+    // RpcServer must refuse to serve plaintext (returns 1 before listening).
+    set_env_portable("AURELIA_RPC_TLS_CERT", nullptr);
+    set_env_portable("AURELIA_RPC_TLS_KEY", nullptr);
+    set_env_portable("AURELIA_RPC_ALLOW_PLAIN", nullptr);
+    NodeContext node(params());
+    std::string err;
+    CHECK(node.initialize(err));
+    RpcServer server(node);
+    CHECK(server.run(18661, err) == 1);
+    CHECK(err.find("plaintext") != std::string::npos);
+}
+
+static void test_difficulty_vectors() {
+    // Independent vectors derived directly from the AUR-DIFF-1 formula in
+    // doc/CONSENSUS.md: span = 2016*600; observed clamped to [span/4, span*4];
+    // next = anchor * observed / span, then clamped to [min_target, pow_limit].
+    const ConsensusParams& reg = params();
+    const uint64_t span =
+        static_cast<uint64_t>(reg.difficulty_interval_blocks) * reg.block_interval_seconds;
+    CHECK(span == 1209600ULL);
+    const Target anchor = max_target(); // regtest pow_limit == initial_target == max
+    Target expected_half{};
+    expected_half.fill(0xff);
+    expected_half[0] = 0x7f; // floor((2^512-1)/2) = 2^511-1
+    Target expected_quarter{};
+    expected_quarter.fill(0xff);
+    expected_quarter[0] = 0x3f; // floor((2^512-1)/4) = 2^510-1
+    CHECK(retarget_target(reg, anchor, 1000000, 1000000 + span) == anchor);
+    CHECK(retarget_target(reg, anchor, 1000000, 1000000 + span / 2) == expected_half);
+    CHECK(retarget_target(reg, anchor, 1000000, 1000000 + span * 4) == anchor); // clamp to pow_limit
+    CHECK(retarget_target(reg, anchor, 1000000, 1000000) == expected_quarter);  // observed 0 -> span/4
+    CHECK(retarget_target(reg, anchor, 1000000, 1000000 + span / 4) == expected_quarter);
+    // Mainnet minimum-target floor: retargeting down from the floor stays there.
+    const ConsensusParams& main = mainnet_params();
+    CHECK(retarget_target(main, main.min_target, 0, span / 4) == main.min_target);
+    // Zero span (degenerate params) returns the anchor unchanged.
+    ConsensusParams zero_span = reg;
+    zero_span.difficulty_interval_blocks = 0;
+    CHECK(retarget_target(zero_span, anchor, 0, 999999) == anchor);
+    // Repeated quarter-span retargets divide the target by 4 each step:
+    // after 5 steps the anchor (2^512-1) becomes floor((2^512-1)/1024) = 2^502-1.
+    {
+        Target cur = anchor;
+        Target expected1024{};
+        expected1024.fill(0xff);
+        expected1024[0] = 0x00;
+        expected1024[1] = 0x3f;
+        for (int i = 0; i < 5; ++i) {
+            cur = retarget_target(reg, cur, 2000000, 2000000 + span / 4);
+        }
+        CHECK(cur == expected1024);
+    }
+}
+
+static void test_consensus_edges() {
+    // BigUInt arithmetic guards: underflow and division by zero must throw,
+    // not wrap (consensus code paths rely on these never silently succeeding).
+    {
+        bool threw = false;
+        try {
+            (void)BigUInt(1).sub(BigUInt(2));
+        } catch (const std::underflow_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        threw = false;
+        try {
+            (void)BigUInt(1).divmod(BigUInt(0));
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+    // PoW boundary: hash == target meets target (<=), hash above does not.
+    {
+        Target t;
+        t.fill(0xff);
+        t[0] = 0x7f;
+        Hash512 h{};
+        std::copy(t.begin(), t.end(), h.begin());
+        CHECK(hash_meets_target(h, t));
+        h[0] = 0x80;
+        CHECK(!hash_meets_target(h, t));
+    }
+    // Supply extremes.
+    CHECK(cumulative_issuance(params(), std::numeric_limits<uint64_t>::max()) ==
+          params().total_supply_units);
+    CHECK(subsidy_at_height(params(), params().emission_blocks) > 0);
+    // Median-time-past: even window uses the upper median (index n/2).
+    CHECK(median_time_past({100, 200, 300, 400}, 4) == 300);
+    CHECK(median_time_past({400, 100, 300, 200}, 4) == 300);
+    CHECK(median_time_past({}, 11) == 0);
+    CHECK(median_time_past({42}, 11) == 42);
+
+    // Rejected manipulations on a fresh chain (regtest PoW passes trivially,
+    // so these isolate the non-PoW rules).
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice.has_value() && bob.has_value());
+    Block good;
+    CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, 1), 0,
+                     1000000, good, err));
+
+    Block future = good;
+    future.header.timestamp = kNow + params().max_future_block_time_seconds + 1;
+    std::string e_future;
+    CHECK(!accept(chain, future, &e_future));
+    CHECK(e_future.find("future") != std::string::npos);
+
+    Block bad_pow = good;
+    bad_pow.header.target = Target{};
+    bad_pow.header.target[63] = 1; // minimum positive target: mined hash exceeds it
+    std::string e_pow;
+    CHECK(!accept(chain, bad_pow, &e_pow));
+
+    // Fund alice to maturity, then try to spend the same coin twice in one block.
+    CHECK(accept(chain, good));
+    for (uint32_t h = chain.height() + 1; h <= params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(chain, alice->locking_script));
+    }
+    const Coin* coin = nullptr;
+    OutPoint prev;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        // Earliest alice coinbase: map order is by outpoint, not height, and
+        // a later coinbase would still be immature at the spend height.
+        if (c.locking_script == alice->locking_script && c.coinbase &&
+            (!coin || c.height < coin->height)) {
+            coin = &c;
+            prev = op;
+        }
+    }
+    CHECK(coin != nullptr);
+    if (!coin) return;
+    Transaction tx1 = make_transfer(params(), *coin, prev, bob->locking_script, 1, alice->keypair);
+    Transaction tx2 =
+        make_transfer(params(), *coin, prev, bob->locking_script, 2, alice->keypair);
+    Block dbl;
+    CHECK(mine_block(params(), chain, alice->locking_script, {tx1, tx2},
+                     timestamp_for(chain, chain.height() + 1), 0, 1000000, dbl, err));
+    std::string e_dbl;
+    CHECK(!accept(chain, dbl, &e_dbl));
+    // The single, non-conflicting spend still validates afterwards.
+    std::string verr;
+    CHECK(validate_transaction(params(), tx1, chain.utxo(), chain.height() + 1, verr));
+
+    // The same transaction twice in one block is also a double-spend.
+    Block dup;
+    CHECK(mine_block(params(), chain, alice->locking_script, {tx1, tx1},
+                     timestamp_for(chain, chain.height() + 1), 0, 1000000, dup, err));
+    std::string e_dup;
+    CHECK(!accept(chain, dup, &e_dup));
+
+    // Mempool must reject the conflicting spend while accepting the first.
+    TxMempool pool;
+    CHECK(pool.add(tx1, err));
+    CHECK(!pool.add(tx2, err));
+}
+
+static void test_mempool_expiry() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice.has_value() && bob.has_value());
+    CHECK(mine_and_accept(chain, alice->locking_script));
+    for (uint32_t h = chain.height() + 1; h <= params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(chain, alice->locking_script));
+    }
+    const Coin* coin = nullptr;
+    OutPoint prev;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == alice->locking_script && c.coinbase &&
+            (!coin || c.height < coin->height)) {
+            coin = &c;
+            prev = op;
+        }
+    }
+    CHECK(coin != nullptr);
+    if (!coin) return;
+    Transaction tx1 = make_transfer(params(), *coin, prev, bob->locking_script, 1, alice->keypair);
+    Transaction tx2 = make_transfer(params(), *coin, prev, bob->locking_script, 2, alice->keypair);
+    TxMempool pool;
+    CHECK(pool.add(tx1, err));
+    CHECK(!pool.add(tx2, err)); // still conflicting while tx1 is fresh
+    const auto cutoff = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    CHECK(pool.purge_expired(cutoff) == 1);
+    CHECK(pool.empty());
+    CHECK(pool.add(tx2, err)); // expired conflict no longer blocks
+}
+
+static void test_orphan_block() {
+    // Builder chain mines two blocks; the child is offered to the node first
+    // (unknown parent -> orphan pool), then the parent lands and the retry
+    // accepts the orphan automatically.
+    ChainState builder(params());
+    std::string err;
+    CHECK(builder.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    Block b1, b2;
+    CHECK(mine_block(params(), builder, w->locking_script, {}, timestamp_for(builder, 1), 0,
+                     1000000, b1, err));
+    CHECK(builder.accept_block(b1, kNow, err));
+    CHECK(mine_block(params(), builder, w->locking_script, {}, timestamp_for(builder, 2), 0,
+                     1000000, b2, err));
+    CHECK(builder.accept_block(b2, kNow, err));
+
+    NodeContext node(params());
+    CHECK(node.initialize(err));
+    CHECK(!node.accept_block(b2, kNow, err)); // unknown parent -> orphan pool
+    CHECK(node.chain().height() == 0);
+    CHECK(node.accept_block(b1, kNow, err)); // retry accepts the orphan
+    CHECK(node.chain().height() == 2);
+    CHECK(node.chain().tip_hash() == b2.header.hash());
+}
+
+static void test_orphan_persist() {
+    // Regression (F47): an orphan accepted via the retry inside
+    // accept_block must be persisted along with its parent. Previously only
+    // the top-level block was written, so a later child block was stored
+    // without its parent and restart replay failed permanently with
+    // "unknown parent block" (node bricked). Found live in the F45
+    // 3-miner soak: node C stopped restarting after a fork-aware sync
+    // fetched a block it already held on a side branch.
+    ChainState builder(params());
+    std::string err;
+    CHECK(builder.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    Block b1, b2, b3;
+    CHECK(mine_block(params(), builder, w->locking_script, {}, timestamp_for(builder, 1), 0,
+                     1000000, b1, err));
+    CHECK(builder.accept_block(b1, kNow, err));
+    CHECK(mine_block(params(), builder, w->locking_script, {}, timestamp_for(builder, 2), 0,
+                     1000000, b2, err));
+    CHECK(builder.accept_block(b2, kNow, err));
+    CHECK(mine_block(params(), builder, w->locking_script, {}, timestamp_for(builder, 3), 0,
+                     1000000, b3, err));
+    CHECK(builder.accept_block(b3, kNow, err));
+
+    const char* path = "build/test_orphan_persist.aub";
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(!node.accept_block_persist(b2, kNow, err)); // orphan: unknown parent, not persisted
+        CHECK(node.accept_block_persist(b1, kNow, err));  // retry accepts b2; b2 must persist too
+        CHECK(node.chain().height() == 2);
+        CHECK(node.chain().tip_hash() == b2.header.hash());
+        CHECK(node.accept_block_persist(b3, kNow, err));  // child of the retry-accepted orphan
+        CHECK(node.chain().height() == 3);
+        CHECK(node.chain().tip_hash() == b3.header.hash());
+    }
+    {   // Restart: replay must find every parent and reach the same tip.
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+        CHECK(node.chain().tip_hash() == b3.header.hash());
+        // Re-accepting an already-known block reports duplicate (sync
+        // callers treat this as non-fatal).
+        CHECK(!node.accept_block_persist(b2, kNow, err));
+        CHECK(err.find("duplicate") != std::string::npos);
+    }
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+}
+
+static void test_storage() {
+    const char* path = "build/test_chain_storage.aub";
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    Hash512 expected_tip{};
+    Hash256 first_coinbase_txid{};
+    std::vector<Hash512> block_hashes;
+    {
+        NodeContext node(params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+        for (int i = 0; i < 3; ++i) {
+            Block block;
+            CHECK(mine_block(params(), node.chain(), w->locking_script, {},
+                             timestamp_for(node.chain(), node.chain().height() + 1), 0, 1000000,
+                             block, err));
+            CHECK(node.accept_block_persist(block, kNow, err));
+            if (i == 0 && !block.transactions.empty()) {
+                first_coinbase_txid = block.transactions[0].txid();
+            }
+            block_hashes.push_back(block.header.hash());
+        }
+        expected_tip = node.chain().tip_hash();
+        CHECK(node.chain().height() == 3);
+    }
+    {
+        NodeContext node(params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+        CHECK(node.chain().tip_hash() == expected_tip);
+        CHECK(node.chain().utxo().size() == 3);
+        {
+            Transaction found_tx;
+            uint32_t found_height = 0;
+            CHECK(node.find_transaction(first_coinbase_txid, found_tx, found_height, err));
+            CHECK(found_height == 1);
+            CHECK(found_tx.txid() == first_coinbase_txid);
+        }
+        {
+            auto hist = node.transactions_for_script(w->locking_script, 10);
+            CHECK(hist.size() == 3);
+            if (hist.size() == 3) {
+                CHECK(hist[0].first == 1);
+                CHECK(hist[2].first == 3);
+            }
+        }
+        {
+            Block by_height;
+            std::string herr;
+            CHECK(node.load_block_by_height(2, by_height, herr));
+            CHECK(by_height.header.hash() == block_hashes[1]);
+        }
+        {
+            Block by_height;
+            std::string herr;
+            CHECK(node.load_block_by_height(2, by_height, herr));
+            CHECK(by_height.header.hash() == block_hashes[1]);
+        }
+        CHECK(!node.prune_below_height(3, err)); // no snapshot yet
+        CHECK(node.snapshot_tip(err));
+        CHECK(!node.prune_below_height(4, err)); // above snapshot height
+    }
+    set_env_portable("AURELIA_VERIFY_SNAPSHOT", "1");
+    {
+        NodeContext node(params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+        CHECK(node.chain().tip_hash() == expected_tip);
+        set_env_portable("AURELIA_VERIFY_SNAPSHOT", nullptr);
+        CHECK(node.prune_below_height(3, err)); // prune bodies of chain heights 1-2
+    }
+    {
+        NodeContext node(params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+        CHECK(node.chain().tip_hash() == expected_tip);
+        CHECK(node.chain().utxo().size() == 3);
+        {
+            Block by_height;
+            std::string herr;
+            CHECK(node.load_block_by_height(3, by_height, herr));
+            CHECK(by_height.header.hash() == block_hashes[2]);
+            CHECK(!node.load_block_by_height(1, by_height, herr)); // pruned body
+        }
+    }
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+}
+
+static void test_utxo_digest_and_snapshot_guard() {
+    // UTXO digest: canonical (insertion-order independent) and sensitive to
+    // every field (value, script, height, coinbase flag).
+    CoinsView a, b;
+    OutPoint op1;
+    op1.txid.fill(0x11);
+    op1.index = 0;
+    OutPoint op2;
+    op2.txid.fill(0x22);
+    op2.index = 1;
+    Coin c1;
+    c1.value = 500;
+    c1.locking_script = Bytes{1, 2, 3};
+    c1.height = 7;
+    c1.coinbase = true;
+    Coin c2;
+    c2.value = 900;
+    c2.locking_script = Bytes{9};
+    c2.height = 8;
+    c2.coinbase = false;
+    a.add(op1, c1);
+    a.add(op2, c2);
+    b.add(op2, c2);
+    b.add(op1, c1);
+    CHECK(utxo_digest_hex(a) == utxo_digest_hex(b));
+    CHECK(utxo_digest_hex(a).size() == 64);
+    CHECK(utxo_digest_hex(CoinsView()) != utxo_digest_hex(a));
+    { Coin m = c1; m.value = 501; CoinsView v; v.add(op1, m); v.add(op2, c2); CHECK(utxo_digest_hex(v) != utxo_digest_hex(a)); }
+    { Coin m = c1; m.locking_script = Bytes{1, 2, 4}; CoinsView v; v.add(op1, m); v.add(op2, c2); CHECK(utxo_digest_hex(v) != utxo_digest_hex(a)); }
+    { Coin m = c1; m.height = 8; CoinsView v; v.add(op1, m); v.add(op2, c2); CHECK(utxo_digest_hex(v) != utxo_digest_hex(a)); }
+    { Coin m = c1; m.coinbase = false; CoinsView v; v.add(op1, m); v.add(op2, c2); CHECK(utxo_digest_hex(v) != utxo_digest_hex(a)); }
+    { CoinsView v; v.add(op2, c2); OutPoint op1b = op1; op1b.index = 2; v.add(op1b, c1); CHECK(utxo_digest_hex(v) != utxo_digest_hex(a)); }
+
+    // Snapshot disk-space guard: with an impossible free-space requirement
+    // the store must fail cleanly (clear error, previous snapshot intact);
+    // with the requirement lifted it succeeds and round-trips the UTXO set.
+    const char* path = "build/test_snapguard.aub";
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open(path, true, err));
+        Block blk;
+        blk.header.version = kBlockVersion1;
+        blk.header.previous_hash.fill(1);
+        blk.header.timestamp = 1000;
+        blk.header.target = regtest_params().pow_limit;
+        blk.header.nonce = 1;
+        blk.header.tx_count = 0;
+        CHECK(st.append_block(blk, err));
+        BlockHeader hdr;
+        BigUInt work(1);
+        CHECK(st.store_utxo_snapshot(0, hdr, work, a, err));
+        set_env_portable("AURELIA_SNAPSHOT_MIN_FREE_BYTES", "999999999999999999");
+        CHECK(!st.store_utxo_snapshot(0, hdr, work, a, err));
+        CHECK(err.find("disk space") != std::string::npos);
+        set_env_portable("AURELIA_SNAPSHOT_MIN_FREE_BYTES", nullptr);
+        // Previous snapshot still loads after the refused store.
+        uint64_t idx = 0;
+        BlockHeader h2;
+        BigUInt w2;
+        CoinsView loaded;
+        std::string lerr;
+        CHECK(st.load_utxo_snapshot(idx, h2, w2, loaded, lerr));
+        CHECK(utxo_digest_hex(loaded) == utxo_digest_hex(a));
+        CHECK(st.store_utxo_snapshot(0, hdr, work, a, err));
+        st.close();
+    }
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+}
+
+static void test_storage_corruption() {
+    // LevelDB replaces the old append-only file: appends are atomic write
+    // batches recovered through the WAL, so torn-tail/checksum cases of the
+    // file format no longer apply. The guarantees to verify instead are that
+    // everything appended before close() survives a reopen (crash recovery),
+    // and that appends after reopen continue the sequence.
+    const char* path = "build/test_corrupt.aub";
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    auto make_block = [](uint32_t height) {
+        Block b;
+        b.header.version = kBlockVersion1;
+        b.header.previous_hash.fill(static_cast<uint8_t>(height));
+        b.header.merkle_root.fill(0);
+        b.header.timestamp = 1000 + height;
+        b.header.target = regtest_params().pow_limit;
+        b.header.nonce = height;
+        b.header.tx_count = 0;
+        return b;
+    };
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open(path, true, err));
+        {
+            OutPoint spent_op;
+            spent_op.txid.fill(0xab);
+            spent_op.index = 3;
+            Coin spent_coin;
+            spent_coin.value = 12345;
+            spent_coin.locking_script = {0x01, 0x02, 0x03};
+            spent_coin.height = 7;
+            spent_coin.coinbase = true;
+            CHECK(st.append_block_with_undo(make_block(1), {{spent_op, spent_coin}}, err));
+        }
+        for (uint32_t i = 2; i <= 3; ++i) CHECK(st.append_block(make_block(i), err));
+        st.close();
+    }
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open_read(path));
+        auto blocks = st.read_all(err);
+        CHECK(err.empty());
+        CHECK(blocks.size() == 3);
+        if (blocks.size() == 3) {
+            CHECK(blocks[0].header.nonce == 1);
+            CHECK(blocks[2].header.nonce == 3);
+        }
+        std::vector<std::pair<OutPoint, Coin>> undo;
+        CHECK(st.read_undo_at(0, undo, err));
+        CHECK(undo.size() == 1);
+        if (undo.size() == 1) {
+            CHECK(undo[0].first.index == 3);
+            CHECK(undo[0].second.value == 12345);
+            CHECK(undo[0].second.coinbase);
+            CHECK(undo[0].second.height == 7);
+        }
+        CHECK(st.read_undo_at(1, undo, err));
+        CHECK(undo.empty());
+    }
+    // Appending after a reopen continues the stored sequence.
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open(path, true, err));
+        CHECK(st.append_block(make_block(4), err));
+        st.close();
+    }
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open_read(path));
+        auto blocks = st.read_all(err);
+        CHECK(blocks.size() == 4);
+        if (blocks.size() == 4) CHECK(blocks[3].header.nonce == 4);
+    }
+    // Snapshot corruption: flipping a byte in the stored snapshot value must
+    // be detected by the trailing SHA3-256 checksum on load.
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open(path, true, err));
+        BlockHeader hdr;
+        hdr.version = 1;
+        hdr.tx_count = 0;
+        CoinsView empty_view;
+        CHECK(st.store_utxo_snapshot(3, hdr, BigUInt(42), empty_view, err));
+        st.close();
+        leveldb::DB* raw_db = nullptr;
+        leveldb::Options raw_opts;
+        raw_opts.create_if_missing = false;
+        CHECK(leveldb::DB::Open(raw_opts, path, &raw_db).ok());
+        std::string v;
+        CHECK(raw_db->Get(leveldb::ReadOptions(), "s", &v).ok());
+        CHECK(v.size() > 40);
+        v[v.size() / 2] ^= 0xff;
+        CHECK(raw_db->Put(leveldb::WriteOptions(), "s", v).ok());
+        delete raw_db;
+        BlockStorage rd;
+        CHECK(rd.open_read(path));
+        uint64_t idx = 0;
+        BlockHeader lh;
+        BigUInt lw;
+        CoinsView lu;
+        CHECK(!rd.load_utxo_snapshot(idx, lh, lw, lu, err));
+        CHECK(err.find("checksum") != std::string::npos);
+        rd.close();
+    }
+    // Snapshot corruption variants with a recomputed valid checksum, so the
+    // version/decompression guards themselves are exercised (not just the
+    // checksum): truncation, unsupported version, garbage compressed body.
+    {
+        auto corrupt_snapshot = [&](const std::function<void(std::string&)>& mutate) {
+            BlockStorage st;
+            std::string err;
+            CHECK(st.open(path, true, err));
+            BlockHeader hdr;
+            hdr.version = 1;
+            hdr.tx_count = 0;
+            CoinsView empty_view;
+            CHECK(st.store_utxo_snapshot(3, hdr, BigUInt(42), empty_view, err));
+            st.close();
+            leveldb::DB* raw_db = nullptr;
+            leveldb::Options raw_opts;
+            raw_opts.create_if_missing = false;
+            CHECK(leveldb::DB::Open(raw_opts, path, &raw_db).ok());
+            std::string v;
+            CHECK(raw_db->Get(leveldb::ReadOptions(), "s", &v).ok());
+            std::string body(v.begin(), v.end() - 32);
+            mutate(body);
+            const Bytes body_bytes(body.begin(), body.end());
+            const Hash256 sum = sha3_256(body_bytes);
+            body.append(reinterpret_cast<const char*>(sum.data()), sum.size());
+            CHECK(raw_db->Put(leveldb::WriteOptions(), "s", body).ok());
+            delete raw_db;
+            BlockStorage rd;
+            CHECK(rd.open_read(path));
+            uint64_t idx = 0;
+            BlockHeader lh;
+            BigUInt lw;
+            CoinsView lu;
+            CHECK(!rd.load_utxo_snapshot(idx, lh, lw, lu, err));
+            rd.close();
+            return err;
+        };
+        const std::string e_trunc =
+            corrupt_snapshot([](std::string& b) { b.resize(b.size() / 2); });
+        CHECK(!e_trunc.empty());
+        const std::string e_ver = corrupt_snapshot([](std::string& b) { b[8] = 99; });
+        CHECK(e_ver.find("version") != std::string::npos);
+        const std::string e_comp = corrupt_snapshot([](std::string& b) {
+            b.assign("AURSNAP2", 8);
+            b.push_back('\x02');
+            b.append(7, '\0');
+            b.append(64, '\xff');
+        });
+        CHECK(e_comp.find("decompression") != std::string::npos);
+    }
+    // Legacy v1 snapshot (pre-LZSS format) still loads (migration path).
+    {
+        BlockStorage st;
+        std::string err;
+        CHECK(st.open(path, true, err));
+        BlockHeader hdr;
+        hdr.version = 1;
+        hdr.tx_count = 0;
+        OutPoint op;
+        op.txid.fill(0x7e);
+        op.index = 2;
+        Coin coin;
+        coin.value = 777;
+        coin.locking_script = {0x01, 0x02};
+        coin.height = 3;
+        coin.coinbase = false;
+        Writer w;
+        w.u64(1); // legacy v1 format version
+        w.u64(3); // height index (within the stored block count)
+        Bytes hb = hdr.serialize();
+        w.compact_size(hb.size());
+        w.bytes(hb);
+        Bytes wb = BigUInt(42).to_bytes_be(0);
+        w.compact_size(wb.size());
+        w.bytes(wb);
+        w.compact_size(1);
+        w.bytes(op.txid);
+        w.u32(op.index);
+        w.u64(coin.value);
+        w.compact_size(coin.locking_script.size());
+        w.bytes(coin.locking_script);
+        w.u32(coin.height);
+        w.u8(0);
+        Bytes payload = w.take();
+        const Hash256 sum = sha3_256(payload);
+        payload.insert(payload.end(), sum.begin(), sum.end());
+        st.close();
+        leveldb::DB* raw_db = nullptr;
+        leveldb::Options raw_opts;
+        raw_opts.create_if_missing = false;
+        CHECK(leveldb::DB::Open(raw_opts, path, &raw_db).ok());
+        CHECK(raw_db->Put(leveldb::WriteOptions(), "s",
+                          std::string(reinterpret_cast<const char*>(payload.data()),
+                                      payload.size()))
+                  .ok());
+        delete raw_db;
+        BlockStorage rd;
+        CHECK(rd.open_read(path));
+        uint64_t idx = 0;
+        BlockHeader lh;
+        BigUInt lw;
+        CoinsView lu;
+        CHECK(rd.load_utxo_snapshot(idx, lh, lw, lu, err));
+        CHECK(idx == 3);
+        CHECK(lu.size() == 1);
+        rd.close();
+    }
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+}
+
+static void test_mainnet_rejects_legacy() {
+    ChainState reg = ChainState(regtest_params());
+    std::string err;
+    CHECK(reg.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(mine_and_accept(reg, w->locking_script));
+    for (uint32_t h = reg.height() + 1; h <= regtest_params().coinbase_maturity_blocks + 1; ++h) {
+        CHECK(mine_and_accept(reg, w->locking_script));
+    }
+    const Coin* coin = nullptr;
+    OutPoint prev;
+    for (const auto& [op, c] : reg.utxo().coins()) {
+        if (c.locking_script == w->locking_script && c.coinbase) { coin = &c; prev = op; break; }
+    }
+    CHECK(coin != nullptr);
+    Transaction tx = make_transfer(regtest_params(), *coin, prev, w->locking_script, coin->value - 1, w->keypair);
+    std::string verr;
+    CHECK(!validate_transaction(mainnet_params(), tx, reg.utxo(), reg.height() + 1, verr));
+}
+
+static void test_mainnet_ml_dsa_transaction() {
+    // Mainnet params forbid Ed25519-legacy but must accept ML-DSA signatures.
+    const ConsensusParams& main = mainnet_params();
+    auto kp = signature_generate_keypair(SignatureAlgorithm::kMlDsa65);
+    CHECK(kp.has_value());
+    Bytes locking = make_p2sig_locking_script(SignatureAlgorithm::kMlDsa65, kp->public_key);
+    CoinsView view;
+    Coin coin;
+    coin.value = 1000000;
+    coin.locking_script = locking;
+    coin.height = 0;
+    coin.coinbase = true;
+    OutPoint prev;
+    prev.txid.fill(0x77);
+    prev.index = 0;
+    view.add(prev, coin);
+
+    Transaction tx;
+    tx.version = kTxVersion1;
+    tx.chain_id = main.chain_id;
+    TxInput in;
+    in.previous = prev;
+    in.sequence = 0;
+    tx.inputs.push_back(in);
+    TxOutput out;
+    out.value = 400000;
+    out.locking_script = make_p2sig_locking_script(SignatureAlgorithm::kMlDsa65, kp->public_key);
+    tx.outputs.push_back(out);
+    TxOutput change;
+    change.value = 599900;
+    change.locking_script = locking;
+    tx.outputs.push_back(change);
+    CHECK(sign_transaction_input(main, tx, 0, coin, *kp));
+    std::string err;
+    CHECK(validate_transaction(main, tx, view, 200, err));
+
+    // An Ed25519-legacy signature must be rejected by mainnet consensus.
+    auto legacy = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(legacy.has_value());
+    Bytes legacy_locking = make_p2sig_locking_script(SignatureAlgorithm::kEd25519Legacy,
+                                                     legacy->keypair.public_key);
+    CoinsView legacy_view;
+    Coin legacy_coin;
+    legacy_coin.value = 500000;
+    legacy_coin.locking_script = legacy_locking;
+    legacy_coin.height = 0;
+    legacy_coin.coinbase = false;
+    OutPoint legacy_prev;
+    legacy_prev.txid.fill(0x88);
+    legacy_prev.index = 1;
+    legacy_view.add(legacy_prev, legacy_coin);
+    Transaction legacy_tx;
+    legacy_tx.version = kTxVersion1;
+    legacy_tx.chain_id = main.chain_id;
+    TxInput legacy_in;
+    legacy_in.previous = legacy_prev;
+    legacy_tx.inputs.push_back(legacy_in);
+    TxOutput legacy_out;
+    legacy_out.value = 499000;
+    legacy_out.locking_script = legacy_locking;
+    legacy_tx.outputs.push_back(legacy_out);
+    CHECK(sign_transaction_input(main, legacy_tx, 0, legacy_coin, legacy->keypair));
+    std::string legacy_err;
+    CHECK(!validate_transaction(main, legacy_tx, legacy_view, 200, legacy_err));
+}
+
+static void test_ml_dsa_wallet_store() {
+    const char* path = "build/test_wallet_mldsa.dat";
+    std::remove(path);
+    auto key = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+    CHECK(key.has_value());
+    CHECK(key->address.size() == 80);
+    SignatureAlgorithm alg = SignatureAlgorithm::kNone;
+    Bytes commitment;
+    CHECK(decode_address(key->address, alg, commitment));
+    CHECK(alg == SignatureAlgorithm::kMlDsa65);
+    std::string err;
+    CHECK(save_wallet_encrypted(*key, path, "post-quantum pass", err));
+    WalletKey loaded;
+    CHECK(load_wallet_encrypted(path, "post-quantum pass", loaded, err));
+    CHECK(loaded.algorithm == SignatureAlgorithm::kMlDsa65);
+    CHECK(loaded.keypair.public_key == key->keypair.public_key);
+    CHECK(loaded.keypair.secret_key == key->keypair.secret_key);
+    CHECK(loaded.locking_script == key->locking_script);
+    CHECK(!load_wallet_encrypted(path, "wrong", loaded, err));
+    std::remove(path);
+}
+
+int main() {
+    ensure_crypto_init();
+    test_serialization();
+    test_merkle();
+    test_wallet_address();
+    test_biguint();
+    test_subsidy();
+    test_pow_target();
+    test_chain_mine();
+    test_spend_after_maturity();
+    test_invalid_blocks();
+    test_ml_dsa();
+    test_slh_dsa();
+    test_signature_tamper();
+    test_mempool_conflict();
+    test_mempool_expiry();
+    test_orphan_block();
+    test_orphan_persist();
+    test_duplicate_inputs();
+    test_reorg();
+    test_deep_reorg();
+    test_wallet_store();
+    test_wallet_encrypted();
+    test_net_protocol();
+    test_peer_auth_helpers();
+    test_rpc_plain_refused();
+    test_difficulty_vectors();
+    test_consensus_edges();
+    test_storage();
+    test_storage_corruption();
+    test_utxo_digest_and_snapshot_guard();
+    test_mainnet_rejects_legacy();
+    test_mainnet_ml_dsa_transaction();
+    test_ml_dsa_wallet_store();
+    std::cout << "checks=" << checks << " failures=" << failures << "\n";
+    if (failures == 0) std::cout << "ALL TESTS PASS\n";
+    return failures == 0 ? 0 : 1;
+}

@@ -1,0 +1,347 @@
+#include "consensus/validation.h"
+
+#include <chrono>
+#include <limits>
+#include <set>
+
+#include "consensus/biguint.h"
+#include "consensus/chainwork.h"
+#include "consensus/subsidy.h"
+#include "crypto/hash.h"
+#include "crypto/signature.h"
+#include "script/script.h"
+
+namespace aurelia {
+
+static bool check_tx_basic(const Transaction& tx, std::string& err) {
+    // v1 transactions only. lock_time is reserved in v1 and must be zero until
+    // a later consensus version defines its semantics; accepting arbitrary
+    // values here would let implementations diverge on validity.
+    if (tx.version != kTxVersion1) {
+        err = "unsupported transaction version";
+        return false;
+    }
+    if (tx.lock_time != 0) {
+        err = "nonzero lock_time is reserved in transaction version 1";
+        return false;
+    }
+    if (tx.inputs.empty() || tx.outputs.empty()) {
+        err = "transaction must have at least one input and one output";
+        return false;
+    }
+    if (tx.inputs.size() > kMaxTxInputs || tx.outputs.size() > kMaxTxOutputs) {
+        err = "transaction input/output count exceeds policy limit";
+        return false;
+    }
+    for (const auto& in : tx.inputs) {
+        if (in.previous.is_null()) {
+            err = "non-coinbase input cannot be null";
+            return false;
+        }
+    }
+    return true;
+}
+
+Bytes sighash_preimage(const ConsensusParams& params, const Transaction& tx, size_t input_index,
+                       const Coin& spent_coin, uint8_t sig_hash_type) {
+    (void)params;
+    Writer w;
+    w.bytes("AUR-SIGHASH-ALL-v1", 18);
+    Bytes no_witness = tx.serialize_no_witness();
+    w.bytes(no_witness);
+    w.u32(static_cast<uint32_t>(input_index));
+    w.u64(spent_coin.value);
+    w.compact_size(spent_coin.locking_script.size());
+    w.bytes(spent_coin.locking_script);
+    w.u8(sig_hash_type);
+    return w.take();
+}
+
+Hash512 sighash_digest(const ConsensusParams& params, const Transaction& tx, size_t input_index,
+                       const Coin& spent_coin, uint8_t sig_hash_type) {
+    Bytes preimage = sighash_preimage(params, tx, input_index, spent_coin, sig_hash_type);
+    return sha3_512(preimage);
+}
+
+static bool verify_input_signature(const ConsensusParams& params, const Transaction& tx,
+                                   size_t input_index, const Coin& spent_coin, std::string& err) {
+    const TxInput& in = tx.inputs[input_index];
+    ParsedLockingScript script;
+    if (!parse_p2sig_locking_script(spent_coin.locking_script, script)) {
+        err = "unsupported locking script";
+        return false;
+    }
+    if (in.sig_algorithm != script.algorithm) {
+        err = "signature algorithm does not match locking script";
+        return false;
+    }
+    if (in.sig_algorithm == SignatureAlgorithm::kEd25519Legacy && !params.allow_legacy_signatures) {
+        err = "legacy signature algorithm is disabled by consensus params";
+        return false;
+    }
+    if (in.sig_hash_type != kSigHashAll) {
+        err = "unsupported sighash type";
+        return false;
+    }
+    if (!signature_algorithm_supported(in.sig_algorithm)) {
+        err = std::string("signature algorithm not supported: ") + signature_algorithm_name(in.sig_algorithm);
+        return false;
+    }
+    if (in.public_key.empty() || in.signature.empty()) {
+        err = "missing public key or signature";
+        return false;
+    }
+    if (!locking_script_matches_key(spent_coin.locking_script, in.sig_algorithm, in.public_key)) {
+        err = "public key does not match locking script commitment";
+        return false;
+    }
+    Hash512 digest = sighash_digest(params, tx, input_index, spent_coin, in.sig_hash_type);
+    Bytes digest_bytes(digest.begin(), digest.end());
+    if (!signature_verify(in.sig_algorithm, in.public_key, digest_bytes, in.signature)) {
+        err = "signature verification failed";
+        return false;
+    }
+    return true;
+}
+
+bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
+                          uint32_t spend_height, std::string& err) {
+    if (!check_tx_basic(tx, err)) return false;
+    if (tx.is_coinbase()) {
+        err = "coinbase transaction is not valid here";
+        return false;
+    }
+    if (tx.chain_id != params.chain_id) {
+        err = "transaction chain_id mismatch";
+        return false;
+    }
+    std::set<OutPoint> seen_inputs;
+    for (const auto& in : tx.inputs) {
+        if (!seen_inputs.insert(in.previous).second) {
+            err = "transaction contains duplicate inputs";
+            return false;
+        }
+    }
+    unsigned __int128 in_sum = 0;
+    unsigned __int128 out_sum = 0;
+    for (size_t i = 0; i < tx.inputs.size(); ++i) {
+        const OutPoint& prev = tx.inputs[i].previous;
+        const Coin* coin = view.get(prev);
+        if (!coin) {
+            err = "input references missing UTXO";
+            return false;
+        }
+        in_sum += coin->value;
+        if (!verify_input_signature(params, tx, i, *coin, err)) return false;
+    }
+    for (const auto& out : tx.outputs) {
+        out_sum += out.value;
+        if (out.locking_script.empty()) {
+            err = "output has empty locking script";
+            return false;
+        }
+        ParsedLockingScript parsed;
+        if (!parse_p2sig_locking_script(out.locking_script, parsed)) {
+            err = "output has unsupported locking script";
+            return false;
+        }
+    }
+    if (in_sum < out_sum) {
+        err = "transaction outputs exceed inputs";
+        return false;
+    }
+    unsigned __int128 fee = in_sum - out_sum;
+    if (fee > std::numeric_limits<uint64_t>::max()) {
+        err = "transaction fee overflow";
+        return false;
+    }
+    // Coinbase maturity is enforced when an input spends a coinbase coin.
+    for (const auto& in : tx.inputs) {
+        const Coin* coin = view.get(in.previous);
+        if (coin && coin->coinbase) {
+            if (spend_height < coin->height || spend_height - coin->height < params.coinbase_maturity_blocks) {
+                err = "coinbase output is not mature";
+                return false;
+            }
+        }
+    }
+    (void)fee;
+    return true;
+}
+
+void apply_transaction(CoinsView& view, const Transaction& tx, uint32_t height) {
+    Hash256 txid = tx.txid();
+    for (const auto& in : tx.inputs) view.spend(in.previous);
+    for (size_t i = 0; i < tx.outputs.size(); ++i) {
+        Coin coin;
+        coin.value = tx.outputs[i].value;
+        coin.locking_script = tx.outputs[i].locking_script;
+        coin.height = height;
+        coin.coinbase = false;
+        view.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+    }
+}
+
+static bool validate_coinbase(const ConsensusParams& params, const Transaction& tx,
+                              uint64_t subsidy, uint64_t fees, uint32_t height, std::string& err) {
+    if (tx.version != kTxVersion1) {
+        err = "unsupported coinbase transaction version";
+        return false;
+    }
+    if (tx.lock_time != 0) {
+        err = "nonzero lock_time is reserved in transaction version 1";
+        return false;
+    }
+    if (tx.chain_id != params.chain_id) {
+        err = "coinbase chain_id mismatch";
+        return false;
+    }
+    if (!tx.is_coinbase()) {
+        err = "first transaction is not coinbase";
+        return false;
+    }
+    if (tx.inputs.size() != 1 || !tx.inputs[0].previous.is_null()) {
+        err = "coinbase must have exactly one null input";
+        return false;
+    }
+    if (tx.inputs[0].signature.size() > kMaxTxSize || tx.inputs[0].public_key.size() > kMaxTxSize) {
+        err = "coinbase witness data exceeds limit";
+        return false;
+    }
+    unsigned __int128 out_sum = 0;
+    for (const auto& out : tx.outputs) {
+        out_sum += out.value;
+        if (out.locking_script.empty()) {
+            err = "coinbase output has empty locking script";
+            return false;
+        }
+        ParsedLockingScript parsed;
+        if (!parse_p2sig_locking_script(out.locking_script, parsed)) {
+            err = "coinbase output has unsupported locking script";
+            return false;
+        }
+    }
+    unsigned __int128 allowed = static_cast<unsigned __int128>(subsidy) + fees;
+    if (out_sum > allowed) {
+        err = "coinbase outputs exceed subsidy plus fees";
+        return false;
+    }
+    (void)height;
+    return true;
+}
+
+static void apply_coinbase(CoinsView& view, const Transaction& tx, uint32_t height) {
+    Hash256 txid = tx.txid();
+    for (size_t i = 0; i < tx.outputs.size(); ++i) {
+        Coin coin;
+        coin.value = tx.outputs[i].value;
+        coin.locking_script = tx.outputs[i].locking_script;
+        coin.height = height;
+        coin.coinbase = true;
+        view.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+    }
+}
+
+bool validate_block(const ConsensusParams& params, const Block& block, const CoinsView& parent_view,
+                    uint32_t height, uint64_t median_time_past, uint64_t now, std::string& err,
+                    CoinsView* post_view) {
+    if (!block.check_tx_count()) {
+        err = "block tx_count mismatch";
+        return false;
+    }
+    if (block.transactions.empty()) {
+        err = "block has no transactions";
+        return false;
+    }
+    if (block.header.version != kBlockVersion1) {
+        err = "unsupported block version";
+        return false;
+    }
+    if (target_is_zero(block.header.target)) {
+        err = "block target is zero";
+        return false;
+    }
+    BigUInt target = target_to_biguint(block.header.target);
+    if (target > target_to_biguint(params.pow_limit)) {
+        err = "block target exceeds pow_limit";
+        return false;
+    }
+    if (!hash_meets_target(block.header.hash(), block.header.target)) {
+        err = "block hash does not meet target";
+        return false;
+    }
+    if (block.header.timestamp <= median_time_past) {
+        err = "block timestamp is not greater than median time past";
+        return false;
+    }
+    if (now != 0 && block.header.timestamp > now + params.max_future_block_time_seconds) {
+        err = "block timestamp is too far in the future";
+        return false;
+    }
+    {
+        std::vector<Hash256> txids;
+        txids.reserve(block.transactions.size());
+        for (const auto& tx : block.transactions) txids.push_back(tx.txid());
+        if (merkle_is_mutated(txids)) {
+            err = "mutated merkle tree";
+            return false;
+        }
+    }
+    Hash512 merkle = block.merkle_root_from_transactions();
+    if (!(merkle == block.header.merkle_root)) {
+        err = "merkle root mismatch";
+        return false;
+    }
+
+    size_t total_size = 0;
+    for (const auto& tx : block.transactions) {
+        total_size += tx.serialized_size();
+        if (total_size > params.max_block_weight) {
+            err = "block weight exceeds policy limit";
+            return false;
+        }
+    }
+
+    if (!block.transactions.front().is_coinbase()) {
+        err = "first transaction is not coinbase";
+        return false;
+    }
+    for (size_t i = 1; i < block.transactions.size(); ++i) {
+        if (block.transactions[i].is_coinbase()) {
+            err = "block contains multiple coinbase transactions";
+            return false;
+        }
+    }
+
+    CoinsView work = parent_view;
+    unsigned __int128 fees128 = 0;
+    for (size_t tx_index = 1; tx_index < block.transactions.size(); ++tx_index) {
+        const Transaction& tx = block.transactions[tx_index];
+        if (!validate_transaction(params, tx, work, height, err)) return false;
+        // fee = inputs - outputs; recompute cheaply from the view before applying.
+        unsigned __int128 in_sum = 0;
+        unsigned __int128 out_sum = 0;
+        for (const auto& in : tx.inputs) {
+            const Coin* coin = work.get(in.previous);
+            if (coin) in_sum += coin->value;
+        }
+        for (const auto& out : tx.outputs) out_sum += out.value;
+        if (in_sum >= out_sum) fees128 += in_sum - out_sum;
+        apply_transaction(work, tx, height);
+    }
+
+    if (fees128 > std::numeric_limits<uint64_t>::max()) {
+        err = "block fee overflow";
+        return false;
+    }
+    uint64_t fees = static_cast<uint64_t>(fees128);
+    const Transaction& coinbase = block.transactions.front();
+    uint64_t subsidy = subsidy_at_height(params, height);
+    if (!validate_coinbase(params, coinbase, subsidy, fees, height, err)) return false;
+    apply_coinbase(work, coinbase, height);
+
+    if (post_view) *post_view = std::move(work);
+    return true;
+}
+
+} // namespace aurelia

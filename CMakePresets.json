@@ -1,0 +1,48 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "windows-clang-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-debug",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "AURELIA_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-clang-release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-release",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "Release",
+        "AURELIA_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "windows-clang-sanitize",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/cmake-sanitize",
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "AURELIA_BUILD_TESTS": "ON",
+        "AURELIA_SANITIZERS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "debug", "configurePreset": "windows-clang-debug" },
+    { "name": "release", "configurePreset": "windows-clang-release" },
+    { "name": "sanitize", "configurePreset": "windows-clang-sanitize" }
+  ],
+  "testPresets": [
+    { "name": "debug", "configurePreset": "windows-clang-debug", "output": { "outputOnFailure": true } },
+    { "name": "sanitize", "configurePreset": "windows-clang-sanitize", "output": { "outputOnFailure": true } }
+  ]
+}

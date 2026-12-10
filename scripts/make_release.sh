@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Builds the release preset into an output directory and writes SHA256SUMS.txt.
+# Optional detached GPG signature when AURELIA_RELEASE_GPG_KEY is set.
+# Usage: scripts/make_release.sh [output_dir]   (default: dist)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# Reproducible builds: pin SOURCE_DATE_EPOCH so the PE TimeDateStamp (and
+# any __DATE__/__TIME__ expansions) are deterministic. Verified: two
+# independent build trees produce a bitwise-identical aurelia.exe when
+# this is set (without it, exactly the PE timestamp bytes differ).
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1735689600}"
+OUT="${1:-dist}"
+cmake --preset windows-clang-release
+cmake --build --preset release
+mkdir -p "$OUT"
+cp build/cmake-release/src/aurelia.exe "$OUT/"
+cp src/libsodium/libsodium.dll "$OUT/" 2>/dev/null || true
+(cd "$OUT" && sha256sum aurelia.exe > SHA256SUMS.txt)
+echo "wrote $OUT/SHA256SUMS.txt"
+cat "$OUT/SHA256SUMS.txt"
+if [ -n "${AURELIA_RELEASE_GPG_KEY:-}" ]; then
+  gpg --detach-sign --armor -u "$AURELIA_RELEASE_GPG_KEY" -o "$OUT/SHA256SUMS.txt.asc" "$OUT/SHA256SUMS.txt"
+  echo "signed with $AURELIA_RELEASE_GPG_KEY"
+else
+  echo "NOTE: no signing key configured (AURELIA_RELEASE_GPG_KEY unset) — release is unsigned"
+fi

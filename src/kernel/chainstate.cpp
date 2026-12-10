@@ -1,0 +1,281 @@
+#include "kernel/chainstate.h"
+
+#include <algorithm>
+#include <chrono>
+
+#include "consensus/chainwork.h"
+#include "consensus/validation.h"
+
+namespace aurelia {
+
+static constexpr uint64_t kGenesisTimestamp = 1735689600ULL; // 2025-01-01T00:00:00Z
+
+Block make_genesis(const ConsensusParams& params) {
+    Block block;
+    block.header.version = kBlockVersion1;
+    block.header.previous_hash = zero_hash512();
+    block.header.merkle_root = zero_hash512();
+    block.header.timestamp = kGenesisTimestamp;
+    block.header.target = params.initial_target;
+    block.header.nonce = 0;
+    block.header.tx_count = 0;
+    block.transactions.clear();
+    return block;
+}
+
+ChainState::ChainState(const ConsensusParams& params) : params_(params) {}
+
+bool ChainState::initialize(std::string& err) {
+    if (initialized_) {
+        err = "chainstate already initialized";
+        return false;
+    }
+    Block genesis = make_genesis(params_);
+    Entry entry;
+    entry.block = genesis;
+    entry.height = 0;
+    entry.chainwork = work_for_target(genesis.header.target);
+    entry.parent = zero_hash512();
+    index_.emplace(genesis.header.hash(), std::move(entry));
+    tip_hash_ = genesis.header.hash();
+    initialized_ = true;
+    return true;
+}
+
+const Block* ChainState::find_block(const Hash512& hash) const {
+    auto it = index_.find(hash);
+    return it == index_.end() ? nullptr : &it->second.block;
+}
+
+const Block* ChainState::ancestor_at_height(uint32_t height) const {
+    if (!initialized_ || height > this->height()) return nullptr;
+    const Entry* cur = &index_.at(tip_hash_);
+    while (cur->height > height) {
+        auto it = index_.find(cur->parent);
+        if (it == index_.end()) return nullptr;
+        cur = &it->second;
+    }
+    return cur->height == height ? &cur->block : nullptr;
+}
+
+std::vector<uint64_t> ChainState::timestamps_to(const Hash512& block_hash) const {
+    std::vector<uint64_t> out;
+    Hash512 cur = block_hash;
+    while (true) {
+        auto it = index_.find(cur);
+        if (it == index_.end()) break;
+        out.push_back(it->second.block.header.timestamp);
+        if (it->second.parent == zero_hash512()) break;
+        cur = it->second.parent;
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
+uint64_t ChainState::median_time_past_for(const Hash512& parent_hash) const {
+    // median_time_past only consumes the last mtp_blocks timestamps, so walk
+    // at most that many ancestors instead of the whole chain (which made
+    // block acceptance O(chain length) per block, O(n^2) over a sync).
+    std::vector<uint64_t> times;
+    times.reserve(params_.mtp_blocks);
+    Hash512 cur = parent_hash;
+    while (times.size() < params_.mtp_blocks) {
+        auto it = index_.find(cur);
+        if (it == index_.end()) break;
+        times.push_back(it->second.block.header.timestamp);
+        if (it->second.parent == zero_hash512()) break;
+        cur = it->second.parent;
+    }
+    std::reverse(times.begin(), times.end());
+    return median_time_past(times, params_.mtp_blocks);
+}
+
+static uint64_t current_unix_time() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+                                     std::chrono::system_clock::now().time_since_epoch())
+                                     .count());
+}
+
+bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_block,
+                                          const BigUInt& chainwork, CoinsView utxo,
+                                          std::string& err) {
+    if (initialized_) {
+        err = "chainstate already initialized";
+        return false;
+    }
+    Entry entry;
+    entry.block = tip_block;
+    entry.height = height;
+    entry.chainwork = chainwork;
+    entry.parent = tip_block.header.previous_hash;
+    tip_utxo_ = std::move(utxo);
+    tip_hash_ = tip_block.header.hash();
+    index_.emplace(tip_hash_, std::move(entry));
+    initialized_ = true;
+    return true;
+}
+
+bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err,
+                              std::vector<std::pair<OutPoint, Coin>>* spent_out) {
+    if (!initialized_) {
+        err = "chainstate not initialized";
+        return false;
+    }
+    Hash512 block_hash = block.header.hash();
+    if (index_.find(block_hash) != index_.end()) {
+        err = "duplicate block";
+        return false;
+    }
+    auto parent_it = index_.find(block.header.previous_hash);
+    if (parent_it == index_.end()) {
+        err = "unknown parent block";
+        return false;
+    }
+    if (block.header.tx_count != block.transactions.size()) {
+        err = "block tx_count mismatch";
+        return false;
+    }
+    uint32_t height = parent_it->second.height + 1;
+    uint64_t mtp = median_time_past_for(block.header.previous_hash);
+    // now == 0 means "use the local clock". Callers must not pass a synthetic
+    // time derived from the block itself: that would disable the
+    // future-timestamp consensus rule entirely.
+    uint64_t effective_now = now == 0 ? current_unix_time() : now;
+
+    // Reconstruct the parent UTXO view from the tip view via undo walks:
+    // disconnect the active tip down to the common ancestor with the parent
+    // block, then re-apply the parent branch. Stored blocks were fully
+    // validated when accepted, so re-applying them unchecked is sound. The
+    // active tip state is only replaced when the new block wins; otherwise
+    // the original branch is reconnected exactly (restore_tip).
+    auto apply_block_unchecked = [](const Block& blk, uint32_t hgt, CoinsView& view) {
+        for (size_t tx_i = 0; tx_i < blk.transactions.size(); ++tx_i) {
+            const Transaction& tx = blk.transactions[tx_i];
+            const Hash256 txid = tx.txid();
+            if (tx_i > 0) {
+                for (const auto& in : tx.inputs) view.spend(in.previous);
+            }
+            for (size_t i = 0; i < tx.outputs.size(); ++i) {
+                Coin coin;
+                coin.value = tx.outputs[i].value;
+                coin.locking_script = tx.outputs[i].locking_script;
+                coin.height = hgt;
+                coin.coinbase = tx_i == 0;
+                view.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+            }
+        }
+    };
+    auto disconnect_block = [](const Entry& entry, CoinsView& view) {
+        for (const auto& tx : entry.block.transactions) {
+            const Hash256 txid = tx.txid();
+            for (size_t i = 0; i < tx.outputs.size(); ++i) {
+                view.spend(OutPoint{txid, static_cast<uint32_t>(i)});
+            }
+        }
+        for (const auto& [op, coin] : entry.spent) {
+            view.add(op, coin);
+        }
+    };
+
+    std::map<Hash512, const Entry*> tip_chain;
+    {
+        const Entry* cur = &index_.at(tip_hash_);
+        while (cur) {
+            tip_chain[cur->block.header.hash()] = cur;
+            if (cur->parent == zero_hash512()) break;
+            auto it = index_.find(cur->parent);
+            cur = (it == index_.end()) ? nullptr : &it->second;
+        }
+    }
+    const Entry* common = nullptr;
+    {
+        const Entry* cur = &parent_it->second;
+        while (cur) {
+            if (tip_chain.find(cur->block.header.hash()) != tip_chain.end()) {
+                common = cur;
+                break;
+            }
+            if (cur->parent == zero_hash512()) break;
+            auto it = index_.find(cur->parent);
+            cur = (it == index_.end()) ? nullptr : &it->second;
+        }
+    }
+    if (!common) {
+        err = "no common ancestor with active tip";
+        return false;
+    }
+
+    std::vector<const Entry*> disconnected;
+    CoinsView view = tip_utxo_;
+    {
+        const Entry* cur = &index_.at(tip_hash_);
+        while (cur != common) {
+            disconnected.push_back(cur);
+            disconnect_block(*cur, view);
+            auto it = index_.find(cur->parent);
+            cur = (it == index_.end()) ? nullptr : &it->second;
+        }
+    }
+    std::vector<const Entry*> to_parent;
+    {
+        const Entry* cur = &parent_it->second;
+        while (cur != common) {
+            to_parent.push_back(cur);
+            auto it = index_.find(cur->parent);
+            cur = (it == index_.end()) ? nullptr : &it->second;
+        }
+    }
+    for (auto it = to_parent.rbegin(); it != to_parent.rend(); ++it) {
+        apply_block_unchecked((*it)->block, (*it)->height, view);
+    }
+    CoinsView parent_view = view;
+
+    auto restore_tip = [&]() {
+        for (const Entry* e : to_parent) disconnect_block(*e, view);
+        for (auto it = disconnected.rbegin(); it != disconnected.rend(); ++it) {
+            apply_block_unchecked((*it)->block, (*it)->height, view);
+        }
+        tip_utxo_ = view;
+    };
+
+    CoinsView post_view;
+    if (!validate_block(params_, block, parent_view, height, mtp, effective_now, err,
+                        &post_view)) {
+        restore_tip();
+        return false;
+    }
+
+    // Undo record: coins this block spends that existed in the parent view.
+    // Within-block chained spends are excluded — their coins are created by
+    // this block and vanish with it on disconnect.
+    std::vector<std::pair<OutPoint, Coin>> spent;
+    for (size_t tx_i = 1; tx_i < block.transactions.size(); ++tx_i) {
+        for (const auto& in : block.transactions[tx_i].inputs) {
+            if (const Coin* coin = parent_view.get(in.previous)) {
+                spent.emplace_back(in.previous, *coin);
+            }
+        }
+    }
+    if (spent_out) *spent_out = spent;
+
+    const BigUInt new_chainwork =
+        parent_it->second.chainwork.add(work_for_target(block.header.target));
+    const BigUInt old_tip_work = index_.at(tip_hash_).chainwork;
+    Entry entry;
+    entry.block = block;
+    entry.height = height;
+    entry.chainwork = new_chainwork;
+    entry.parent = block.header.previous_hash;
+    entry.spent = spent;
+    index_.emplace(block_hash, std::move(entry));
+
+    if (new_chainwork > old_tip_work) {
+        tip_hash_ = block_hash;
+        tip_utxo_ = std::move(post_view);
+    } else {
+        restore_tip();
+    }
+    return true;
+}
+
+} // namespace aurelia
