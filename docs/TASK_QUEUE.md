@@ -285,7 +285,7 @@
 - T-79 Compact block relay + fuzzing dài hạn: **PENDING** — ứng viên tiếp
   theo có giá trị nhất sau F52 (xem CORE_RESEARCH_F52 Phần V).
 
-- T-80 Compact block relay (F53): **DONE** — v6+, short-id 8B, thiếu tx xin
+- T-80 Compact block relay (F53): **DONE** — Linux CI xanh run `48596994527`; — v6+, short-id 8B, thiếu tx xin
   theo index, fallback full 1 lần, header-hash + validation đầy đủ trước
   accept; sync sống PASS, unit protocol PASS.
 - T-81 Merkle một lượt + overlay phase A (F53): **DONE** — checked root

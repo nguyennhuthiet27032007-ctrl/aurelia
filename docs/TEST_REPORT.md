@@ -434,5 +434,6 @@ NodeContext qua restart giữ nguyên root.
 - Accumulator append 100k: ~7–8µs/op; proof gen+verify ~68–73µs/proof tại n=100k.
 
 Unit **2516 checks PASS**; integration smoke PASS (`1b4dd567…`); compact sync
-sống PASS (digest khớp). Linux CI đợt này: xem trạng thái run mới nhất của
-commit F53 trên Actions (ghi bổ sung sau khi chạy).
+sống PASS (digest khớp). Linux CI đợt F53: **run 48596994527 SUCCESS cả hai job** (release 4m25s,
+fuzz-tsan 5m02s gồm ASan/UBSan + fuzz + TSan trên code song song mới)
+— https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48596994527
