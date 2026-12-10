@@ -309,7 +309,7 @@
 - T-87 Validate overlay + tip fast-path (F54): **DONE** — không chép UTXO
   set ở đường nối tip (31ms -> 0,16ms/block tại 100k UTXO); reorg giữ đường cũ.
 
-- T-88 Sparse Merkle Tree prototype (F55): **DONE (ngoài consensus)** —
+- T-88 Sparse Merkle Tree prototype (F55): **DONE (ngoài consensus)** — Linux CI xanh run `48608110964`; —
   membership + non-membership, witness update/stale rejection, journal
   rollback, persistence; differential test với CoinsView PASS.
 - T-89 Snapshot manifest (F55): **DONE** — file .snapshot atomic kèm
