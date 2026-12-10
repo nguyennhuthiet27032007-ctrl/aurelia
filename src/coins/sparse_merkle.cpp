@@ -1,5 +1,7 @@
 #include "coins/sparse_merkle.h"
 
+#include "node/atomic_file.h"
+
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -385,38 +387,7 @@ bool SparseMerkleTree::deserialize(const Bytes& data, std::string& err) {
 }
 
 bool SparseMerkleTree::save_to_file(const std::string& path, std::string& err) const {
-    const std::string tmp = path + ".tmp";
-    const std::string bak = path + ".bak";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            err = "cannot open smt tmp file";
-            return false;
-        }
-        const Bytes data = serialize();
-        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out) {
-            err = "smt tmp write failed";
-            return false;
-        }
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
-        std::filesystem::remove(bak, ec);
-        ec.clear();
-        std::filesystem::rename(path, bak, ec);
-        if (ec) {
-            err = "cannot rotate smt file: " + ec.message();
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        err = "cannot install smt file: " + ec.message();
-        return false;
-    }
-    return true;
+    return write_file_atomic(path, serialize(), err);
 }
 
 bool SparseMerkleTree::load_from_file(const std::string& path, std::string& err) {

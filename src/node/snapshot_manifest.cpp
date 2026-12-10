@@ -1,5 +1,7 @@
 #include "node/snapshot_manifest.h"
 
+#include "node/atomic_file.h"
+
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -121,38 +123,7 @@ bool parse_snapshot_manifest(const Bytes& data, SnapshotManifest& out, std::stri
 
 bool write_snapshot_manifest_file(const std::string& path, const SnapshotManifest& manifest,
                                   std::string& err) {
-    const std::string tmp = path + ".tmp";
-    const std::string bak = path + ".bak";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            err = "cannot open snapshot manifest tmp file";
-            return false;
-        }
-        const Bytes data = serialize_snapshot_manifest(manifest);
-        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out) {
-            err = "snapshot manifest tmp write failed";
-            return false;
-        }
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
-        std::filesystem::remove(bak, ec);
-        ec.clear();
-        std::filesystem::rename(path, bak, ec);
-        if (ec) {
-            err = "cannot rotate snapshot manifest: " + ec.message();
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        err = "cannot install snapshot manifest: " + ec.message();
-        return false;
-    }
-    return true;
+    return write_file_atomic(path, serialize_snapshot_manifest(manifest), err);
 }
 
 bool read_snapshot_manifest_file(const std::string& path, SnapshotManifest& out, std::string& err) {

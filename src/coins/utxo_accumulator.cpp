@@ -1,5 +1,7 @@
 #include "coins/utxo_accumulator.h"
 
+#include "node/atomic_file.h"
+
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
@@ -396,38 +398,7 @@ bool UtxoAccumulator::deserialize(const Bytes& data, std::string& err) {
 }
 
 bool UtxoAccumulator::save_to_file(const std::string& path, std::string& err) const {
-    const std::string tmp = path + ".tmp";
-    const std::string bak = path + ".bak";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            err = "cannot open accumulator tmp file";
-            return false;
-        }
-        const Bytes data = serialize();
-        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out) {
-            err = "accumulator tmp write failed";
-            return false;
-        }
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
-        std::filesystem::remove(bak, ec);
-        ec.clear();
-        std::filesystem::rename(path, bak, ec);
-        if (ec) {
-            err = "cannot rotate accumulator file: " + ec.message();
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        err = "cannot install accumulator file: " + ec.message();
-        return false;
-    }
-    return true;
+    return write_file_atomic(path, serialize(), err);
 }
 
 bool UtxoAccumulator::load_from_file(const std::string& path, std::string& err) {
