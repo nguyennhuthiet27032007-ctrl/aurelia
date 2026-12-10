@@ -151,9 +151,13 @@
 - T-53 Attack simulation framework (5 node): **Chạy PASS** — mesh hội tụ,
   partition/heal, malicious flood và invalid AUTH2 đều đạt trong một kịch bản
   tự động (`test/attack_simulation.py`, báo cáo JSON) (F42).
-- T-33 CI Linux (build/test/fuzz/TSan/reproducible): **Đã chuẩn bị, chưa chạy**
-  — workflow tại `.github/workflows/ci.yml`; việc chạy thật trên GitHub là
-  EXTERNAL (môi trường này không có quyền truy cập/máy Linux).
+- T-33 CI Linux (build/test/fuzz/TSan/reproducible): **BLOCKED-EXTERNAL (F48)** —
+  workflow đã sửa cho lần chạy đầu (job-level `SOURCE_DATE_EPOCH`, tìm `libcrypto.a`
+  thay hardcode `lib64`) tại commit local `5341b29`; push bị GitHub từ chối vì token
+  thiếu scope `workflow` (log `.tmp/f48_push_workflow.log`). Mở khóa: `gh auth refresh
+  -h github.com -s workflow` rồi push. Cho tới lúc đó libFuzzer/TSan thật chưa chạy.
+- T-69 SIGPIPE trên Linux (F48): **DONE** — `MSG_NOSIGNAL` cho `send_all` thuần +
+  `SIG_IGN` cho `SIGPIPE` trong `main()` (bao phủ `SSL_write`); commit `06183e0` đã push.
 - T-34 Integration testnet cục bộ mở rộng: **Hoàn thành phần smoke** — 3 serve
   node (A←B←C qua seed+gossip), 2 pusher song song tạo fork race tại A, kill/
   restart B (partition/heal): cả ba điểm quan sát đạt cùng tip hash height=3.
@@ -218,6 +222,8 @@
   22 kill-9/restart, 0 exception; node C brick bởi F47 (binary cũ) làm bằng
   chứng live; epilogue bằng binary đã sửa hội tụ cả 4 storage cùng digest.
   Chạy lại trọn 3 giờ: `python .tmp/soak3miners.py 10800`.
+  Soak v3 (3600s) bằng binary đã sửa F46+F47: **PASS** — `all_digests_equal=True`,
+  C không còn brick, 34 transfer, 13 restart.
 - T-67 Fork-aware header sync: **DONE** — binary-search tổ tiên chung trong
   `sync_from_peer`, lỗi rõ ràng khi fork point dưới snapshot horizon;
   regression = epilogue hội tụ + attack sim + integration PASS.

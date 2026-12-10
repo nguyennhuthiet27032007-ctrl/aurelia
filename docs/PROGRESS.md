@@ -164,7 +164,7 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
   `utxodigest` đối chiếu toàn bộ UTXO (6 storage của integration khớp tuyệt
   đối); RPC `/stats` + explorer hiển thị hashrate ước lượng đi bộ qua
   storage (node đã prune vẫn mẫu được ~1000 block); deny-list theo identity
-  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 2022 checks PASS.
+  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 2045 checks PASS.
 - **Soak 3 thợ đào (1500s rồi đợt 3h dừng ~6380s) + F46/F47**: soak phơi ra
   hai lỗi thật đã sửa tận gốc — fork-aware sync (F46, tổ tiên chung khi tip
   diverged) và orphan-persist brick (F47, persist cả block nhận qua
@@ -177,7 +177,8 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
 ## Bằng chứng kiểm thử gần nhất
 
 - `cmake --build` (debug + release): exit 0.
-- Unit test từ thư mục gốc repo: **checks=2022 failures=0, ALL TESTS PASS**.
+- Unit test từ thư mục gốc repo: **checks=2045 failures=0, ALL TESTS PASS**.
+- **F48 (2026-12-10):** soak v3 3600s PASS hội tụ tuyệt đối không cần epilogue (845 vòng, 34 transfer, 13 kill/restart B, A=B=C=observer height=474, digest `5984f98b…`); sửa SIGPIPE trên Linux (`06183e0`, đã push `main`). Workflow CI Linux (`5341b29`) chờ push: token thiếu scope `workflow`, GitHub từ chối nguyên văn ghi trong `TEST_REPORT.md` mục F48; libFuzzer/TSan thật vẫn chờ CI chạy lần đầu.
 - Attack simulation 5 node: PASS cả 4 kịch bản (sau sửa F44); integration
   smoke funded 3 node: PASS.
 - RPC smoke: token auth đủ 4 trường hợp (200/401/401/200); rate limit burst
