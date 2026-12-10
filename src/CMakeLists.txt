@@ -21,7 +21,11 @@ if(AURELIA_FAULT_INJECT)
 endif()
 
 set(AURELIA_SODIUM_IMPORT_LIB "${CMAKE_CURRENT_SOURCE_DIR}/libsodium/libsodium.dll.a")
-if(EXISTS "${AURELIA_SODIUM_IMPORT_LIB}")
+# The vendored .dll.a is a Windows (PE/COFF) import library for the vendored
+# libsodium.dll. It must never enter a non-Windows link: on Linux the linker
+# rejects its objects outright. Only select it on WIN32; other platforms use
+# the system libsodium (pkg-config / -lsodium) below.
+if(WIN32 AND EXISTS "${AURELIA_SODIUM_IMPORT_LIB}")
     target_link_libraries(aurelia_core PRIVATE "${AURELIA_SODIUM_IMPORT_LIB}")
 else()
     find_package(PkgConfig QUIET)
@@ -60,7 +64,7 @@ add_executable(aurelia main.cpp init.cpp)
 target_link_libraries(aurelia PRIVATE aurelia_core)
 
 set(AURELIA_SODIUM_DLL "${CMAKE_CURRENT_SOURCE_DIR}/libsodium/libsodium.dll")
-if(EXISTS "${AURELIA_SODIUM_DLL}")
+if(WIN32 AND EXISTS "${AURELIA_SODIUM_DLL}")
     add_custom_command(TARGET aurelia POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${AURELIA_SODIUM_DLL}"
