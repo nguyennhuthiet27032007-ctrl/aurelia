@@ -269,3 +269,43 @@ Trong soak, node C ngừng khởi động được: mọi lần restart đều `
 **Lỗi Linux phát hiện qua kiểm toán, đã sửa ở gốc:** `send_all` (`src/net/net.cpp`) không dùng `MSG_NOSIGNAL` và tiến trình không bỏ qua `SIGPIPE` — trên Linux peer đóng kết nối giữa chừng giết cả tiến trình node (Windows `send` trả lỗi bình thường). Sửa: POSIX dùng `MSG_NOSIGNAL`, `main()` đặt `SIGPIPE=SIG_IGN` trên POSIX (bao phủ cả `SSL_write`). Commit `06183e0` đã push `main`. Quét kèm: không lệch hoa/thường ở `#include` tương đối, API Windows-only đều sau `#ifdef _WIN32`. Máy này không có WSL (`REGDB_E_CLASSNOTFOUND`) lẫn Docker nên không có đường Linux cục bộ; nhánh POSIX đối chiếu bằng code, không khẳng định đã biên dịch trên Linux.
 
 **Kiểm chứng cục bộ sau sửa** (build dir riêng, không đụng tiến trình soak đang chạy): Debug + Release build PASS; unit test **checks=2045 failures=0**; integration smoke với release binary **PASS** (tip `a9b1f4da…`). Soak v3 xem đoạn trên (PASS, không cần epilogue). Lưu ý soak v3 chạy binary trước commit SIGPIPE — thay đổi F48 không đổi hành vi trên Windows, và soak dài tiếp theo nên chạy bằng binary mới.
+
+
+### F49: Linux CI xanh trên GitHub-hosted runner (run 48577417755)
+
+Sau khi người dùng duyệt quyền `workflow` qua device flow, workflow CI được push
+lên `main` và chạy thật trên `ubuntu-latest`. Bốn lần chạy đầu fail ở bốn lỗi
+Linux thật liên tiếp — mỗi lỗi được sửa ở gốc, không bỏ job/test nào:
+
+1. **Run 48573612947 — LP64 `randombytes` xung đột kiểu.** Shim
+   `randombytes_sodium.cpp` định nghĩa `randombytes(uint8_t*, size_t)` sau khi
+   include `<sodium.h>` (khai báo `randombytes(unsigned char*, unsigned long long)`).
+   Windows/MinGW trùng kiểu nên không lộ; Linux LP64 (`size_t` = `unsigned long`)
+   bị clang từ chối. Sửa: shim chỉ forward-declare `sodium_init`/`randombytes_buf`
+   đúng chữ ký libsodium, không include `sodium.h`.
+2. **Run 48574471044 — thư viện import Windows lọt vào link Linux.** Build system
+   chọn `src/libsodium/libsodium.dll.a` chỉ bằng `EXISTS`, nên linker ELF nhận
+   object PE. Sửa: chỉ dùng bản vendored trên `WIN32` (cả import-lib lẫn bước
+   copy DLL sau build); Linux đi đường pkg-config/system libsodium.
+3. **Run 48575359573 — symbol SHA3 của libsodium 1.0.22 không có trong distro 1.0.18.**
+   Header vendored là libsodium 1.0.22 (`crypto_hash_sha3*`), Ubuntu chỉ có 1.0.18.
+   Sửa ở gốc: `src/crypto/hash.cpp` chuyển SHA3-256/512 sang OpenSSL EVP
+   (đầu ra FIPS 202 giống hệt mọi provider; kiểm chứng local: 2050 checks PASS
+   và genesis regtest giữ nguyên `226f65f5…`). Các symbol libsodium còn lại
+   (sign/pwhash/secretbox/memzero/randombytes_buf) đều có từ 1.0.18.
+4. **Run 48576390428 — unit test chết vì giả định thư mục làm việc.** Test dùng
+   path tương đối `build/*.aub` (chạy tay từ repo root thì PASS), nhưng `ctest`
+   chạy trong `build/test/` nên thư mục cha không tồn tại, `initialize_with_storage`
+   fail và test abort. Sửa: `BlockStorage::open` tự tạo thư mục cha của storage path
+   (hành vi thân thiện cho cả CLI); tái hiện được local bằng cách chạy binary từ thư mục con.
+
+**Run 48577417755 (commit `bc82c00`): SUCCESS cả hai job** —
+`linux-release`: Build + Unit tests + Integration smoke + Reproducible build đều PASS,
+hai binary trùng SHA256 `86f1215e…`, artifact `aurelia-linux-release` đã upload.
+`linux-fuzz-tsan`: ASan/UBSan build + unit test (detect_leaks=1) PASS;
+**libFuzzer coverage-guided chạy thật 120s: `Done 2854506 runs in 121 second(s)`, không crash**;
+TSan build + unit test PASS. Đây là lần đầu tiên coverage-guided fuzzing và
+ThreadSanitizer thực sự được thực thi trên mã nguồn này (trước đây BLOCKED-platform
+trên Windows/MinGW). Ghi chú hạ tầng: actions còn cảnh báo Node.js 20 deprecation
+(chạy được, sẽ tự chuyển Node 24) — không ảnh hưởng kết quả.
+Liên kết run: https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48577417755

@@ -151,7 +151,7 @@
 - T-53 Attack simulation framework (5 node): **Chạy PASS** — mesh hội tụ,
   partition/heal, malicious flood và invalid AUTH2 đều đạt trong một kịch bản
   tự động (`test/attack_simulation.py`, báo cáo JSON) (F42).
-- T-33 CI Linux (build/test/fuzz/TSan/reproducible): **BLOCKED-EXTERNAL (F48)** —
+- T-33 CI Linux (build/test/fuzz/TSan/reproducible): **DONE (F49)** — run xanh `48577417755` (chi tiết mục F49 trong TEST_REPORT). Trước đó: **BLOCKED-EXTERNAL (F48)** —
   workflow đã sửa cho lần chạy đầu (job-level `SOURCE_DATE_EPOCH`, tìm `libcrypto.a`
   thay hardcode `lib64`) tại commit local `5341b29`; push bị GitHub từ chối vì token
   thiếu scope `workflow` (log `.tmp/f48_push_workflow.log`). Mở khóa: `gh auth refresh
@@ -255,3 +255,10 @@
   Magic riêng theo mạng, tiền tố địa chỉ riêng, IPv6 và lựa chọn mạng khi
   vận hành: **MISSING theo thiết kế ở `docs/TESTNET_READINESS.md` mục 4**,
   chờ owner phê duyệt giá trị rồi mới triển khai.
+
+- T-73 Bốn lỗi Linux lộ qua CI lần đầu (F49): **DONE** — LP64 xung đột
+  `randombytes`, import-lib Windows lọt link Linux, SHA3 libsodium 1.0.22 vs distro
+  1.0.18 (chuyển OpenSSL EVP), và `BlockStorage::open` không tạo thư mục cha
+  (unit test fail dưới ctest). Mỗi lỗi một commit riêng, không bỏ job/test nào.
+- T-23b Fuzzing dài hạn: coverage-guided đã chạy thật 120s/2,85M runs không crash
+  (CI); chiến dịch dài hơn (giờ/ngày) vẫn là việc nên làm trước mainnet — **PARTIAL**.

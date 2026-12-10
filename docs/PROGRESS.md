@@ -178,6 +178,7 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
 
 - `cmake --build` (debug + release): exit 0.
 - Unit test từ thư mục gốc repo: **checks=2050 failures=0, ALL TESTS PASS**.
+- **F49 (2026-12-10):** Linux CI xanh lần đầu trên GitHub-hosted runner (run `48577417755`): Release build+unit+integration+reproducible (`86f1215e…` trùng khít), ASan/UBSan unit PASS, libFuzzer 120s/2,85M runs không crash, TSan unit PASS. Bốn lỗi Linux đã sửa ở gốc trên đường tới xanh (xem TEST_REPORT mục F49). Đánh giá rủi ro + chuẩn bị Public Testnet ở `docs/TESTNET_READINESS.md` (chưa kích hoạt mạng nào).
 - **F48 (2026-12-10):** soak v3 3600s PASS hội tụ tuyệt đối không cần epilogue (845 vòng, 34 transfer, 13 kill/restart B, A=B=C=observer height=474, digest `5984f98b…`); sửa SIGPIPE trên Linux (`06183e0`, đã push `main`). Workflow CI Linux (`5341b29`) chờ push: token thiếu scope `workflow`, GitHub từ chối nguyên văn ghi trong `TEST_REPORT.md` mục F48; libFuzzer/TSan thật vẫn chờ CI chạy lần đầu.
 - Attack simulation 5 node: PASS cả 4 kịch bản (sau sửa F44); integration
   smoke funded 3 node: PASS.

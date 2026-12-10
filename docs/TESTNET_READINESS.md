@@ -6,10 +6,12 @@ Tài liệu này phân biệt rõ bốn mức: **VERIFIED** (có bằng chứng 
 **IMPLEMENTED-UNVERIFIED** (code đã có, chưa kiểm chứng ở quy mô/điều kiện thật),
 **MISSING** (chưa có), **EXTERNAL** (phụ thuộc hạ tầng/bên thứ ba).
 
-Linux CI: tại thời điểm viết, workflow (commit local `9152457`) chưa push được
-vì token thiếu scope `workflow` — xem `docs/TEST_REPORT.md` mục F48/F49.
-Mọi hạng mục "VERIFIED" dưới đây là bằng chứng Windows/regtest; nhãn
-"VERIFIED-Linux" chỉ được phép ghi sau khi GitHub Actions chạy xanh thật.
+Linux CI: **VERIFIED-Linux** cho build Release (ubuntu-latest, clang), unit test,
+integration smoke, reproducible build, ASan/UBSan unit test, libFuzzer 120s
+(2.854.506 runs, không crash) và TSan unit test — run
+https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48577417755
+(xem `docs/TEST_REPORT.md` mục F49). Các hạng mục VERIFIED khác vẫn là
+bằng chứng Windows/regtest trừ khi ghi chú riêng.
 
 ## 1. Ma trận rủi ro theo lĩnh vực
 
@@ -113,7 +115,7 @@ Việc phải làm trước khi mở Public Testnet (owner phê duyệt từng m
 
 ## 3. Điều kiện tiên quyết trước khi Public Testnet được tuyên bố
 
-- [ ] Linux CI (build/release/fuzz/TSan) chạy xanh trên GitHub-hosted runner.
+- [x] Linux CI (build/release/fuzz/TSan) chạy xanh trên GitHub-hosted runner (run 48577417755).
 - [ ] Các mục 2.1–2.4 ở trên được owner phê duyệt và triển khai kèm regression test.
 - [ ] Seed infrastructure + faucet + monitoring tối thiểu vận hành (EXTERNAL).
 - [ ] Independent audit (T-20) — bắt buộc trước mainnet; có thể chạy song song với testnet công khai nếu owner chấp nhận rủi ro test coin vô giá trị.
