@@ -631,6 +631,8 @@ void RpcServer::handle_client(TcpConnection& conn) {
                  << "<input name=\"h\" size=\"68\" placeholder=\"block hash (128 hex)\"> <button>Block</button></form>"
                  << "<form onsubmit=\"location.href='/explorer/tx/'+this.elements.h.value;return false;\">"
                  << "<input name=\"h\" size=\"68\" placeholder=\"txid (64 hex)\"> <button>Transaction</button></form>"
+                 << "<form onsubmit=\"location.href='/explorer/height/'+this.elements.h.value;return false;\">"
+                 << "<input name=\"h\" size=\"68\" placeholder=\"height (decimal)\"> <button>Height</button></form>"
                  << "<h2>Recent blocks</h2><ul>";
             const uint32_t first_recent = height > 10 ? height - 9 : 1;
             for (uint32_t h = height; height > 0 && h >= first_recent; --h) {
@@ -643,6 +645,47 @@ void RpcServer::handle_client(TcpConnection& conn) {
             }
             html << "</ul><p>Observer-only. Data comes from the node's own chainstate/storage.</p></body></html>";
             (void)send_http_typed(conn, 200, html.str(), "text/html; charset=utf-8", err);
+            return;
+        }
+        if (method == "GET" && target.rfind("/explorer/height/", 0) == 0) {
+            std::lock_guard<std::recursive_mutex> lock(node_.mutex());
+            uint32_t wanted = 0;
+            try {
+                const std::string num = target.substr(17);
+                if (num.empty() || num.find_first_not_of("0123456789") != std::string::npos) {
+                    throw std::invalid_argument("bad height");
+                }
+                wanted = static_cast<uint32_t>(std::stoul(num));
+            } catch (...) {
+                (void)send_http_typed(conn, 404, "<h1>404 bad height</h1>", "text/html; charset=utf-8", err);
+                return;
+            }
+            Block found_block;
+            std::string lerr;
+            if (!node_.load_block_by_height(wanted, found_block, lerr)) {
+                (void)send_http_typed(conn, 404, "<h1>404 block not found</h1>", "text/html; charset=utf-8", err);
+                return;
+            }
+            const BlockHeader& h = found_block.header;
+            std::ostringstream os;
+            os << "<!doctype html><html><head><meta charset='utf-8'><title>Block</title>"
+               << "<style>body{font-family:monospace;background:#111;color:#eee;padding:2em}"
+               << "table{border-collapse:collapse}td,th{border:1px solid #444;padding:.4em}</style></head><body>"
+               << "<h1>Block</h1><table>"
+               << "<tr><th>height</th><td>" << wanted << "</td></tr>"
+               << "<tr><th>hash</th><td><a href=\"/explorer/block/" << hex_encode(h.hash()) << "\">"
+               << hex_encode(h.hash()) << "</a></td></tr>"
+               << "<tr><th>previous</th><td>" << hex_encode(h.previous_hash) << "</td></tr>"
+               << "<tr><th>merkle_root</th><td>" << hex_encode(h.merkle_root) << "</td></tr>"
+               << "<tr><th>timestamp</th><td>" << h.timestamp << "</td></tr>"
+               << "<tr><th>tx_count</th><td>" << h.tx_count << "</td></tr>"
+               << "</table><h2>Transactions</h2><ul>";
+            for (const auto& tx : found_block.transactions) {
+                os << "<li><a href=\"/explorer/tx/" << hex_encode(tx.txid()) << "\">" << hex_encode(tx.txid())
+                   << "</a> inputs=" << tx.inputs.size() << " outputs=" << tx.outputs.size() << "</li>";
+            }
+            os << "</ul><p><a href=\"/explorer\">back</a></p></body></html>";
+            (void)send_http_typed(conn, 200, os.str(), "text/html; charset=utf-8", err);
             return;
         }
         if (method == "GET" && target.rfind("/explorer/block/", 0) == 0) {

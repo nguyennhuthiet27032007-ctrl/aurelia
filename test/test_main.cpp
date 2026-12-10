@@ -59,6 +59,7 @@ static uint64_t timestamp_for(const ChainState& chain, uint32_t height) {
 static bool accept(ChainState& chain, const Block& block, std::string* err = nullptr) {
     std::string e;
     bool ok = chain.accept_block(block, kNow, e);
+    if (!ok) std::cerr << "accept failed: " << e << "\n";
     if (err) *err = e;
     return ok;
 }
@@ -145,7 +146,13 @@ static void test_deep_reorg() {
     // Side chain shares the same first block, then overtakes with harder targets.
     ChainState builder(params());
     CHECK(builder.initialize(err));
-    CHECK(mine_and_accept(builder, a->locking_script)); // identical to chain height 1
+    // Share block 1 by value: re-mining it on builder would usually but not
+    // always produce the identical block (the parallel nonce search may
+    // pick a different winning nonce at the regtest target), silently
+    // forking the two chains at height 1 and flaking the accepts below.
+    const Block* shared_first = chain.ancestor_at_height(1);
+    CHECK(shared_first != nullptr);
+    CHECK(accept(builder, *shared_first));
     std::vector<Block> side_blocks;
     for (uint32_t h = 2; h <= 4; ++h) {
         Block block = create_block(params(), builder, b->locking_script, {}, timestamp_for(builder, h));
@@ -576,7 +583,10 @@ static void test_reorg() {
     // Equal-work side block must not reorg.
     ChainState side_chain(params());
     CHECK(side_chain.initialize(err));
-    CHECK(mine_and_accept(side_chain, a->locking_script));
+    // Same shared-block-1 pattern as above: do not re-mine block 1 here.
+    const Block* shared_base = chain.ancestor_at_height(1);
+    CHECK(shared_base != nullptr);
+    CHECK(accept(side_chain, *shared_base));
     Block easy_side = create_block(params(), side_chain, b->locking_script, {}, timestamp_for(side_chain, 2));
     CHECK(accept(chain, easy_side));
     CHECK(chain.tip_hash() == linear_tip);
