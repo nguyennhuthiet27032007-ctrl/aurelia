@@ -274,6 +274,7 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
            << "\",\"utxo_count\":" << node.accumulator_utxo_count()
            << ",\"spent_count\":" << node.accumulator_spent_count()
            << ",\"spent_complete\":" << (node.accumulator_spent_complete() ? "true" : "false")
+           << ",\"smt_root\":\"" << hex_encode(node.smt_root()) << "\""
            << ",\"mode\":\"informational-not-consensus\"}";
         return {200, os.str()};
     }

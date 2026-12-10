@@ -32,6 +32,8 @@ bool NodeContext::initialize(std::string& err) {
     mmr_ = std::make_unique<UtxoAccumulator>();
     mmr_->rebuild(chain_.utxo());
     mmr_->set_spent_complete(true); // genesis-only chain: empty history is complete
+    smt_ = std::make_unique<SparseMerkleTree>();
+    smt_->rebuild(chain_.utxo());
     mmr_tip_ = chain_.tip_hash();
     mmr_has_tip_ = true;
     mmr_path_.clear();
@@ -154,6 +156,21 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
     }
     mmr_tip_ = chain_.tip_hash();
     mmr_has_tip_ = true;
+    // SMT recovery (F55): adopt persisted tree only if its leaf set matches
+    // the replayed UTXO set exactly; otherwise rebuild from the live view.
+    storage_path_ = path;
+    smt_path_ = path + ".smt";
+    smt_ = std::make_unique<SparseMerkleTree>();
+    {
+        SparseMerkleTree persisted;
+        std::string serr;
+        if (persisted.load_from_file(smt_path_, serr) &&
+            persisted.matches_coins(chain_.utxo())) {
+            *smt_ = std::move(persisted);
+        } else {
+            smt_->rebuild(chain_.utxo());
+        }
+    }
     return true;
 }
 
@@ -317,8 +334,18 @@ bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::st
     // Accumulator maintenance (informational): incremental appends only
     // when the accepted blocks form a straight extension of the previous
     // tip; any reorg/side-branch shape rebuilds from the live UTXO set.
+    const bool straight_extension = [&] {
+        if (accepted.empty()) return false;
+        Hash512 expect_prev = tip_before;
+        for (const auto& [blk, blk_spent] : accepted) {
+            (void)blk_spent;
+            if (!(blk.header.previous_hash == expect_prev)) return false;
+            expect_prev = blk.header.hash();
+        }
+        return expect_prev == chain_.tip_hash();
+    }();
     if (mmr_) {
-        bool incremental = mmr_has_tip_ && tip_before == mmr_tip_ && !accepted.empty();
+        bool incremental = mmr_has_tip_ && tip_before == mmr_tip_ && straight_extension;
         if (incremental) {
             Hash512 expect_prev = tip_before;
             uint32_t h = height_before;
@@ -333,14 +360,20 @@ bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::st
             if (incremental && expect_prev != chain_.tip_hash()) incremental = false;
         }
         if (incremental) {
+            // Mirror apply_transaction order per tx (spends then outputs) so
+            // within-block chained spends are recorded too - blk_spent only
+            // carries parent-view coins and would miss them.
             uint32_t h = height_before;
             for (const auto& [blk, blk_spent] : accepted) {
+                (void)blk_spent;
                 ++h;
-                for (const auto& [op, coin] : blk_spent) {
-                    (void)coin;
-                    mmr_->append_spent(op);
-                }
                 for (const auto& tx : blk.transactions) {
+                    if (!tx.is_coinbase()) {
+                        for (const auto& in : tx.inputs) {
+                            mmr_->append_spent(in.previous);
+                            if (smt_) smt_->erase(SparseMerkleTree::outpoint_key(in.previous));
+                        }
+                    }
                     const Hash256 txid = tx.txid();
                     for (size_t oi = 0; oi < tx.outputs.size(); ++oi) {
                         Coin coin;
@@ -348,12 +381,18 @@ bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::st
                         coin.locking_script = tx.outputs[oi].locking_script;
                         coin.height = h;
                         coin.coinbase = tx.is_coinbase();
-                        mmr_->append_utxo(OutPoint{txid, static_cast<uint32_t>(oi)}, coin);
+                        const OutPoint op{txid, static_cast<uint32_t>(oi)};
+                        mmr_->append_utxo(op, coin);
+                        if (smt_) smt_->set(SparseMerkleTree::outpoint_key(op),
+                                            SparseMerkleTree::leaf_value_hash(coin));
                     }
                 }
             }
         } else {
             mmr_->rebuild(chain_.utxo());
+        }
+        if (smt_ && !incremental) {
+            smt_->rebuild(chain_.utxo());
         }
         mmr_tip_ = chain_.tip_hash();
         mmr_has_tip_ = true;
@@ -415,7 +454,65 @@ bool NodeContext::snapshot_tip(std::string& err) {
             std::fprintf(stderr, "warning: accumulator persist failed: %s\n", merr.c_str());
         }
     }
+    if (ok && smt_ && !smt_path_.empty()) {
+        std::string serr;
+        if (!smt_->save_to_file(smt_path_, serr)) {
+            std::fprintf(stderr, "warning: SMT persist failed: %s\n", serr.c_str());
+        }
+    }
+    if (ok) {
+        std::string merr;
+        (void)write_current_snapshot_manifest(merr); // best-effort, alongside snapshot
+    }
     return ok;
+}
+
+Hash512 NodeContext::smt_root() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return smt_ ? smt_->root() : Hash512{};
+}
+
+bool NodeContext::smt_proof_for_outpoint(const OutPoint& op, SparseMerkleTree::Proof& out) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return smt_ && smt_->proof_for(SparseMerkleTree::outpoint_key(op), out);
+}
+
+bool NodeContext::write_current_snapshot_manifest(std::string& err) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (storage_path_.empty()) {
+        err = "no storage path (in-memory node)";
+        return false;
+    }
+    SnapshotManifest m;
+    m.version = 1;
+    m.network_name = chain_.params().network_name;
+    m.chain_id = chain_.params().chain_id;
+    m.height = chain_.height();
+    m.block_hash = chain_.tip_hash();
+    m.smt_root = smt_ ? smt_->root() : Hash512{};
+    m.mmr_utxo_root = mmr_ ? mmr_->utxo_root() : Hash512{};
+    m.utxo_count = chain_.utxo().size();
+    m.spent_count = mmr_ ? mmr_->spent_count() : 0;
+    return write_snapshot_manifest_file(storage_path_ + ".snapshot", m, err);
+}
+
+bool NodeContext::verify_snapshot_manifest(const SnapshotManifest& m, std::string& err) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const ConsensusParams& params = chain_.params();
+    auto mismatch = [&](const char* field) {
+        err = std::string("snapshot manifest mismatch on field: ") + field;
+        return false;
+    };
+    if (m.version != 1) return mismatch("version");
+    if (m.network_name != params.network_name) return mismatch("network");
+    if (m.chain_id != params.chain_id) return mismatch("chain_id");
+    if (m.height != chain_.height()) return mismatch("height");
+    if (m.block_hash != chain_.tip_hash()) return mismatch("block_hash");
+    if (m.utxo_count != chain_.utxo().size()) return mismatch("utxo_count");
+    if (!smt_ || m.smt_root != smt_->root()) return mismatch("smt_root");
+    if (!mmr_ || m.mmr_utxo_root != mmr_->utxo_root()) return mismatch("mmr_utxo_root");
+    if (!mmr_ || m.spent_count != mmr_->spent_count()) return mismatch("spent_count");
+    return true;
 }
 
 Hash512 NodeContext::utxo_accumulator_root(bool spent) const {

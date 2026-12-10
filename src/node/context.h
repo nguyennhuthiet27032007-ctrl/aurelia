@@ -6,7 +6,9 @@
 #include <mutex>
 #include <string>
 
+#include "coins/sparse_merkle.h"
 #include "coins/utxo_accumulator.h"
+#include "node/snapshot_manifest.h"
 #include "kernel/chainstate.h"
 #include "mempool/txmempool.h"
 #include "node/blockstorage.h"
@@ -40,6 +42,15 @@ public:
                                      UtxoAccumulator::Proof& out) const;
     bool accumulator_proof_for_spent(const OutPoint& op, UtxoAccumulator::Proof& out) const;
     bool accumulator_spent_complete() const;
+    // Sparse Merkle Tree over the live UTXO set (F55, informational like the
+    // MMR): membership and non-membership proofs against smt_root().
+    Hash512 smt_root() const;
+    bool smt_proof_for_outpoint(const OutPoint& op, SparseMerkleTree::Proof& out) const;
+    // Snapshot manifest: builds one from the current tip state and writes it
+    // next to storage (<storage>.snapshot); verify checks every field
+    // against live state (meaningful when the live tip is the manifest block).
+    bool write_current_snapshot_manifest(std::string& err);
+    bool verify_snapshot_manifest(const SnapshotManifest& manifest, std::string& err) const;
 
     // Relay/reconstruction counters (F54, informational; atomics because
     // many dial threads sync concurrently).
@@ -107,6 +118,9 @@ private:
     Hash512 mmr_tip_{};
     bool mmr_has_tip_ = false;
     std::string mmr_path_; // <storage>.mmr when storage-backed
+    std::string smt_path_; // <storage>.smt when storage-backed
+    std::string storage_path_; // as passed to initialize_with_storage
+    std::unique_ptr<SparseMerkleTree> smt_;
 };
 
 // Deterministic SHA3-256 digest (hex) over the canonicalized UTXO set:
