@@ -1704,6 +1704,12 @@ int main(int argc, char** argv) {
     }
     std::signal(SIGINT, on_shutdown_signal);
     std::signal(SIGTERM, on_shutdown_signal);
+#ifndef _WIN32
+    // A peer closing mid-send must not kill the node via SIGPIPE (the
+    // plain-socket path also passes MSG_NOSIGNAL; this covers SSL_write
+    // and any other socket write inside OpenSSL's BIO layer).
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     // std::stoul/std::stoull on argv below throw on malformed numbers; convert
     // that into a clean usage error instead of an uncaught-exception abort.
     try {

@@ -363,8 +363,15 @@ bool TcpConnection::send_all(const uint8_t* data, size_t len, std::string& err) 
                 return false;
             }
         } else {
+#ifdef _WIN32
+            const int send_flags = 0;
+#else
+            // POSIX: never raise SIGPIPE on a peer that closed mid-send;
+            // the caller must see an ordinary send error instead.
+            const int send_flags = MSG_NOSIGNAL;
+#endif
             n = ::send(sock_, reinterpret_cast<const char*>(data + sent),
-                       static_cast<int>(len - sent), 0);
+                       static_cast<int>(len - sent), send_flags);
             if (n <= 0) {
                 err = "send failed";
                 return false;
