@@ -8,19 +8,24 @@
 
 namespace aurelia {
 
-static constexpr uint64_t kGenesisTimestamp = 1735689600ULL; // 2025-01-01T00:00:00Z
+// Genesis timestamp comes from ConsensusParams::genesis_timestamp
+// (mainnet/regtest keep the original 1735689600 = 2025-01-01T00:00:00Z).
 
 Block make_genesis(const ConsensusParams& params) {
     Block block;
     block.header.version = kBlockVersion1;
     block.header.previous_hash = zero_hash512();
     block.header.merkle_root = zero_hash512();
-    block.header.timestamp = kGenesisTimestamp;
+    block.header.timestamp = params.genesis_timestamp;
     block.header.target = params.initial_target;
     block.header.nonce = 0;
     block.header.tx_count = 0;
     block.transactions.clear();
     return block;
+}
+
+Hash512 genesis_hash_for(const ConsensusParams& params) {
+    return make_genesis(params).header.hash();
 }
 
 ChainState::ChainState(const ConsensusParams& params) : params_(params) {}

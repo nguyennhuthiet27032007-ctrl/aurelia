@@ -10,7 +10,12 @@
 
 namespace aurelia {
 
+// Default framing magic (mainnet). Per-network magics live in
+// ConsensusParams::network_magic (consensus/params.h); kNetMagic remains
+// the mainnet value for existing callers/tests that do not carry params.
 constexpr uint32_t kNetMagic = 0x31525541; // "AUR1" little-endian on wire
+// Hello protocol versions: 2 = AUTH2 required, 3 = gossip-capable (legacy),
+// 4 = genesis-hash aware, 5 = genesis-aware + gossip-capable.
 constexpr uint32_t kNetVersion = 1;
 constexpr size_t kNetHeaderSize = 18;
 constexpr size_t kMaxNetPayload = 4u * 1024u * 1024u;
@@ -46,14 +51,20 @@ struct HelloPayload {
     uint32_t height = 0;
     Hash512 tip_hash{};
     uint64_t nonce = 0;
+    // Genesis block hash of the sender's network (F50). Zero in hellos from
+    // pre-F50 peers; perform_hello rejects zero/mismatched genesis so nodes
+    // on different genesis configurations refuse each other explicitly.
+    Hash512 genesis_hash{};
 
     Bytes serialize() const;
     bool deserialize(const Bytes& data);
 };
 
-Bytes encode_message(NetMessageType type, const Bytes& payload);
-bool decode_message(const uint8_t* data, size_t len, NetMessage& out, std::string& err);
-bool decode_message(const Bytes& bytes, NetMessage& out, std::string& err);
+Bytes encode_message(NetMessageType type, const Bytes& payload, uint32_t magic = kNetMagic);
+bool decode_message(const uint8_t* data, size_t len, NetMessage& out, std::string& err,
+                    uint32_t magic = kNetMagic);
+bool decode_message(const Bytes& bytes, NetMessage& out, std::string& err,
+                    uint32_t magic = kNetMagic);
 
 Bytes encode_hello(const HelloPayload& hello);
 bool decode_hello(const Bytes& payload, HelloPayload& out);

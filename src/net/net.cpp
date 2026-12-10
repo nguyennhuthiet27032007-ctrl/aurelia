@@ -449,7 +449,7 @@ bool TcpConnection::recv_message(NetMessage& out, std::string& err) {
         if (!recv_exact(payload.data(), payload_len, err)) return false;
         framed.insert(framed.end(), payload.begin(), payload.end());
     }
-    return decode_message(framed, out, err);
+    return decode_message(framed, out, err, net_magic_);
 }
 
 void TcpConnection::close() {
@@ -488,21 +488,45 @@ bool TcpListener::listen(uint16_t port, std::string& err) {
         err = "winsock init failed";
         return false;
     }
-    int s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
-    if (s < 0) {
-        err = "socket failed";
-        return false;
+    // Dual-stack listener (F50): prefer an IPv6 socket with V6ONLY off so
+    // the same port serves IPv4 and IPv6 peers; fall back to plain IPv4 on
+    // stacks without IPv6. Behavior for IPv4-only environments is unchanged.
+    int s = -1;
+    {
+        int v6 = static_cast<int>(socket(AF_INET6, SOCK_STREAM, 0));
+        if (v6 >= 0) {
+            int reuse = 1;
+            setsockopt(v6, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            int v6only = 0;
+            setsockopt(v6, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&v6only), sizeof(v6only));
+            sockaddr_in6 addr6{};
+            addr6.sin6_family = AF_INET6;
+            addr6.sin6_addr = in6addr_any;
+            addr6.sin6_port = htons(port);
+            if (::bind(v6, reinterpret_cast<sockaddr*>(&addr6), sizeof(addr6)) == 0) {
+                s = v6;
+            } else {
+                close_socket(v6);
+            }
+        }
     }
-    int reuse = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        err = "bind failed";
-        close_socket(s);
-        return false;
+    if (s < 0) {
+        s = static_cast<int>(socket(AF_INET, SOCK_STREAM, 0));
+        if (s < 0) {
+            err = "socket failed";
+            return false;
+        }
+        int reuse = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port);
+        if (::bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            err = "bind failed";
+            close_socket(s);
+            return false;
+        }
     }
     if (::listen(s, 128) != 0) {
         err = "listen failed";
@@ -530,7 +554,7 @@ bool TcpListener::accept(TcpConnection& out, std::string& err) {
         err = "listener not open";
         return false;
     }
-    sockaddr_in peer{};
+    sockaddr_storage peer{};
 #ifdef _WIN32
     int peer_len = sizeof(peer);
 #else
@@ -542,9 +566,17 @@ bool TcpListener::accept(TcpConnection& out, std::string& err) {
         return false;
     }
     out.adopt_socket(s);
-    char addr_buf[64] = {};
-    if (inet_ntop(AF_INET, &peer.sin_addr, addr_buf, sizeof(addr_buf))) {
-        out.set_peer_address(addr_buf);
+    char addr_buf[128] = {};
+    if (peer.ss_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&peer);
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, addr_buf, sizeof(addr_buf))) {
+            out.set_peer_address(addr_buf);
+        }
+    } else if (peer.ss_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(&peer);
+        if (inet_ntop(AF_INET, &sin->sin_addr, addr_buf, sizeof(addr_buf))) {
+            out.set_peer_address(addr_buf);
+        }
     }
     if (tls_ctx_) {
         SSL* ssl = SSL_new(tls_ctx_);
@@ -619,7 +651,7 @@ void TcpListener::close() {
 bool TcpListener::is_open() const { return sock_ >= 0; }
 
 bool send_net_message(TcpConnection& conn, NetMessageType type, const Bytes& payload, std::string& err) {
-    Bytes encoded = encode_message(type, payload);
+    Bytes encoded = encode_message(type, payload, conn.network_magic());
     if (encoded.empty()) {
         err = "encode failed";
         return false;
@@ -807,6 +839,16 @@ bool peer_identity_ban_append(const Bytes& public_key, std::string& err) {
 
 bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload& remote,
                    std::string& err, Bytes* remote_pubkey_out) {
+    // Bind the connection to the local network's framing magic BEFORE any
+    // bytes flow: a peer on another network cannot even frame a message.
+    {
+        const ConsensusParams* local_params = select_params(local.chain_id);
+        if (!local_params) {
+            err = "unknown local chain_id";
+            return false;
+        }
+        conn.set_network_magic(local_params->network_magic);
+    }
     if (!send_net_message(conn, NetMessageType::kHello, encode_hello(local), err)) return false;
     NetMessage msg;
     if (!conn.recv_message(msg, err)) return false;
@@ -815,6 +857,21 @@ bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload&
         return false;
     }
     if (!decode_hello(msg.payload, remote)) return false;
+    // Network isolation: chain_id and genesis hash must match the local
+    // network exactly. A zero genesis means a pre-F50 peer whose network
+    // cannot be verified — reject explicitly rather than guess.
+    if (remote.chain_id != local.chain_id) {
+        err = "network mismatch: peer chain_id " + std::to_string(remote.chain_id) +
+              " != local chain_id " + std::to_string(local.chain_id);
+        return false;
+    }
+    if (remote.genesis_hash != local.genesis_hash) {
+        err = "network mismatch: peer genesis hash " +
+              (remote.genesis_hash == Hash512{} ? std::string("<missing, pre-F50 peer>")
+                                                : hex_encode(remote.genesis_hash)) +
+              " != local genesis hash " + hex_encode(local.genesis_hash);
+        return false;
+    }
     const int mode = peer_auth_mode();
     {
         // Authenticated handshake (AUTH2): ML-DSA-65 identity keys (post-
@@ -882,6 +939,10 @@ bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload&
         cw.u64(local_is_lo ? remote.nonce : local.nonce);
         cw.bytes(local_is_lo ? local.tip_hash : remote.tip_hash);
         cw.bytes(local_is_lo ? remote.tip_hash : local.tip_hash);
+        // Genesis hashes are inside the signed challenge: a MITM cannot
+        // rewrite either side's claimed network identity undetected.
+        cw.bytes(local_is_lo ? local.genesis_hash : remote.genesis_hash);
+        cw.bytes(local_is_lo ? remote.genesis_hash : local.genesis_hash);
         cw.bytes(local_is_lo ? my_pub : remote_pub);
         cw.bytes(local_is_lo ? remote_pub : my_pub);
         const Hash256 challenge_hash = sha3_256(cw.take());

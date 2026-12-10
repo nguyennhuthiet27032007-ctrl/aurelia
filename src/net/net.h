@@ -20,6 +20,11 @@ public:
     TcpConnection& operator=(const TcpConnection&) = delete;
 
     bool connect_to(const std::string& host, uint16_t port, std::string& err);
+    // Per-network framing magic (ConsensusParams::network_magic). Set from
+    // the local chain_id by perform_hello before any bytes are exchanged;
+    // a peer on another network fails framing decode immediately.
+    void set_network_magic(uint32_t magic) { net_magic_ = magic; }
+    uint32_t network_magic() const { return net_magic_; }
     bool send_all(const uint8_t* data, size_t len, std::string& err);
     bool send_all(const Bytes& data, std::string& err) { return send_all(data.data(), data.size(), err); }
     bool recv_exact(uint8_t* data, size_t len, std::string& err);
@@ -46,6 +51,7 @@ public:
 
 private:
     int sock_ = -1;
+    uint32_t net_magic_ = kNetMagic;
     std::string peer_;
     uint64_t rx_bytes_ = 0;
     struct ssl_st* ssl_ = nullptr;

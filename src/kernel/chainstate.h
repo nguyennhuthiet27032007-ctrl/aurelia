@@ -14,6 +14,11 @@ namespace aurelia {
 
 Block make_genesis(const ConsensusParams& params);
 
+// SHA3-512 hash of the genesis block for a parameter set. Peers exchange
+// this in the hello handshake so nodes on different genesis configurations
+// (even with equal chain_id) refuse each other explicitly.
+Hash512 genesis_hash_for(const ConsensusParams& params);
+
 class ChainState {
 public:
     explicit ChainState(const ConsensusParams& params = mainnet_params());

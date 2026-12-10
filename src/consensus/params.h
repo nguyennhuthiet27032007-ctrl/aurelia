@@ -27,8 +27,27 @@ inline bool hash_meets_target(const Hash512& hash, const Target& target) {
     return compare_target_hash(hash, target) <= 0;
 }
 
+// Wire/address identity constants per network. The mainnet values are the
+// long-standing launched identity and must never change. Testnet values are
+// PROPOSED (owner approval pending, see docs/PUBLIC_TESTNET_PARAMETERS.md)
+// and exist so the separation machinery can be built and tested; they are
+// not a launched network. Regtest values are internal-only.
+constexpr uint32_t kMainnetMagic = 0x31525541u;  // "AUR1" little-endian on wire
+constexpr uint32_t kTestnetMagicProposed = 0x54525541u; // "AURT" (PROPOSED)
+constexpr uint32_t kRegtestMagic = 0x32474552u;  // "REG2" little-endian on wire
+
 struct ConsensusParams {
     uint32_t chain_id = 1;
+    // --- Network identity (F50 separation). Defaults preserve the original
+    // mainnet identity; each factory below sets every field explicitly. ---
+    std::string network_name = "mainnet"; // "mainnet" | "testnet" | "regtest"
+    uint32_t network_magic = kMainnetMagic;
+    std::string address_prefix = "aur1"; // 4 chars, embedded in wallet addresses
+    uint64_t genesis_timestamp = 1735689600ULL; // 2025-01-01T00:00:00Z
+    uint16_t default_p2p_port = 0; // 0 = no built-in default (explicit port required)
+    uint16_t default_rpc_port = 0;
+    std::string default_data_dir; // per-network default storage dir name (proposed)
+    bool is_test_network = false; // testnet/regtest: true; mainnet: false
     uint64_t total_supply_units = 5000000000000000ULL; // 50,000,000 AUR * 1e8
     uint64_t emission_blocks = 52596000ULL;
     uint64_t block_interval_seconds = 600;
@@ -45,11 +64,15 @@ struct ConsensusParams {
 };
 
 const ConsensusParams& mainnet_params();
+const ConsensusParams& testnet_params();
 const ConsensusParams& regtest_params();
 // Returns the parameter set for a known chain_id, or nullptr for an unknown
 // one. Unknown chain IDs must be rejected by callers — never silently mapped
 // to another network's parameters (in particular not to mainnet).
 const ConsensusParams* select_params(uint32_t chain_id);
+// Resolves a network NAME ("mainnet"|"testnet"|"regtest") to its parameter
+// set, or nullptr for an unknown name. Never falls back to another network.
+const ConsensusParams* params_by_network_name(const std::string& name);
 
 Target target_from_hex(const std::string& hex);
 std::string target_to_hex(const Target& target);

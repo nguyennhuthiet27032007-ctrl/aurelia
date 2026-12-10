@@ -17,6 +17,7 @@ Bytes HelloPayload::serialize() const {
     w.u32(height);
     w.bytes(tip_hash);
     w.u64(nonce);
+    w.bytes(genesis_hash);
     return w.take();
 }
 
@@ -28,16 +29,23 @@ bool HelloPayload::deserialize(const Bytes& data) {
         height = r.u32();
         if (!r.bytes_into(tip_hash)) return false;
         nonce = r.u64();
+        // Genesis hash is appended by F50+ peers. Tolerate its absence here
+        // (legacy hello -> zero genesis); the network validation in
+        // perform_hello then rejects it with an explicit mismatch error.
+        genesis_hash.fill(0);
+        if (!r.empty()) {
+            if (!r.bytes_into(genesis_hash)) return false;
+        }
         return r.empty();
     } catch (const SerializeError&) {
         return false;
     }
 }
 
-Bytes encode_message(NetMessageType type, const Bytes& payload) {
+Bytes encode_message(NetMessageType type, const Bytes& payload, uint32_t magic) {
     if (payload.size() > kMaxNetPayload) return {};
     Writer head;
-    head.u32(kNetMagic);
+    head.u32(magic);
     head.u32(kNetVersion);
     head.u16(static_cast<uint16_t>(type));
     head.u32(static_cast<uint32_t>(payload.size()));
@@ -52,20 +60,21 @@ Bytes encode_message(NetMessageType type, const Bytes& payload) {
     return w.take();
 }
 
-bool decode_message(const uint8_t* data, size_t len, NetMessage& out, std::string& err) {
+bool decode_message(const uint8_t* data, size_t len, NetMessage& out, std::string& err,
+                    uint32_t expected_magic) {
     if (len < kNetHeaderSize) {
         err = "message too short";
         return false;
     }
     Reader r(data, len);
     try {
-        uint32_t magic = r.u32();
+        uint32_t wire_magic = r.u32();
         uint32_t version = r.u32();
         uint16_t type = r.u16();
         uint32_t payload_len = r.u32();
         uint32_t stored_sum = r.u32();
-        if (magic != kNetMagic) {
-            err = "bad magic";
+        if (wire_magic != expected_magic) {
+            err = "bad magic (wrong network?)";
             return false;
         }
         if (version != kNetVersion) {
@@ -92,8 +101,8 @@ bool decode_message(const uint8_t* data, size_t len, NetMessage& out, std::strin
     }
 }
 
-bool decode_message(const Bytes& bytes, NetMessage& out, std::string& err) {
-    return decode_message(bytes.data(), bytes.size(), out, err);
+bool decode_message(const Bytes& bytes, NetMessage& out, std::string& err, uint32_t magic) {
+    return decode_message(bytes.data(), bytes.size(), out, err, magic);
 }
 
 Bytes encode_hello(const HelloPayload& hello) { return hello.serialize(); }
