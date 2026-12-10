@@ -35,6 +35,18 @@ void evp_sha3(const char* name, const uint8_t* data, size_t len, uint8_t* out,
 
 } // namespace
 
+Hash512 sha3_512_pieces(std::initializer_list<std::pair<const uint8_t*, size_t>> parts) {
+    thread_local EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha3_512(), nullptr) != 1) std::abort();
+    for (const auto& [ptr, len] : parts) {
+        if (len != 0 && EVP_DigestUpdate(ctx, ptr, len) != 1) std::abort();
+    }
+    Hash512 out{};
+    unsigned int got = 0;
+    if (EVP_DigestFinal_ex(ctx, out.data(), &got) != 1 || got != out.size()) std::abort();
+    return out;
+}
+
 void sha3_512(const uint8_t* data, size_t len, Hash512& out) {
     ensure_crypto_init();
     evp_sha3("SHA3-512", data, len, out.data(), out.size());

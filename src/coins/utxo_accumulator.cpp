@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <openssl/evp.h>
 #include <filesystem>
 #include <fstream>
 
@@ -11,17 +10,9 @@ namespace aurelia {
 namespace {
 
 Hash512 mmr_combine(const Hash512& left, const Hash512& right) {
-    alignas(8) unsigned char buf[15 + 64 + 64];
-    std::memcpy(buf, "AUR-MMR-NODE-v1", 15);
-    std::memcpy(buf + 15, left.data(), 64);
-    std::memcpy(buf + 79, right.data(), 64);
-    Hash512 out{};
-    size_t got = 0;
-    if (EVP_Q_digest(nullptr, "SHA3-512", nullptr, buf, sizeof(buf), out.data(), &got) != 1 ||
-        got != out.size()) {
-        std::abort();
-    }
-    return out;
+    return sha3_512_pieces({{reinterpret_cast<const uint8_t*>("AUR-MMR-NODE-v1"), 15},
+                            {left.data(), left.size()},
+                            {right.data(), right.size()}});
 }
 
 // Segment hash over leaves[lo, hi) by recursive pairing. Sizes are powers of

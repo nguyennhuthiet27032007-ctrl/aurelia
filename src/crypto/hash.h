@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstddef>
+#include <initializer_list>
+#include <utility>
 #include <cstdint>
 
 #include "util/bytes.h"
@@ -34,5 +36,11 @@ private:
 };
 
 void ensure_crypto_init();
+
+// SHA3-512 over concatenated pieces with a thread-local reused EVP context
+// (F56): the MMR/SMT combiners call this hundreds of times per update, where
+// per-call EVP_Q_digest context allocation dominated. Thread-local reuse
+// keeps it race-free without locks.
+Hash512 sha3_512_pieces(std::initializer_list<std::pair<const uint8_t*, size_t>> parts);
 
 } // namespace aurelia
