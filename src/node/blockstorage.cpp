@@ -258,6 +258,15 @@ uint64_t BlockStorage::stored_count() const {
 bool BlockStorage::open(const std::string& path, bool append, std::string& err) {
     close();
     path_ = path;
+    // LevelDB::Open creates the leaf directory but not its parents; create
+    // them so a storage path in a not-yet-existing directory works (the unit
+    // tests run under ctest with cwd=build/test, where "build/<name>.aub"
+    // has no parent yet). Errors surface via the Open below if unrecoverable.
+    {
+        std::error_code ec;
+        const auto parent = std::filesystem::path(path_).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    }
     leveldb::Options opts;
     opts.create_if_missing = true;
     opts.paranoid_checks = true;
