@@ -164,7 +164,7 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
   `utxodigest` đối chiếu toàn bộ UTXO (6 storage của integration khớp tuyệt
   đối); RPC `/stats` + explorer hiển thị hashrate ước lượng đi bộ qua
   storage (node đã prune vẫn mẫu được ~1000 block); deny-list theo identity
-  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 3286 checks PASS.
+  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 3450 checks PASS.
 - **Soak 3 thợ đào (1500s rồi đợt 3h dừng ~6380s) + F46/F47**: soak phơi ra
   hai lỗi thật đã sửa tận gốc — fork-aware sync (F46, tổ tiên chung khi tip
   diverged) và orphan-persist brick (F47, persist cả block nhận qua
@@ -177,7 +177,8 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
 ## Bằng chứng kiểm thử gần nhất
 
 - `cmake --build` (debug + release): exit 0.
-- Unit test từ thư mục gốc repo: **checks=3286 failures=0, ALL TESTS PASS**.
+- Unit test từ thư mục gốc repo: **checks=3450 failures=0, ALL TESTS PASS**.
+- **F55 (2026-12-10):** authenticated state hai lớp ngoài consensus: Sparse Merkle Tree (membership + non-membership cùng một root, proof nén bitmap ~1,1KB, journal rollback, persistence checksum) được NodeContext duy trì; snapshot manifest gắn block_hash + smt/mmr roots có verify đối chiếu trạng thái sống; MMR chuyển sang bulk-load O(n) (load 110k leaf 1126ms→729ms). SMT insert ~602µs/op tại 30k (Debug) đắt hơn MMR ~100× — đánh đổi đã đo và ghi trong `docs/STATE_ARCHITECTURE_F55.md`.
 - **F54 (2026-12-10):** transaction relay bằng inventory pull trên sync connection (mempool hội tụ qua các vòng dial; compact reconstruction ấm 100% tiết kiệm 99,8% băng thông block 64tx, lạnh +0,2%); mempool tự phục hồi tx sau reorg; MMR spent-state hoàn chỉnh (rebuild từ canonical chain khi mất file, cờ spent_complete trung thực, RPC `/mmrroot`); validate_block chuyển hẳn sang overlay + fast-path không chép UTXO set cho block nối tip (100k UTXO: 31ms→0,16ms/block). MMR vẫn ngoài consensus.
 - **F53 (2026-12-10):** compact block relay v6+ trong sync (short-id + xin tx thiếu theo index + fallback full 1 lần, vẫn validation đầy đủ); merkle một lượt trong validate_block (~2×); phase A dùng overlay thay vì chép UTXO set; cache chữ ký được chốt chặn theo cỡ input kỳ vọng (đo co giãn: không cần sharding); MMR accumulator có persistence v1 (checksum, atomic tmp/bak, NodeContext duy trì ngoài consensus, RPC `/mmrroot`). Compact 64tx: 344KB→835B khi mempool ấm. Chi tiết: TEST_REPORT mục F53.
 - **F52 (2026-12-10):** dọn dẹp gói miner prototype cũ + artifact không tham chiếu; signature-verify cache xác định (~5× lượt lặp) và song song hoá tiền-xác-thực chữ ký trong validate_block (~2.9× đo liên tiếp gần nhất, ngữ nghĩa tuần tự giữ nguyên); prototype UTXO MMR accumulator (membership/spent/rollback/rebuild, ngoài consensus path). Nghiên cứu đối chiếu đầy đủ ở `docs/CORE_RESEARCH_F52.md`; không thay đổi genesis/consensus.

@@ -501,3 +501,42 @@ Unit sau F54: **3286 checks / 0 failures**; ctest Release PASS; integration
 smoke PASS (`48f6c957…`). Linux CI đợt F54: **run 48602385299 SUCCESS cả hai job**
 (release 4m35s, fuzz-tsan 5m35s gồm ASan/UBSan + fuzz + TSan)
 — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48602385299
+
+
+### F55: authenticated state — SMT hai chiều, snapshot manifest, MMR bulk-load
+
+**Sparse Merkle Tree prototype** (`src/coins/sparse_merkle.*`, ngoài consensus):
+khóa = SHA3-256(outpoint), leaf value bọc toàn bộ coin → cùng một root chứng
+minh được membership (coin tồn tại đúng giá trị) và non-membership (outpoint
+vắng mặt), điều MMR không làm được. Proof gồm 256 sibling nhưng wire nén
+bitmap chỉ gửi sibling khác empty-hash mặc định (đo trung bình ~1,1KB tại
+30k leaf); witness cũ bị root mới từ chối, `update_witness` lăn witness về
+phía trước bằng sibling mới rồi vẫn verify lại. Journal rollback theo
+checkpoint; rebuild từ CoinsView; persistence leaves-only có checksum +
+root đối chiếu khi load. Property/differential test: chuỗi thao tác giả
+ngẫu nhiên xác định (200 bước add/spend) đối chiếu liên tục với CoinsView
+chuẩn, tamper leaf/sibling đều bị từ chối, rollback khôi phục đúng root.
+
+**Snapshot manifest** (`src/node/snapshot_manifest.*`): text record version,
+network, chain_id, height, block_hash, smt_root, mmr_root, counts + checksum
+SHA3-256; ghi atomic kèm `.bak` cùng `snapshot_tip`. `verify_snapshot_manifest`
+đối chiếu mọi trường với trạng thái sống (checksum chỉ chống hỏng dữ liệu —
+đối chiếu root mới là phần xác thực mật mã). Test: sửa height + sửa cả
+checksum vẫn bị verify bắt theo trường height; SMT được nhận nuôi sau restart.
+
+**MMR bulk-load:** deserialize/rebuild/truncate đi qua bulk-build O(n)
+(segment pairing + unordered_map nodes/index) thay vì replay append lẻ.
+Load 110k leaf: 1126ms → **729ms**; append 7,5µs → **4,8µs/op**; proof
+99µs→~30µs/proof (cùng đợt tối ưu combine bằng stack-buffer không cấp phát).
+
+**SMT trong NodeContext:** duy trì tăng dần cùng MMR (rebuild khi tip lệch
+dạng), `smt_root()` + proof qua accessor, RPC `/mmrroot` thêm `smt_root`.
+Đặt ngoài consensus như MMR. Đánh đổi đã đo (Debug): SMT insert
+**~602µs/op tại 30k leaf** vs MMR ~4,8µs/op tại 100k — SMT đắt hơn ~100 lần
+ở update để đổi lấy non-membership; khuyến nghị batch-build/disk-backed
+trước khi dùng ở quy mô triệu UTXO (ngoại suy ghi rõ trong
+`docs/STATE_ARCHITECTURE_F55.md`, không phải số đo).
+
+Unit sau F55: **3450 checks PASS**; tests mới gồm SMT differential/rollback/
+tamper/witness/persistence và snapshot manifest tamper. Linux CI: xem run
+mới nhất của commit F55.

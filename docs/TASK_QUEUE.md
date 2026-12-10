@@ -308,3 +308,14 @@
   và công bố qua RPC; differential test khớp tập chi tiêu chuẩn.
 - T-87 Validate overlay + tip fast-path (F54): **DONE** — không chép UTXO
   set ở đường nối tip (31ms -> 0,16ms/block tại 100k UTXO); reorg giữ đường cũ.
+
+- T-88 Sparse Merkle Tree prototype (F55): **DONE (ngoài consensus)** —
+  membership + non-membership, witness update/stale rejection, journal
+  rollback, persistence; differential test với CoinsView PASS.
+- T-89 Snapshot manifest (F55): **DONE** — file .snapshot atomic kèm
+  snapshot_tip, verify đối chiếu mọi trường với live state; tamper test PASS.
+- T-90 MMR bulk-load (F55): **DONE** — O(n) build thay replay lẻ;
+  load 110k leaf 1126ms -> 729ms (Debug).
+- T-91 SMT quy mô lớn: **PARTIAL** — insert lẻ ~602us/op tại 30k (Debug);
+  cần batch-build từ khóa đã sắp xếp hoặc disk-backed nodes trước khi
+  dùng ở mức triệu UTXO. Stateless witness sync tự động chưa có.

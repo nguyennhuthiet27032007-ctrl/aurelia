@@ -18,6 +18,8 @@
 #include "crypto/signature.h"
 #include "kernel/chainstate.h"
 #include "coins/utxo_accumulator.h"
+#include "coins/sparse_merkle.h"
+#include "node/snapshot_manifest.h"
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
 #include "net/protocol.h"
@@ -1330,6 +1332,256 @@ static void test_utxo_accumulator() {
     CHECK(rebuilt.spent_count() == 0);
 }
 
+static void test_snapshot_manifest() {
+    // F55: snapshot manifest binds height/block/roots/counts; checksum
+    // detects corruption, cryptographic roots detect state tampering, and
+    // verification compares every field against live chain state.
+    const char* path = "build/test_snapman.aub";
+    const std::string mpath = std::string(path) + ".snapshot";
+    auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        for (const char* suffix : {"", ".tmp", ".bak"}) {
+            std::filesystem::remove(std::string(path) + ".mmr" + suffix, ec);
+            std::filesystem::remove(std::string(path) + ".smt" + suffix, ec);
+            std::filesystem::remove(mpath + suffix, ec);
+        }
+        std::filesystem::remove(std::string(path) + ".peers", ec);
+    };
+    cleanup();
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    std::string err;
+    OutPoint first_coinbase;
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        for (uint32_t h = 1; h <= 3; ++h) {
+            Block b;
+            CHECK(mine_block(params(), node.chain(), w->locking_script, {},
+                             timestamp_for(node.chain(), h), 0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+            if (h == 1) first_coinbase = OutPoint{b.transactions[0].txid(), 0};
+        }
+        CHECK(node.snapshot_tip(err)); // also writes .mmr/.smt/.snapshot
+        SnapshotManifest m;
+        CHECK(read_snapshot_manifest_file(mpath, m, err));
+        CHECK(m.version == 1);
+        CHECK(m.network_name == "regtest");
+        CHECK(m.chain_id == params().chain_id);
+        CHECK(m.height == 3);
+        CHECK(m.block_hash == node.chain().tip_hash());
+        CHECK(m.utxo_count == 3);
+        CHECK(m.smt_root == node.smt_root());
+        CHECK(m.mmr_utxo_root == node.utxo_accumulator_root(false));
+        CHECK(node.verify_snapshot_manifest(m, err));
+        // SMT proof for a live coin verifies against the manifest root.
+        SparseMerkleTree::Proof proof;
+        CHECK(node.smt_proof_for_outpoint(first_coinbase, proof));
+        CHECK(proof.present);
+        CHECK(SparseMerkleTree::verify(m.smt_root, proof));
+        // Tamper height but fix the checksum: parse succeeds, cryptographic
+        // comparison against live state fails on the height field.
+        {
+            std::ifstream in(mpath, std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const size_t hpos = text.find("height=");
+            CHECK(hpos != std::string::npos);
+            text[hpos + 7] = static_cast<char>(text[hpos + 7] + 1);
+            const size_t sum_pos = text.rfind("\nchecksum=");
+            CHECK(sum_pos != std::string::npos);
+            const std::string body = text.substr(0, sum_pos + 1);
+            const Hash256 sum = sha3_256(Bytes(body.begin(), body.end()));
+            const std::string fixed = body + "checksum=" + hex_encode(sum) + "\n";
+            std::ofstream out(mpath, std::ios::binary | std::ios::trunc);
+            out << fixed;
+        }
+        {
+            SnapshotManifest tampered;
+            CHECK(read_snapshot_manifest_file(mpath, tampered, err)); // checksum valid again
+            CHECK(tampered.height == 4);
+            CHECK(!node.verify_snapshot_manifest(tampered, err));
+            CHECK(err.find("height") != std::string::npos);
+        }
+        // Restore a valid manifest for the restart check below.
+        CHECK(node.write_current_snapshot_manifest(err));
+    }
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        SnapshotManifest m;
+        CHECK(read_snapshot_manifest_file(mpath, m, err));
+        CHECK(node.verify_snapshot_manifest(m, err));
+        CHECK(node.smt_root() == m.smt_root); // persisted SMT adopted after restart
+    }
+    cleanup();
+}
+
+static void test_sparse_merkle() {
+    // F55: SMT membership + non-membership against one root, differential
+    // vs CoinsView under random ops, tamper/stale-witness rejection,
+    // witness update, checkpoint rollback, compressed proof wire format,
+    // and persistence round-trip/corruption.
+    uint64_t rng = 0x12345678abcdefULL;
+    auto rnd = [&]() {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    auto make_op = [&](uint64_t seed) {
+        OutPoint op;
+        op.txid.fill(static_cast<uint8_t>(seed));
+        op.txid[0] = static_cast<uint8_t>(seed & 0xff);
+        op.txid[1] = static_cast<uint8_t>((seed >> 8) & 0xff);
+        op.txid[2] = static_cast<uint8_t>((seed >> 16) & 0xff);
+        op.index = static_cast<uint32_t>(seed % 4);
+        return op;
+    };
+    auto make_coin = [&](uint64_t seed) {
+        Coin c;
+        c.value = 1000 + seed * 31;
+        c.locking_script = Bytes{0x51, static_cast<uint8_t>(seed & 0xff), 0xac};
+        c.height = static_cast<uint32_t>(seed % 500);
+        c.coinbase = (seed % 5 == 0);
+        return c;
+    };
+    SparseMerkleTree smt;
+    CoinsView view;
+    CHECK(smt.root() == SparseMerkleTree::empty_hash(0));
+    std::vector<OutPoint> created;
+    // Empty-tree non-membership proof.
+    {
+        SparseMerkleTree::Proof proof;
+        CHECK(smt.proof_for(SparseMerkleTree::outpoint_key(make_op(42)), proof));
+        CHECK(!proof.present);
+        CHECK(SparseMerkleTree::verify(smt.root(), proof));
+    }
+    CoinsView checkpoint_view;
+    Hash512 checkpoint_root{};
+    for (uint32_t step = 0; step < 200; ++step) {
+        const uint64_t seed = rnd() % 100000;
+        if (step % 3 == 2 && !created.empty()) {
+            // Spend a random created outpoint if still live.
+            const OutPoint op = created[rnd() % created.size()];
+            if (view.contains(op)) {
+                view.spend(op);
+                smt.erase(SparseMerkleTree::outpoint_key(op));
+                continue;
+            }
+        }
+        OutPoint op = make_op(seed * 1000 + step);
+        Coin coin = make_coin(seed + step);
+        if (view.contains(op)) continue;
+        view.add(op, coin);
+        created.push_back(op);
+        smt.set(SparseMerkleTree::outpoint_key(op), SparseMerkleTree::leaf_value_hash(coin));
+        if (step == 99) {
+            smt.checkpoint(100);
+            checkpoint_view = view;
+            checkpoint_root = smt.root();
+        }
+    }
+    CHECK(smt.matches_coins(view));
+    CHECK(smt.size() == view.size());
+    const Hash512 root = smt.root();
+    // Membership proofs for live coins (sampled) and non-membership for spent.
+    int checked = 0;
+    bool spent_checked = false;
+    for (const auto& op : created) {
+        const Coin* coin = view.get(op);
+        SparseMerkleTree::Proof proof;
+        const Hash256 key = SparseMerkleTree::outpoint_key(op);
+        CHECK(smt.proof_for(key, proof));
+        if (coin) {
+            CHECK(proof.present);
+            CHECK(proof.leaf_value == SparseMerkleTree::leaf_value_hash(*coin));
+            CHECK(SparseMerkleTree::verify(root, proof));
+            // Tampering the leaf binding or a sibling breaks verification.
+            SparseMerkleTree::Proof forged = proof;
+            forged.leaf_value[0] ^= 0xff;
+            CHECK(!SparseMerkleTree::verify(root, forged));
+            forged = proof;
+            forged.siblings[200][0] ^= 0xff;
+            CHECK(!SparseMerkleTree::verify(root, forged));
+            // Wire format: compressed proof round-trips and stays small.
+            const Bytes wire = smt.serialize_proof(proof);
+            SparseMerkleTree::Proof decoded;
+            std::string err;
+            CHECK(smt.deserialize_proof(wire, decoded, err));
+            CHECK(decoded.siblings == proof.siblings);
+            CHECK(decoded.leaf_value == proof.leaf_value);
+            CHECK(SparseMerkleTree::verify(root, decoded));
+            CHECK(wire.size() < 4096);
+            ++checked;
+            if (checked >= 8 && spent_checked) break;
+        } else if (!spent_checked) {
+            CHECK(!proof.present);
+            CHECK(SparseMerkleTree::verify(root, proof)); // non-membership
+            spent_checked = true;
+            if (checked >= 8) break;
+        }
+    }
+    CHECK(checked > 0);
+    CHECK(spent_checked);
+    // Witness staleness: after updating a leaf, the old proof fails against
+    // the new root; an updated witness (siblings refreshed) verifies.
+    {
+        const OutPoint* live_op = nullptr;
+        for (const auto& cand : created) {
+            if (view.get(cand)) { live_op = &cand; break; }
+        }
+        CHECK(live_op != nullptr);
+        const OutPoint& op = *live_op;
+        const Coin* coin = view.get(op);
+        CHECK(coin != nullptr);
+        const Hash256 key = SparseMerkleTree::outpoint_key(op);
+        SparseMerkleTree::Proof before;
+        CHECK(smt.proof_for(key, before));
+        Coin changed = *coin;
+        changed.value += 7;
+        smt.set(key, SparseMerkleTree::leaf_value_hash(changed));
+        const Hash512 root2 = smt.root();
+        CHECK(root2 != root);
+        CHECK(!SparseMerkleTree::verify(root2, before)); // stale witness
+        SparseMerkleTree::Proof fresh;
+        CHECK(smt.proof_for(key, fresh));
+        CHECK(fresh.present);
+        CHECK(SparseMerkleTree::verify(root2, fresh));
+        SparseMerkleTree::Proof updated = before;
+        std::vector<std::pair<uint32_t, Hash512>> diffs;
+        for (uint32_t d = 0; d < SparseMerkleTree::kDepth; ++d) {
+            if (updated.siblings[d] != fresh.siblings[d]) diffs.push_back({d, fresh.siblings[d]});
+        }
+        CHECK(SparseMerkleTree::update_witness(updated, diffs));
+        updated.leaf_value = fresh.leaf_value;
+        CHECK(SparseMerkleTree::verify(root2, updated));
+        // Restore original value for the rollback comparison below.
+        smt.set(key, SparseMerkleTree::leaf_value_hash(*coin));
+        CHECK(smt.root() == root);
+    }
+    // Rollback to the step-99 checkpoint restores root and live set.
+    CHECK(smt.rollback_to_height(100));
+    CHECK(smt.root() == checkpoint_root);
+    CHECK(smt.matches_coins(checkpoint_view));
+    CHECK(!smt.rollback_to_height(999));
+    // Persistence round-trip + corruption rejection.
+    {
+        const Bytes blob = smt.serialize();
+        SparseMerkleTree restored;
+        std::string err;
+        CHECK(restored.deserialize(blob, err));
+        CHECK(restored.root() == smt.root());
+        CHECK(restored.matches_coins(checkpoint_view));
+        Bytes bad = blob;
+        bad[bad.size() / 2] ^= 0xff;
+        SparseMerkleTree tmp;
+        CHECK(!tmp.deserialize(bad, err));
+        Bytes trunc(blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(blob.size() - 12));
+        CHECK(!tmp.deserialize(trunc, err));
+    }
+}
+
 static void test_accumulator_persistence() {
     auto make_op = [](uint32_t i) {
         OutPoint op;
@@ -2261,6 +2513,8 @@ int main() {
     test_consensus_edges();
     test_parallel_block_validation();
     test_utxo_accumulator();
+    test_sparse_merkle();
+    test_snapshot_manifest();
     test_accumulator_persistence();
     test_accumulator_spent_rebuild();
     test_mempool_reorg_restore();
