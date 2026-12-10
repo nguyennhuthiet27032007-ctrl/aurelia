@@ -75,4 +75,36 @@ bool merkle_is_mutated(const std::vector<Hash256>& txids) {
     return false;
 }
 
+
+bool merkle_root_checked(const std::vector<Hash256>& txids, Hash512& root_out) {
+    if (txids.empty()) {
+        root_out = zero_hash512();
+        return true;
+    }
+    std::vector<Hash512> level;
+    level.reserve(txids.size());
+    for (const auto& id : txids) level.push_back(merkle_leaf(id));
+    while (level.size() > 1) {
+        if (level.size() % 2 == 1 && level[level.size() - 1] == level[level.size() - 2]) {
+            return false;
+        }
+        std::vector<Hash512> next;
+        next.reserve((level.size() + 1) / 2);
+        for (size_t i = 0; i < level.size(); i += 2) {
+            const Hash512& left = level[i];
+            const bool has_right = i + 1 < level.size();
+            const Hash512& right = has_right ? level[i + 1] : level[i];
+            if (has_right && left == right) return false;
+            Bytes payload;
+            payload.reserve(left.size() + right.size());
+            payload.insert(payload.end(), left.begin(), left.end());
+            payload.insert(payload.end(), right.begin(), right.end());
+            next.push_back(hash_domain("AUR-MERKLE-NODE-v1", payload.data(), payload.size()));
+        }
+        level.swap(next);
+    }
+    root_out = level[0];
+    return true;
+}
+
 } // namespace aurelia

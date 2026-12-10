@@ -338,18 +338,22 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         return false;
     }
     {
+        // Single txid pass + single leaf-hashing pass for both the mutation
+        // check and the root (previously: txids computed twice and leaves
+        // hashed twice). merkle_root_checked is exactly equivalent to
+        // (merkle_is_mutated && merkle_root) — see primitives/merkle.cpp.
         std::vector<Hash256> txids;
         txids.reserve(block.transactions.size());
         for (const auto& tx : block.transactions) txids.push_back(tx.txid());
-        if (merkle_is_mutated(txids)) {
+        Hash512 checked_root{};
+        if (!merkle_root_checked(txids, checked_root)) {
             err = "mutated merkle tree";
             return false;
         }
-    }
-    Hash512 merkle = block.merkle_root_from_transactions();
-    if (!(merkle == block.header.merkle_root)) {
-        err = "merkle root mismatch";
-        return false;
+        if (!(checked_root == block.header.merkle_root)) {
+            err = "merkle root mismatch";
+            return false;
+        }
     }
 
     size_t total_size = 0;
@@ -392,7 +396,33 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         };
         std::vector<ResolvedTx> resolved(spend_txs);
         {
-            CoinsView scratch = parent_view;
+            // Read-through overlay instead of copying the whole parent UTXO
+            // set for the scratch evolution: reads hit the overlay first,
+            // then the parent view; writes stay in the small overlay map.
+            // (The sequential phase below still materializes its own work
+            // view exactly as before.)
+            struct Overlay {
+                const CoinsView* base;
+                std::map<OutPoint, std::optional<Coin>> changes;
+                const Coin* get(const OutPoint& op) const {
+                    const auto it = changes.find(op);
+                    if (it != changes.end()) return it->second ? &it->second.value() : nullptr;
+                    return base->get(op);
+                }
+            };
+            Overlay scratch{&parent_view, {}};
+            auto apply_overlay = [&](const Transaction& tx, uint32_t h) {
+                const Hash256 txid = tx.txid();
+                for (const auto& in : tx.inputs) scratch.changes[in.previous] = std::nullopt;
+                for (size_t i = 0; i < tx.outputs.size(); ++i) {
+                    Coin coin;
+                    coin.value = tx.outputs[i].value;
+                    coin.locking_script = tx.outputs[i].locking_script;
+                    coin.height = h;
+                    coin.coinbase = false;
+                    scratch.changes[OutPoint{txid, static_cast<uint32_t>(i)}] = coin;
+                }
+            };
             for (size_t i = 0; i < spend_txs; ++i) {
                 const Transaction& tx = block.transactions[i + 1];
                 resolved[i].coins.resize(tx.inputs.size());
@@ -401,7 +431,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                         resolved[i].coins[j] = *c;
                     }
                 }
-                apply_transaction(scratch, tx, height);
+                apply_overlay(tx, height);
             }
         }
         pre_sigs.resize(spend_txs);

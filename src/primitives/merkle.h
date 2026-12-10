@@ -17,4 +17,10 @@ Hash512 merkle_leaf(const Hash256& txid);
 // odd-sized level ends with two identical hashes (CVE-2012-2459 pattern).
 bool merkle_is_mutated(const std::vector<Hash256>& txids);
 
+// Single-pass equivalent of (merkle_is_mutated + merkle_root): computes leaf
+// hashes once, reports mutation ambiguity with the same rules as
+// merkle_is_mutated, and otherwise returns the root. Returns false iff the
+// txid list is mutated (root_out untouched in that case).
+bool merkle_root_checked(const std::vector<Hash256>& txids, Hash512& root_out);
+
 } // namespace aurelia
