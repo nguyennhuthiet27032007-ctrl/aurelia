@@ -615,4 +615,7 @@ rộng sang các parser mới: compact block, inventory, blocktx request/respons
 SMT deserialize + proof deserialize, snapshot manifest parse — standalone
 driver chạy 200.000 vòng không crash trên dữ liệu ngẫu nhiên.
 
-Unit sau F57: **3475 checks PASS**. Linux CI: xem run mới nhất của commit F57.
+Unit sau F57: **3475 checks PASS**. Linux CI đợt F57: **run 48619262441 +
+48620450521 đều SUCCESS cả hai job** (release/fuzz-tsan gồm ASan/UBSan +
+libFuzzer đã mở rộng parser + TSan) — run mới nhất:
+https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48620550497
