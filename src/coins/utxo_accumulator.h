@@ -29,6 +29,7 @@
 #include "coins/coins.h"
 #include "crypto/hash.h"
 #include "primitives/outpoint.h"
+#include "util/serialize.h"
 
 namespace aurelia {
 
@@ -67,6 +68,27 @@ public:
     // from the live set alone (documented prototype limitation).
     void rebuild(const CoinsView& utxo);
 
+    // True iff the persisted UTXO leaf set equals the leaf-hash set of the
+    // given view (order-independent). The spent MMR cannot be checked this
+    // way from a live view and is not covered.
+    bool matches_utxo_set(const CoinsView& utxo) const;
+
+    // --- Persistence (F53, format v1) ---
+    // Layout: magic "AURMMR1\0" | u64 version=1 | u64 utxo_count |
+    // u64 spent_count | utxo leaves (64B each) | spent leaves (64B each) |
+    // utxo peaks (u32 count, then hash64+u32 level each) | spent peaks |
+    // sha3_256(everything before) 32B. Internal nodes are NOT stored: load
+    // replays leaves through append() and verifies recomputed peaks match
+    // the stored peaks, so any corruption is detected either by checksum
+    // or by peak mismatch.
+    Bytes serialize() const;
+    bool deserialize(const Bytes& data, std::string& err);
+    // Atomic-ish save: write <path>.tmp, rotate <path> -> <path>.bak, rename
+    // tmp -> <path>. Load tries <path> first, then <path>.bak; a leftover
+    // .tmp from a crash mid-write is ignored.
+    bool save_to_file(const std::string& path, std::string& err) const;
+    bool load_from_file(const std::string& path, std::string& err);
+
     // Per-height checkpoints for reorganization rollback.
     void checkpoint(uint64_t height);
     bool rollback_to_height(uint64_t height);
@@ -93,6 +115,9 @@ private:
         bool proof_for_leaf(uint32_t leaf_index, const Hash512& leaf_hash, Proof& out) const;
         void truncate(size_t leaf_count);
     };
+
+    static void write_peaks(Writer& w, const std::vector<Mmr::Peak>& peaks);
+    static bool read_peaks(Reader& r, std::vector<Mmr::Peak>& peaks, std::string& err);
 
     Mmr utxo_;
     Mmr spent_;

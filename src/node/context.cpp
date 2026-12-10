@@ -28,7 +28,13 @@ NodeContext::NodeContext(const ConsensusParams& params) : chain_(params) {}
 
 bool NodeContext::initialize(std::string& err) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    return chain_.initialize(err);
+    if (!chain_.initialize(err)) return false;
+    mmr_ = std::make_unique<UtxoAccumulator>();
+    mmr_->rebuild(chain_.utxo());
+    mmr_tip_ = chain_.tip_hash();
+    mmr_has_tip_ = true;
+    mmr_path_.clear();
+    return true;
 }
 
 bool NodeContext::initialize_with_storage(const std::string& path, std::string& err) {
@@ -127,6 +133,23 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
         // returns the intact prefix, which has been accepted above.
         err.clear();
     }
+    // Accumulator recovery (F53): adopt the persisted MMR only if its UTXO
+    // leaf set matches the replayed state exactly; otherwise rebuild from
+    // the live set (spent history then starts empty — documented limit).
+    mmr_ = std::make_unique<UtxoAccumulator>();
+    mmr_path_ = path + ".mmr";
+    {
+        UtxoAccumulator persisted;
+        std::string merr;
+        if (persisted.load_from_file(mmr_path_, merr) &&
+            persisted.matches_utxo_set(chain_.utxo())) {
+            *mmr_ = std::move(persisted);
+        } else {
+            mmr_->rebuild(chain_.utxo());
+        }
+    }
+    mmr_tip_ = chain_.tip_hash();
+    mmr_has_tip_ = true;
     return true;
 }
 
@@ -181,6 +204,8 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
 
 bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::string& err) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const Hash512 tip_before = chain_.tip_hash();
+    const uint32_t height_before = chain_.height();
     std::vector<std::pair<Block, std::vector<std::pair<OutPoint, Coin>>>> accepted;
     if (!accept_block(block, now, err, nullptr, &accepted)) return false;
     if (storage_.is_open()) {
@@ -224,6 +249,50 @@ bool NodeContext::accept_block_persist(const Block& block, uint64_t now, std::st
                 return false;
             }
         }
+    }
+    // Accumulator maintenance (informational): incremental appends only
+    // when the accepted blocks form a straight extension of the previous
+    // tip; any reorg/side-branch shape rebuilds from the live UTXO set.
+    if (mmr_) {
+        bool incremental = mmr_has_tip_ && tip_before == mmr_tip_ && !accepted.empty();
+        if (incremental) {
+            Hash512 expect_prev = tip_before;
+            uint32_t h = height_before;
+            for (const auto& [blk, blk_spent] : accepted) {
+                if (!(blk.header.previous_hash == expect_prev)) {
+                    incremental = false;
+                    break;
+                }
+                expect_prev = blk.header.hash();
+                ++h;
+            }
+            if (incremental && expect_prev != chain_.tip_hash()) incremental = false;
+        }
+        if (incremental) {
+            uint32_t h = height_before;
+            for (const auto& [blk, blk_spent] : accepted) {
+                ++h;
+                for (const auto& [op, coin] : blk_spent) {
+                    (void)coin;
+                    mmr_->append_spent(op);
+                }
+                for (const auto& tx : blk.transactions) {
+                    const Hash256 txid = tx.txid();
+                    for (size_t oi = 0; oi < tx.outputs.size(); ++oi) {
+                        Coin coin;
+                        coin.value = tx.outputs[oi].value;
+                        coin.locking_script = tx.outputs[oi].locking_script;
+                        coin.height = h;
+                        coin.coinbase = tx.is_coinbase();
+                        mmr_->append_utxo(OutPoint{txid, static_cast<uint32_t>(oi)}, coin);
+                    }
+                }
+            }
+        } else {
+            mmr_->rebuild(chain_.utxo());
+        }
+        mmr_tip_ = chain_.tip_hash();
+        mmr_has_tip_ = true;
     }
     if (storage_.is_open() && chain_.height() != 0 && chain_.height() % 1000 == 0) {
         std::string snap_err;
@@ -274,8 +343,37 @@ bool NodeContext::snapshot_tip(std::string& err) {
         err = "nothing to snapshot at genesis";
         return false;
     }
-    return storage_.store_utxo_snapshot(height - 1, chain_.tip().header, chain_.tip_chainwork(),
-                                         chain_.utxo(), err);
+    const bool ok = storage_.store_utxo_snapshot(height - 1, chain_.tip().header,
+                                                  chain_.tip_chainwork(), chain_.utxo(), err);
+    if (ok && mmr_ && !mmr_path_.empty()) {
+        std::string merr;
+        if (!mmr_->save_to_file(mmr_path_, merr)) {
+            std::fprintf(stderr, "warning: accumulator persist failed: %s\n", merr.c_str());
+        }
+    }
+    return ok;
+}
+
+Hash512 NodeContext::utxo_accumulator_root(bool spent) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!mmr_) return Hash512{};
+    return spent ? mmr_->spent_root() : mmr_->utxo_root();
+}
+
+size_t NodeContext::accumulator_utxo_count() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return mmr_ ? mmr_->utxo_count() : 0;
+}
+
+size_t NodeContext::accumulator_spent_count() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return mmr_ ? mmr_->spent_count() : 0;
+}
+
+bool NodeContext::accumulator_proof_for_utxo(const OutPoint& op, const Coin& coin,
+                                             UtxoAccumulator::Proof& out) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return mmr_ && mmr_->proof_for_utxo(op, coin, out);
 }
 
 bool NodeContext::prune_below_height(uint32_t height, std::string& err) {

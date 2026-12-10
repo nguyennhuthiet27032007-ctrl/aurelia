@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 
 namespace aurelia {
 
@@ -216,6 +218,185 @@ bool UtxoAccumulator::rollback_to_height(uint64_t height) {
     spent_.truncate(it->second.spent_leaves);
     checkpoints_.erase(std::next(it), checkpoints_.end());
     return true;
+}
+
+
+bool UtxoAccumulator::matches_utxo_set(const CoinsView& utxo) const {
+    if (utxo_.leaves.size() != utxo.size()) return false;
+    std::vector<Hash512> expected;
+    expected.reserve(utxo.size());
+    for (const auto& [op, coin] : utxo.coins()) expected.push_back(utxo_leaf_hash(op, coin));
+    std::vector<Hash512> actual = utxo_.leaves;
+    std::sort(expected.begin(), expected.end());
+    std::sort(actual.begin(), actual.end());
+    return expected == actual;
+}
+
+void UtxoAccumulator::write_peaks(Writer& w, const std::vector<Mmr::Peak>& peaks) {
+    w.u32(static_cast<uint32_t>(peaks.size()));
+    for (const auto& p : peaks) {
+        w.bytes(p.hash);
+        w.u32(p.level);
+    }
+}
+
+bool UtxoAccumulator::read_peaks(Reader& r, std::vector<Mmr::Peak>& peaks, std::string& err) {
+    const uint32_t count = r.u32();
+    if (count > 100000) {
+        err = "accumulator peak count unreasonable";
+        return false;
+    }
+    peaks.clear();
+    for (uint32_t i = 0; i < count; ++i) {
+        Mmr::Peak p;
+        if (!r.bytes_into(p.hash)) {
+            err = "truncated accumulator peaks";
+            return false;
+        }
+        p.level = r.u32();
+        peaks.push_back(p);
+    }
+    return true;
+}
+
+Bytes UtxoAccumulator::serialize() const {
+    Writer w;
+    w.bytes("AURMMR1", 7);
+    w.u8(0);
+    w.u64(1);
+    w.u64(static_cast<uint64_t>(utxo_.leaves.size()));
+    w.u64(static_cast<uint64_t>(spent_.leaves.size()));
+    for (const auto& h : utxo_.leaves) w.bytes(h);
+    for (const auto& h : spent_.leaves) w.bytes(h);
+    write_peaks(w, utxo_.peaks);
+    write_peaks(w, spent_.peaks);
+    Bytes body = w.take();
+    const Hash256 sum = sha3_256(body);
+    body.insert(body.end(), sum.begin(), sum.end());
+    return body;
+}
+
+bool UtxoAccumulator::deserialize(const Bytes& data, std::string& err) {
+    if (data.size() < 8 + 8 + 8 + 8 + 32) {
+        err = "accumulator data too short";
+        return false;
+    }
+    const auto magic_ok = std::equal(data.begin(), data.begin() + 7, "AURMMR1") && data[7] == 0;
+    if (!magic_ok) {
+        err = "accumulator bad magic";
+        return false;
+    }
+    Bytes body(data.begin(), data.end() - 32);
+    const Hash256 expect = sha3_256(body);
+    if (!std::equal(expect.begin(), expect.end(), data.end() - 32)) {
+        err = "accumulator checksum mismatch (corrupt data)";
+        return false;
+    }
+    Reader r(body);
+    try {
+        (void)r.bytes(8);
+        if (r.u64() != 1) {
+            err = "unsupported accumulator format version";
+            return false;
+        }
+        const uint64_t utxo_count = r.u64();
+        const uint64_t spent_count = r.u64();
+        constexpr uint64_t kMaxLeaves = 100000000ULL;
+        if (utxo_count > kMaxLeaves || spent_count > kMaxLeaves) {
+            err = "accumulator leaf count unreasonable";
+            return false;
+        }
+        if (r.remaining() < (utxo_count + spent_count) * 64) {
+            err = "truncated accumulator leaves";
+            return false;
+        }
+        Mmr new_utxo, new_spent;
+        for (uint64_t i = 0; i < utxo_count; ++i) {
+            Hash512 h;
+            if (!r.bytes_into(h)) { err = "truncated utxo leaves"; return false; }
+            new_utxo.append(h);
+        }
+        for (uint64_t i = 0; i < spent_count; ++i) {
+            Hash512 h;
+            if (!r.bytes_into(h)) { err = "truncated spent leaves"; return false; }
+            new_spent.append(h);
+        }
+        std::vector<Mmr::Peak> stored_utxo_peaks, stored_spent_peaks;
+        if (!read_peaks(r, stored_utxo_peaks, err)) return false;
+        if (!read_peaks(r, stored_spent_peaks, err)) return false;
+        if (!r.empty()) {
+            err = "trailing bytes in accumulator data";
+            return false;
+        }
+        auto peaks_equal = [](const std::vector<Mmr::Peak>& a, const std::vector<Mmr::Peak>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].hash != b[i].hash || a[i].level != b[i].level) return false;
+            }
+            return true;
+        };
+        if (!peaks_equal(new_utxo.peaks, stored_utxo_peaks) ||
+            !peaks_equal(new_spent.peaks, stored_spent_peaks)) {
+            err = "accumulator peaks mismatch after replay (corrupt data)";
+            return false;
+        }
+        utxo_ = std::move(new_utxo);
+        spent_ = std::move(new_spent);
+        checkpoints_.clear();
+        return true;
+    } catch (const SerializeError&) {
+        err = "malformed accumulator data";
+        return false;
+    }
+}
+
+bool UtxoAccumulator::save_to_file(const std::string& path, std::string& err) const {
+    const std::string tmp = path + ".tmp";
+    const std::string bak = path + ".bak";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            err = "cannot open accumulator tmp file";
+            return false;
+        }
+        const Bytes data = serialize();
+        out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        out.flush();
+        if (!out) {
+            err = "accumulator tmp write failed";
+            return false;
+        }
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec)) {
+        std::filesystem::remove(bak, ec);
+        ec.clear();
+        std::filesystem::rename(path, bak, ec);
+        if (ec) {
+            err = "cannot rotate accumulator file: " + ec.message();
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        err = "cannot install accumulator file: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+bool UtxoAccumulator::load_from_file(const std::string& path, std::string& err) {
+    auto try_load = [&](const std::string& p) {
+        std::ifstream in(p, std::ios::binary);
+        if (!in) return false;
+        Bytes data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        return deserialize(data, err);
+    };
+    if (try_load(path)) return true;
+    const std::string first_err = err;
+    if (try_load(path + ".bak")) return true;
+    err = first_err + " (and .bak fallback failed: " + err + ")";
+    return false;
 }
 
 } // namespace aurelia

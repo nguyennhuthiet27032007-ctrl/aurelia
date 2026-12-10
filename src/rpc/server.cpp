@@ -263,6 +263,19 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
     if (path == "/mempool") {
         return {200, "{\"count\":" + std::to_string(node.mempool().size()) + "}"};
     }
+    if (path == "/mmrroot") {
+        // Informational MMR roots (F53). Explicitly NOT a consensus input:
+        // validation never consults these values.
+        std::ostringstream os;
+        os << "{\"network\":\"" << params.network_name << "\",\"chain_id\":" << params.chain_id
+           << ",\"genesis\":\"" << hex_encode(genesis_hash_for(params))
+           << "\",\"utxo_root\":\"" << hex_encode(node.utxo_accumulator_root(false))
+           << "\",\"spent_root\":\"" << hex_encode(node.utxo_accumulator_root(true))
+           << "\",\"utxo_count\":" << node.accumulator_utxo_count()
+           << ",\"spent_count\":" << node.accumulator_spent_count()
+           << ",\"mode\":\"informational-not-consensus\"}";
+        return {200, os.str()};
+    }
     if (path == "/stats") {
         const ChainStats s = compute_chain_stats(node);
         std::ostringstream os;

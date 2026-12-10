@@ -1,9 +1,11 @@
 #pragma once
 
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 
+#include "coins/utxo_accumulator.h"
 #include "kernel/chainstate.h"
 #include "mempool/txmempool.h"
 #include "node/blockstorage.h"
@@ -27,6 +29,15 @@ public:
                       std::vector<std::pair<OutPoint, Coin>>* spent_out = nullptr,
                       std::vector<std::pair<Block, std::vector<std::pair<OutPoint, Coin>>>>* accepted_out = nullptr);
     bool accept_block_persist(const Block& block, uint64_t now, std::string& err);
+    // Informational MMR accumulator over the live UTXO/spent sets (F53).
+    // NOT part of consensus: roots/proofs are diagnostics and a future
+    // snapshot-commitment input, never a validation source.
+    Hash512 utxo_accumulator_root(bool spent) const;
+    size_t accumulator_utxo_count() const;
+    size_t accumulator_spent_count() const;
+    bool accumulator_proof_for_utxo(const OutPoint& op, const Coin& coin,
+                                     UtxoAccumulator::Proof& out) const;
+
     // Persists a UTXO snapshot of the current tip (see BlockStorage).
     bool snapshot_tip(std::string& err);
     // Deletes stored block bodies below `height`. Refuses to prune above the
@@ -65,6 +76,11 @@ private:
     // entries are retried whenever an accept succeeds and re-fetched by
     // sync after a restart).
     std::deque<Block> orphans_;
+    // MMR accumulator maintenance (informational only, see accessors above).
+    std::unique_ptr<UtxoAccumulator> mmr_;
+    Hash512 mmr_tip_{};
+    bool mmr_has_tip_ = false;
+    std::string mmr_path_; // <storage>.mmr when storage-backed
 };
 
 // Deterministic SHA3-256 digest (hex) over the canonicalized UTXO set:
