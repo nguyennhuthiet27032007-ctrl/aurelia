@@ -46,7 +46,10 @@ struct ConsensusParams {
 
 const ConsensusParams& mainnet_params();
 const ConsensusParams& regtest_params();
-const ConsensusParams& select_params(uint32_t chain_id);
+// Returns the parameter set for a known chain_id, or nullptr for an unknown
+// one. Unknown chain IDs must be rejected by callers — never silently mapped
+// to another network's parameters (in particular not to mainnet).
+const ConsensusParams* select_params(uint32_t chain_id);
 
 Target target_from_hex(const std::string& hex);
 std::string target_to_hex(const Target& target);

@@ -186,7 +186,14 @@ static int cmd_stats(const std::string& storage_path) {
 }
 
 static int cmd_info(uint32_t chain_id) {
-    const ConsensusParams& params = select_params(chain_id);
+    const ConsensusParams* selected = select_params(chain_id);
+    if (!selected) {
+        std::cerr << "unknown chain_id " << chain_id << " (valid: "
+                  << mainnet_params().chain_id << "=mainnet params, "
+                  << regtest_params().chain_id << "=regtest)\n";
+        return 1;
+    }
+    const ConsensusParams& params = *selected;
     ChainState chain(params);
     std::string err;
     if (!chain.initialize(err)) {
@@ -204,7 +211,14 @@ static int cmd_info(uint32_t chain_id) {
 }
 
 static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
-    const ConsensusParams& params = select_params(chain_id);
+    const ConsensusParams* selected = select_params(chain_id);
+    if (!selected) {
+        std::cerr << "unknown chain_id " << chain_id << " (valid: "
+                  << mainnet_params().chain_id << "=mainnet params, "
+                  << regtest_params().chain_id << "=regtest)\n";
+        return 1;
+    }
+    const ConsensusParams& params = *selected;
     NodeContext node(params);
     std::string err;
     if (!node.initialize(err)) {

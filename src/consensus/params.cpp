@@ -43,8 +43,10 @@ static const ConsensusParams kRegtest = make_regtest();
 const ConsensusParams& mainnet_params() { return kMainnet; }
 const ConsensusParams& regtest_params() { return kRegtest; }
 
-const ConsensusParams& select_params(uint32_t chain_id) {
-    return chain_id == regtest_params().chain_id ? regtest_params() : mainnet_params();
+const ConsensusParams* select_params(uint32_t chain_id) {
+    if (chain_id == mainnet_params().chain_id) return &mainnet_params();
+    if (chain_id == regtest_params().chain_id) return &regtest_params();
+    return nullptr;
 }
 
 Target target_from_hex(const std::string& hex) {

@@ -268,6 +268,13 @@ static void test_pow_target() {
     CHECK(target_is_zero(zero));
     CHECK(clamp_target(mainnet_params(), BigUInt(1)) == mainnet_params().min_target);
     CHECK(clamp_target(mainnet_params(), target_to_biguint(max_target())) == mainnet_params().pow_limit);
+    // Chain-id selection is strict: known ids resolve, everything else is
+    // rejected (nullptr) instead of falling through to mainnet parameters.
+    CHECK(select_params(mainnet_params().chain_id) == &mainnet_params());
+    CHECK(select_params(regtest_params().chain_id) == &regtest_params());
+    CHECK(select_params(0) == nullptr);
+    CHECK(select_params(3) == nullptr);
+    CHECK(select_params(9999) == nullptr);
 }
 
 static void test_chain_mine() {
