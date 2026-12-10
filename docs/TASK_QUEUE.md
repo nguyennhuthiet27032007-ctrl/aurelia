@@ -248,3 +248,10 @@
 - T-71 Hạ tầng Public Testnet: **EXTERNAL** — seed nodes 24/7 bởi nhiều
   operator độc lập, faucet, explorer/monitoring công khai, ký release GPG;
   cần quyết định nguồn lực của owner.
+
+- T-72 `select_params()` rơi về mainnet với chain_id lạ (F49): **DONE** — trả
+  `nullptr` cho chain_id không hợp lệ, CLI `info`/`demo` từ chối exit 1;
+  +5 unit checks, tổng **2050 PASS**; genesis và tham số 1/2 không đổi.
+  Magic riêng theo mạng, tiền tố địa chỉ riêng, IPv6 và lựa chọn mạng khi
+  vận hành: **MISSING theo thiết kế ở `docs/TESTNET_READINESS.md` mục 4**,
+  chờ owner phê duyệt giá trị rồi mới triển khai.

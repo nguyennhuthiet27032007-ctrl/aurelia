@@ -118,3 +118,42 @@ Việc phải làm trước khi mở Public Testnet (owner phê duyệt từng m
 - [ ] Seed infrastructure + faucet + monitoring tối thiểu vận hành (EXTERNAL).
 - [ ] Independent audit (T-20) — bắt buộc trước mainnet; có thể chạy song song với testnet công khai nếu owner chấp nhận rủi ro test coin vô giá trị.
 - [ ] Quy trình ký release (GPG) cấu hình xong (EXTERNAL).
+
+
+## 4. Cập nhật F49: sửa trực tiếp `select_params()` + touchpoint cho các hạng mục còn thiếu
+
+**DONE — chain_id không hợp lệ bị từ chối, không còn rơi về mainnet.** Trước F49,
+`select_params()` trả tham số mainnet cho mọi chain_id khác regtest (kể cả
+chain_id testnet tương lai hay số rác từ CLI). Đã sửa: hàm trả
+`const ConsensusParams*`, `nullptr` với chain_id lạ; hai caller CLI
+(`cmd_info`, `cmd_demo` trong `src/main.cpp`) báo lỗi và thoát 1. Regression:
+5 unit check mới (id hợp lệ resolve đúng đối tượng, 0/3/9999 đều `nullptr`) —
+tổng **2050 checks / 0 failures**; kiểm chứng CLI thật: `info 3` và `info 9999`
+bị từ chối exit 1, `info 1`/`info 2` không đổi (genesis không bị đụng).
+
+**MISSING (thiết kế đã chốt touchpoint, chờ owner chọn giá trị) — magic riêng từng mạng:**
+một hằng số `kNetMagic = 0x31525541` trong `src/net/protocol.h`, dùng ở tầng
+framing của `src/net/protocol.cpp`. Việc cần làm khi có tham số testnet:
+tham số hóa magic theo `ConsensusParams` (truyền magic vào encode/decode),
+thêm magic testnet riêng, và test cắt ngang hai mạng khác magic không giải mã được.
+
+**MISSING (thiết kế, chờ owner chọn tiền tố) — tiền tố địa chỉ riêng:**
+`"aur1"` hardcode trong `src/wallet/wallet.cpp` (`encode_address`/`decode_address`,
+không nhận tham số mạng). Cần: truyền mạng/prefix vào API ví, prefix testnet
+riêng, từ chối địa chỉ thuộc mạng khác ở tầng decode (phòng nhầm tiền testnet/mainnet).
+
+**PARTIAL — phân tách cấu hình mạng khi vận hành:** `NodeContext` đã nhận
+`ConsensusParams` tiêm từ ngoài (điểm tốt), nhưng các lệnh vận hành trong
+`src/main.cpp` (`serve`, `push`, `sync`, miner...) đang hardcode
+`regtest_params()`. Cần lựa chọn mạng qua CLI/env *sau khi* bộ tham số testnet
+được phê duyệt; không thêm lựa chọn mainnet cho binary vận hành trước khi có audit.
+
+**MISSING — IPv6:** tầng socket trong `src/net/net.cpp` chỉ dùng `AF_INET`
+(`sockaddr_in`, `inet_ntop(AF_INET...)`), định dạng seed `host:port` không chứa
+được literal IPv6. Thiết kế: chuyển sang `sockaddr_storage`, dual-stack listener,
+parse endpoint hỗ trợ `[ipv6]:port`. Operator IPv6-only hiện không kết nối được.
+
+**PARTIAL — seed/bootstrap:** đã có `AURELIA_SEED_PEERS` + peer book persist sau
+sync thành công + gossip v3 học thêm peer. Còn thiếu: DNS seed, seed mặc định
+cứng trong binary, và mô hình tin cậy cho lần đầu kết nối seed công khai
+(tofu lần đầu vẫn là bề mặt tấn công bootstrap đã biết).
