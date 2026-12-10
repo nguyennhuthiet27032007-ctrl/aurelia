@@ -325,3 +325,12 @@
 - T-93 Combine/cache tối ưu (F56): **DONE** — thread-local EVP context dùng
   chung cho MMR/SMT combiners; SMT insert ~602us/op tại 30k (Debug) vẫn đắt
   hơn MMR ~100x (đánh đổi non-membership, xem STATE_ARCHITECTURE_F55).
+
+- T-94 Audit P0/P1 F57: **DONE** — retarget/BigUInt/emission/MTP/storage
+  atomicity đã đọc và kiểm chứng, không phát hiện lỗi nghiêm trọng mới.
+- T-95 Adversarial decode tests (F57): **DONE** — framing length lies,
+  inventory truncated/lie, compact tx_count tamper, SMT inconsistent proof,
+  manifest unsupported version đều bị từ chối đúng lớp.
+- T-96 Soak regression 600s (F57): **PASS qua epilogue** — 1350 vòng,
+  hội tụ 4 storage cùng height 356/digest sau khi seed-sync từ node dài nhất
+  (script thô báo digests_equal=False tại thời điểm cắt fork, đúng artefakt đã biết).

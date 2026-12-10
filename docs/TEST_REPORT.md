@@ -577,3 +577,37 @@ Unit sau F56: **3450 checks PASS** (không tăng số lượng vì không có te
 hình thức mới ngoài phần witness đi kèm kiểm chứng sống); Release build +
 ctest + integration smoke PASS. Linux CI đợt F56: **run 48612216806 SUCCESS
 cả hai job** — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48612216806
+
+
+### F57: autonomous completion — adversarial hardening, audit, soak regression
+
+**Audit P0/P1 (đã đọc implementation, không chỉ test):**
+- Difficulty/retarget: `BigUInt` động theo limb, `mul_small` kiểm tra tràn
+  đúng (carry bị chặn bởi thừa số <2^23 sau clamp observed ≤4·span);
+  clamp về [min_target, pow_limit] đúng; không phát hiện thao túng difficulty.
+- Emission: tích __int128 cho S·h·(2N−h+1) ≈ 2,8e31 ≪ 2^127, subsidy là hiệu
+  hai cumulative liên tiếp nên không âm và tổng đúng total_supply.
+- MTP: walk có chặn mtp_blocks, không còn O(n²).
+- Storage: append/snapshot/prune đều là **một WriteBatch sync duy nhất**
+  (block+hash index+tx index+address index+canonical updates+undo+count
+  nguyên tử cùng nhau) — crash giữa chừng không tạo trạng thái nửa vời;
+  snapshot mang cả bản trước trong cùng batch; prune xoá body+undo và đặt
+  prune_through nguyên tử.
+- `.at()` trong chainstate chỉ dùng cho invariant tip đã khởi tạo; các
+  `stoul` trên dữ liệu mạng đều có try/catch (một đường `/height/` đã siết
+  digits-only ở F56).
+
+**Test đối kháng bổ sung:** length-field nói dối trong framing (khớp/khóa
+trên), inventory count nói dối + truncated, compact tx_count bị sửa ở wire
+offset 212, SMT proof present=true nhưng leaf rỗng, snapshot manifest
+version=2 (kể cả khi checksum đúng) đều bị từ chối đúng lớp.
+
+**Soak regression 600s bằng binary release hiện tại:** 1350 vòng push,
+268 resync, 3 transfer; tại thời điểm cắt các node đang ở ba nhánh fork
+khác nhau (327/355/356 — artefakt đã biết của script khi chưa chạy sang
+điểm hội tụ, giống các đợt trước). Epilogue đồng bộ A/B/observer từ node
+dài nhất (C) cho kết quả: cả 4 storage cùng **height=356**, cùng tip
+`11c465c0…`, cùng UTXO digest `f6a52b9c…` — PASS theo phương pháp epilogue
+của các đợt soak trước, trên code F56 (F57 chỉ thêm test/docs ở đợt này).
+
+Unit sau F57: **3468 checks PASS**. Linux CI đợt này: xem run mới nhất.

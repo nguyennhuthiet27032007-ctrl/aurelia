@@ -790,6 +790,24 @@ static void test_net_protocol() {
     bad[0] ^= 0xff;
     CHECK(!decode_message(bad, out, err));
 
+    // Length-field lies (F57 adversarial): header claims a payload length
+    // that does not match the actual bytes, or exceeds the hard cap.
+    {
+        Bytes good = encode_message(NetMessageType::kPing, payload);
+        Bytes liar = good;
+        liar[10] = static_cast<uint8_t>(liar[10] + 5);
+        CHECK(!decode_message(liar, out, err));
+        Bytes huge = good;
+        const uint32_t over = kMaxNetPayload + 1;
+        huge[10] = static_cast<uint8_t>(over & 0xff);
+        huge[11] = static_cast<uint8_t>((over >> 8) & 0xff);
+        huge[12] = static_cast<uint8_t>((over >> 16) & 0xff);
+        huge[13] = static_cast<uint8_t>((over >> 24) & 0xff);
+        CHECK(!decode_message(huge, out, err));
+        Bytes truncated(good.begin(), good.begin() + 10);
+        CHECK(!decode_message(truncated, out, err));
+    }
+
     // Per-network framing magic (F50): a message framed for one network must
     // not decode under another network's magic, and must round-trip under
     // its own.
@@ -892,6 +910,25 @@ static void test_net_protocol() {
         CHECK(resp_txs[0].txid() == cblock.transactions[2].txid());
         CHECK(resp_txs[1].txid() == cblock.transactions[4].txid());
         CHECK(!decode_blocktx_response(Bytes(resp.begin(), resp.end() - 3), resp_txs, cerr));
+        // Compact header tx_count tampering is rejected at decode.
+        {
+            Bytes tampered = encode_compact_block_payload(cb);
+            tampered[212] ^= 0x01; // tx_count first byte (header wire offset 212)
+            CompactBlock tmp_cb;
+            CHECK(!decode_compact_block_payload(tampered, tmp_cb, cerr));
+        }
+        // Inventory with a lying count / truncated body is rejected.
+        {
+            const Bytes inv = encode_inventory({cblock.transactions[1].txid(),
+                                                cblock.transactions[2].txid()});
+            std::vector<Hash256> ids;
+            CHECK(decode_inventory(inv, ids, cerr));
+            CHECK(ids.size() == 2);
+            CHECK(!decode_inventory(Bytes(inv.begin(), inv.end() - 10), ids, cerr));
+            Bytes lie = inv;
+            lie[0] = 7;
+            CHECK(!decode_inventory(lie, ids, cerr));
+        }
     }
 }
 
@@ -1375,6 +1412,13 @@ static void test_snapshot_manifest() {
         CHECK(m.smt_root == node.smt_root());
         CHECK(m.mmr_utxo_root == node.utxo_accumulator_root(false));
         CHECK(node.verify_snapshot_manifest(m, err));
+        {   // Unsupported manifest version is rejected even with a valid checksum.
+            SnapshotManifest v2 = m;
+            v2.version = 2;
+            SnapshotManifest parsed;
+            CHECK(!parse_snapshot_manifest(serialize_snapshot_manifest(v2), parsed, err));
+            CHECK(err.find("version") != std::string::npos);
+        }
         // SMT proof for a live coin verifies against the manifest root.
         SparseMerkleTree::Proof proof;
         CHECK(node.smt_proof_for_outpoint(first_coinbase, proof));
@@ -1503,6 +1547,10 @@ static void test_sparse_merkle() {
             CHECK(!SparseMerkleTree::verify(root, forged));
             forged = proof;
             forged.siblings[200][0] ^= 0xff;
+            CHECK(!SparseMerkleTree::verify(root, forged));
+            // present=true with the empty leaf value is inconsistent.
+            forged = proof;
+            forged.leaf_value = SparseMerkleTree::empty_hash(SparseMerkleTree::kDepth);
             CHECK(!SparseMerkleTree::verify(root, forged));
             // Wire format: compressed proof round-trips and stays small.
             const Bytes wire = smt.serialize_proof(proof);
