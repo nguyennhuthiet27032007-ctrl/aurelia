@@ -2,7 +2,9 @@
 #include <cstdio>
 #include <vector>
 
+#include "coins/sparse_merkle.h"
 #include "net/protocol.h"
+#include "node/snapshot_manifest.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
 
@@ -29,6 +31,21 @@ static void exercise(const Bytes& bytes) {
     (void)decode_message(bytes, msg, err);
     HelloPayload hello;
     (void)decode_hello(bytes, hello);
+    CompactBlock cb;
+    (void)decode_compact_block_payload(bytes, cb, err);
+    std::vector<Hash256> ids;
+    (void)decode_inventory(bytes, ids, err);
+    std::vector<Transaction> txs;
+    (void)decode_blocktx_response(bytes, txs, err);
+    uint64_t req_height = 0;
+    std::vector<uint32_t> req_indices;
+    (void)decode_blocktx_request(bytes, req_height, req_indices, err);
+    SparseMerkleTree smt;
+    (void)smt.deserialize(bytes, err);
+    SparseMerkleTree::Proof proof;
+    (void)smt.deserialize_proof(bytes, proof, err);
+    SnapshotManifest manifest;
+    (void)parse_snapshot_manifest(bytes, manifest, err);
 }
 
 int main() {

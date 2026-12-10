@@ -610,4 +610,4 @@ dài nhất (C) cho kết quả: cả 4 storage cùng **height=356**, cùng tip
 `11c465c0…`, cùng UTXO digest `f6a52b9c…` — PASS theo phương pháp epilogue
 của các đợt soak trước, trên code F56 (F57 chỉ thêm test/docs ở đợt này).
 
-Unit sau F57: **3468 checks PASS**. Linux CI đợt này: xem run mới nhất.
+Unit sau F57: **3475 checks PASS**. Linux CI đợt này: xem run mới nhất.

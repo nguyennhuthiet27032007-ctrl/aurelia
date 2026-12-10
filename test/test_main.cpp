@@ -1458,6 +1458,22 @@ static void test_snapshot_manifest() {
         CHECK(node.verify_snapshot_manifest(m, err));
         CHECK(node.smt_root() == m.smt_root); // persisted SMT adopted after restart
     }
+    {   // Corrupt the persisted SMT: restart must rebuild it from the live
+        // UTXO set and land on exactly the manifest root (no silent trust).
+        const std::string smt_file = std::string(path) + ".smt";
+        std::fstream f(smt_file, std::ios::binary | std::ios::in | std::ios::out);
+        CHECK(f.good());
+        f.seekp(30);
+        const char x = static_cast<char>(0xff);
+        f.write(&x, 1);
+        f.close();
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        SnapshotManifest m;
+        CHECK(read_snapshot_manifest_file(mpath, m, err));
+        CHECK(node.smt_root() == m.smt_root);
+        CHECK(node.verify_snapshot_manifest(m, err));
+    }
     cleanup();
 }
 
@@ -1705,6 +1721,11 @@ static void test_accumulator_persistence() {
         CHECK(loaded.utxo_root() == acc.utxo_root());
     }
     CHECK(acc.save_to_file(file, err)); // rotates previous file to .bak
+    {   // Unwritable target (parent is a regular file) fails cleanly.
+        UtxoAccumulator unwritable;
+        CHECK(!unwritable.save_to_file(file + "/sub.bin", err));
+        CHECK(!err.empty());
+    }
     {
         std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
         f.seekp(20);
