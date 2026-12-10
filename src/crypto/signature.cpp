@@ -149,6 +149,16 @@ bool signature_verify_uncached(SignatureAlgorithm alg, const Bytes& public_key,
 
 bool signature_verify(SignatureAlgorithm alg, const Bytes& public_key, const Bytes& message,
                       const Bytes& signature) {
+    // Hardening (F53): only cache well-formed sizes. An oversized/undersized
+    // key or signature is rejected by the uncached path anyway; skipping the
+    // cache here avoids hashing attacker-sized buffers (e.g. multi-MB fake
+    // SLH-DSA signatures) just to key a cache entry that can never verify.
+    const size_t expect_pk = signature_public_key_size(alg);
+    const size_t expect_sig = signature_size(alg);
+    if (expect_pk == 0 || expect_sig == 0 || public_key.size() != expect_pk ||
+        signature.size() != expect_sig) {
+        return signature_verify_uncached(alg, public_key, message, signature);
+    }
     std::string key = sig_verify_cache_key(alg, public_key, message, signature);
     auto& cache = sig_verify_cache();
     {
