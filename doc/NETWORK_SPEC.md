@@ -152,3 +152,18 @@ Listener sockets are dual-stack (IPv6 socket with V6ONLY off, IPv4
 fallback); endpoint strings for IPv6 hosts use `[host]:port`. Full
 architecture and the proposed testnet values: `docs/NETWORK_SEPARATION.md`,
 `docs/PUBLIC_TESTNET_PARAMETERS.md`.
+
+
+## Compact block relay (F53)
+
+Peers negotiating hello version >= 6 can fetch blocks compactly during
+header sync: the server replies with the header, the full coinbase and
+8-byte short ids (SHA3-512 of txid, domain-separated) for the remaining
+transactions; the receiver reconstructs from its mempool and requests only
+the missing indices (`kGetBlockTx`/`kBlockTx`). Any failure falls back to
+one full-block fetch. Reconstructed blocks are checked against the
+already-validated header hash and then go through the unchanged full
+validation — compact form is transport only, never trust. Ambiguous short
+ids (duplicated in the block or colliding in the receiver's mempool) are
+treated as missing and resolved by index. Pre-v6 peers always receive
+full blocks.

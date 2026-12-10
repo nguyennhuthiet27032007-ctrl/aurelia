@@ -131,6 +131,28 @@ static void test_merkle() {
     CHECK(merkle_root(ids2) != merkle_root(ids));
     std::vector<Hash256> dup = {ids[0], ids[1], ids[2], ids[2]};
     CHECK(merkle_root(dup) == root);
+    // F53 single-pass checked root must agree with the (mutated, root) pair
+    // on arbitrary lists, including mutated ones (CVE-2012-2459 shapes).
+    for (size_t n = 1; n <= 9; ++n) {
+        std::vector<Hash256> list(n);
+        for (size_t i = 0; i < n; ++i) list[i].fill(static_cast<uint8_t>(i * 7 + 1));
+        Hash512 checked_root{};
+        const bool ok = merkle_root_checked(list, checked_root);
+        CHECK(ok == !merkle_is_mutated(list));
+        if (ok) CHECK(checked_root == merkle_root(list));
+        // Mutated twin: duplicate the last element.
+        std::vector<Hash256> mut = list;
+        mut.push_back(list.back());
+        Hash512 mroot{};
+        const bool mok = merkle_root_checked(mut, mroot);
+        CHECK(mok == !merkle_is_mutated(mut));
+        if (mok) CHECK(mroot == merkle_root(mut));
+    }
+    {
+        Hash512 checked_root{};
+        CHECK(merkle_root_checked({}, checked_root));
+        CHECK(checked_root == zero_hash512());
+    }
 }
 
 static void test_deep_reorg() {
@@ -531,7 +553,20 @@ static void test_signature_tamper() {
     CHECK(!tx.inputs[0].signature.empty());
     tx.inputs[0].signature[0] ^= 0x01;
     CHECK(!validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, verr));
+    // F53 cache hardening: oversized signature/key material bypasses the
+    // cache and is rejected by the exact-size checks in the verify path.
+    {
+        Bytes big_sig = tx.inputs[0].signature;
+        big_sig.insert(big_sig.end(), 4096, 0xaa);
+        CHECK(!signature_verify(tx.inputs[0].sig_algorithm, tx.inputs[0].public_key,
+                                Bytes{1, 2, 3}, big_sig));
+        Bytes big_pk = tx.inputs[0].public_key;
+        big_pk.insert(big_pk.end(), 128, 0xbb);
+        CHECK(!signature_verify(tx.inputs[0].sig_algorithm, big_pk, Bytes{1, 2, 3},
+                                tx.inputs[0].signature));
+    }
 }
+
 
 static void test_mempool_conflict() {
     ChainState chain(params());
@@ -766,6 +801,95 @@ static void test_net_protocol() {
         Bytes test_msg = encode_message(NetMessageType::kPing, payload, kTestnetMagicProposed);
         CHECK(decode_message(test_msg, rout, rerr, kTestnetMagicProposed));
         CHECK(!decode_message(test_msg, rout, rerr, kRegtestMagic));
+    }
+
+    // Compact blocks (F53): round-trip, reconstruction from a partial
+    // mempool, missing-index reporting, and ambiguity safety.
+    {
+        auto dummy_tx = [](uint8_t seed) {
+            Transaction tx;
+            tx.version = kTxVersion1;
+            tx.chain_id = regtest_params().chain_id;
+            TxInput in;
+            in.previous.txid.fill(seed);
+            in.previous.index = 0;
+            tx.inputs.push_back(in);
+            TxOutput out;
+            out.value = 1000 + seed;
+            out.locking_script = Bytes{0x51, 0xac};
+            tx.outputs.push_back(out);
+            return tx;
+        };
+        Block cblock;
+        cblock.header.version = kBlockVersion1;
+        cblock.header.previous_hash.fill(0x42);
+        cblock.header.timestamp = 5000;
+        cblock.header.target = regtest_params().pow_limit;
+        cblock.header.tx_count = 6;
+        cblock.transactions.push_back(dummy_tx(0xC0)); // coinbase position
+        for (uint8_t i = 1; i <= 5; ++i) cblock.transactions.push_back(dummy_tx(i));
+        CompactBlock cb;
+        CHECK(build_compact_block(cblock, cb));
+        CHECK(cb.short_ids.size() == 5);
+        CHECK(cb.short_ids[0] == compact_short_id(cblock.transactions[1].txid()));
+        const Bytes encoded = encode_compact_block_payload(cb);
+        CompactBlock decoded_cb;
+        std::string cerr;
+        CHECK(decode_compact_block_payload(encoded, decoded_cb, cerr));
+        CHECK(decoded_cb.header.hash() == cblock.header.hash());
+        CHECK(decoded_cb.coinbase.txid() == cblock.transactions[0].txid());
+        CHECK(decoded_cb.short_ids == cb.short_ids);
+        // Full reconstruction from available transactions.
+        std::vector<Transaction> available(cblock.transactions.begin() + 1,
+                                           cblock.transactions.end());
+        std::vector<std::optional<Transaction>> filled;
+        std::vector<uint32_t> missing;
+        CHECK(reconstruct_compact_block(decoded_cb, available, filled, missing));
+        CHECK(missing.empty());
+        Block assembled;
+        std::vector<Transaction> filled_txs;
+        for (auto& f : filled) filled_txs.push_back(*f);
+        CHECK(assemble_compact_block(decoded_cb, filled_txs, assembled));
+        CHECK(assembled.serialize() == cblock.serialize());
+        // Partial mempool: positions 2 and 4 missing -> reported by index.
+        std::vector<Transaction> partial = {cblock.transactions[1], cblock.transactions[3],
+                                            cblock.transactions[5]};
+        CHECK(reconstruct_compact_block(decoded_cb, partial, filled, missing));
+        CHECK((missing == std::vector<uint32_t>{2, 4}));
+        for (uint32_t idx : missing) filled[idx] = cblock.transactions[idx];
+        filled_txs.clear();
+        for (auto& f : filled) filled_txs.push_back(*f);
+        CHECK(assemble_compact_block(decoded_cb, filled_txs, assembled));
+        CHECK(assembled.serialize() == cblock.serialize());
+        // Tampered short id -> that position is requested by index instead.
+        CompactBlock tampered = decoded_cb;
+        tampered.short_ids[0][0] ^= 0xff;
+        CHECK(reconstruct_compact_block(tampered, available, filled, missing));
+        CHECK((missing == std::vector<uint32_t>{1}));
+        // Duplicated short id inside the compact block -> both positions
+        // missing (ambiguity is never guessed).
+        CompactBlock dup_cb = decoded_cb;
+        dup_cb.short_ids[1] = dup_cb.short_ids[0];
+        CHECK(reconstruct_compact_block(dup_cb, available, filled, missing));
+        CHECK((missing == std::vector<uint32_t>{1, 2}));
+        // Malformed payloads fail closed.
+        CHECK(!decode_compact_block_payload(Bytes(encoded.begin(), encoded.end() - 8),
+                                            decoded_cb, cerr));
+        CHECK(!decode_compact_block_payload(Bytes{1, 2, 3}, decoded_cb, cerr));
+        // BlockTx request/response round-trip + truncation rejection.
+        const Bytes req = encode_blocktx_request(77, {2, 4});
+        uint64_t req_height = 0;
+        std::vector<uint32_t> req_indices;
+        CHECK(decode_blocktx_request(req, req_height, req_indices, cerr));
+        CHECK(req_height == 77);
+        CHECK((req_indices == std::vector<uint32_t>{2, 4}));
+        const Bytes resp = encode_blocktx_response({cblock.transactions[2], cblock.transactions[4]});
+        std::vector<Transaction> resp_txs;
+        CHECK(decode_blocktx_response(resp, resp_txs, cerr));
+        CHECK(resp_txs.size() == 2);
+        CHECK(resp_txs[0].txid() == cblock.transactions[2].txid());
+        CHECK(resp_txs[1].txid() == cblock.transactions[4].txid());
+        CHECK(!decode_blocktx_response(Bytes(resp.begin(), resp.end() - 3), resp_txs, cerr));
     }
 }
 
@@ -1204,6 +1328,139 @@ static void test_utxo_accumulator() {
     CHECK(rebuilt.utxo_root() == incremental.utxo_root());
     CHECK(rebuilt.utxo_count() == 100);
     CHECK(rebuilt.spent_count() == 0);
+}
+
+static void test_accumulator_persistence() {
+    auto make_op = [](uint32_t i) {
+        OutPoint op;
+        op.txid.fill(static_cast<uint8_t>(i * 13 + 3));
+        op.txid[0] = static_cast<uint8_t>(i & 0xff);
+        op.index = i % 3;
+        return op;
+    };
+    auto make_coin = [](uint32_t i) {
+        Coin c;
+        c.value = 5000 + i * 777;
+        c.locking_script = Bytes{0x51, 0xac, static_cast<uint8_t>(i & 0xff)};
+        c.height = i;
+        c.coinbase = (i % 4 == 0);
+        return c;
+    };
+    UtxoAccumulator acc;
+    CoinsView view;
+    for (uint32_t i = 0; i < 50; ++i) {
+        acc.append_utxo(make_op(i), make_coin(i));
+        view.add(make_op(i), make_coin(i));
+    }
+    for (uint32_t i = 0; i < 10; ++i) acc.append_spent(make_op(i));
+    CHECK(acc.matches_utxo_set(view));
+    view.add(make_op(999), make_coin(999));
+    CHECK(!acc.matches_utxo_set(view));
+    view.spend(make_op(999));
+    // Serialize round-trip preserves roots and proofs.
+    const Bytes blob = acc.serialize();
+    UtxoAccumulator restored;
+    std::string err;
+    CHECK(restored.deserialize(blob, err));
+    CHECK(restored.utxo_root() == acc.utxo_root());
+    CHECK(restored.spent_root() == acc.spent_root());
+    CHECK(restored.utxo_count() == 50);
+    CHECK(restored.spent_count() == 10);
+    {
+        UtxoAccumulator::Proof proof;
+        CHECK(restored.proof_for_utxo(make_op(17), make_coin(17), proof));
+        CHECK(UtxoAccumulator::verify_membership(restored.utxo_root(), proof, false));
+    }
+    // Corruption is detected (checksum), truncation and bad magic rejected.
+    {
+        Bytes bad = blob;
+        bad[bad.size() / 2] ^= 0xff;
+        UtxoAccumulator tmp;
+        CHECK(!tmp.deserialize(bad, err));
+        Bytes trunc(blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(blob.size() - 10));
+        CHECK(!tmp.deserialize(trunc, err));
+        Bytes badmagic = blob;
+        badmagic[0] ^= 0xff;
+        CHECK(!tmp.deserialize(badmagic, err));
+    }
+    // File persistence: atomic rotation, .tmp ignored, .bak fallback.
+    const std::string file = "build/test_mmr_acc.bin";
+    for (const char* suffix : {"", ".tmp", ".bak"}) {
+        std::error_code ec;
+        std::filesystem::remove(file + suffix, ec);
+    }
+    CHECK(acc.save_to_file(file, err));
+    {
+        UtxoAccumulator loaded;
+        CHECK(loaded.load_from_file(file, err));
+        CHECK(loaded.utxo_root() == acc.utxo_root());
+    }
+    {
+        std::ofstream garbage(file + ".tmp", std::ios::binary);
+        garbage << "partial crash write";
+    }
+    {
+        UtxoAccumulator loaded;
+        CHECK(loaded.load_from_file(file, err)); // leftover .tmp ignored
+        CHECK(loaded.utxo_root() == acc.utxo_root());
+    }
+    CHECK(acc.save_to_file(file, err)); // rotates previous file to .bak
+    {
+        std::fstream f(file, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(20);
+        const char x = static_cast<char>(0xff);
+        f.write(&x, 1);
+    }
+    {
+        UtxoAccumulator loaded;
+        CHECK(loaded.load_from_file(file, err)); // corrupt main -> .bak fallback
+        CHECK(loaded.utxo_root() == acc.utxo_root());
+    }
+    for (const char* suffix : {"", ".tmp", ".bak"}) {
+        std::error_code ec;
+        std::filesystem::remove(file + suffix, ec);
+    }
+    // NodeContext integration: incremental maintenance + snapshot persist +
+    // restart adoption keeps the same root and counts.
+    const char* path = "build/test_mmr_node.aub";
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::remove(std::string(path) + ".mmr", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.tmp", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.bak", ec);
+        std::filesystem::remove(std::string(path) + ".peers", ec);
+    }
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    Hash512 root_before;
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        for (uint32_t h = 1; h <= 3; ++h) {
+            Block b;
+            CHECK(mine_block(params(), node.chain(), w->locking_script, {}, timestamp_for(node.chain(), h), 0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+        }
+        CHECK(node.accumulator_utxo_count() == 3);
+        root_before = node.utxo_accumulator_root(false);
+        CHECK(root_before != Hash512{});
+        CHECK(node.snapshot_tip(err));
+    }
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.accumulator_utxo_count() == 3);
+        CHECK(node.utxo_accumulator_root(false) == root_before);
+    }
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::remove(std::string(path) + ".mmr", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.tmp", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.bak", ec);
+        std::filesystem::remove(std::string(path) + ".peers", ec);
+    }
 }
 
 static void test_parallel_block_validation() {
@@ -1844,6 +2101,7 @@ int main() {
     test_consensus_edges();
     test_parallel_block_validation();
     test_utxo_accumulator();
+    test_accumulator_persistence();
     test_network_storage_stamp();
     test_storage();
     test_storage_corruption();

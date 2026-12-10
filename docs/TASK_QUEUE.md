@@ -284,3 +284,16 @@
   Việc production hoá (persist peaks/leaves, snapshot v3) chờ đặc tả riêng.
 - T-79 Compact block relay + fuzzing dài hạn: **PENDING** — ứng viên tiếp
   theo có giá trị nhất sau F52 (xem CORE_RESEARCH_F52 Phần V).
+
+- T-80 Compact block relay (F53): **DONE** — v6+, short-id 8B, thiếu tx xin
+  theo index, fallback full 1 lần, header-hash + validation đầy đủ trước
+  accept; sync sống PASS, unit protocol PASS.
+- T-81 Merkle một lượt + overlay phase A (F53): **DONE** — checked root
+  tương đương cặp hàm cũ (equivalence test), merkle ~2x, không còn chép
+  UTXO set trong phase A.
+- T-82 Cache hardening (F53): **DONE** — chốt chặn cỡ input trước khi cache,
+  đo co giãn đa luồng (~4.4x aggregate 8 luồng) nên giữ một khoá; bộ nhớ bounded ~1-2MB.
+- T-83 MMR persistence (F53): **DONE (prototype production-shaped)** —
+  format v1 có checksum + replay-verify peaks, lưu atomic tmp/bak,
+  NodeContext duy trì/rebuild đúng ngữ nghĩa, RPC /mmrroot; vẫn ngoài
+  consensus path theo thiết kế.

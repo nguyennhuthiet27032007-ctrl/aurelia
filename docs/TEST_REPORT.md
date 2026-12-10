@@ -378,3 +378,61 @@ fuzz-tsan 5m02s gồm ASan/UBSan + libFuzzer 120s + TSan trên code song song m�
 Unit test sau F52: **2422 checks / 0 failures** (từ 2093; tăng từ test
 equivalence song song hoá và accumulator). Nghiên cứu đối chiếu và phân
 loại ý tưởng: `docs/CORE_RESEARCH_F52.md`.
+
+
+### F53: compact block relay, validation pipeline, cache hardening, MMR persistence
+
+**Compact block relay (BIP152-style):** `sync_from_peer` thử một lần lấy block
+dạng compact với peer v6+ (header + coinbase đầy đủ + short-id 8B/tx =
+SHA3-512("AUR-CB-SHORTID-v1"‖txid)[0..8]); thiếu tx nào thì xin đúng các
+index đó qua `kGetBlockTx`; dựng lại block và kiểm tra header hash khớp
+header đã validate trong batch trước khi qua `accept_block_persist`
+(validation đầy đủ như cũ — compact chỉ là vận chuyển). Short-id trùng
+nhau (trong block hoặc trong mempool đích) được coi là thiếu và giải quyết
+bằng xin-theo-index, không đoán. Mọi thất bại của lượt compact đều rơi về
+một lần fetch full block duy nhất (retry có giới hạn). Server trả full block
+cho peer <v6. Hello version: 6 = compact, 7 = compact+gossip.
+Kiểm chứng sống: chain 121 khối có spend tx đồng bộ sang storage tươi,
+digest khớp tuyệt đối; client regtest→server testnet vẫn bị từ chối từ F50.
+
+**Validation pipeline:** (1) Merkle một lượt — `merkle_root_checked` tính
+leaf-hash một lần cho cả kiểm tra mutation lẫn root trong `validate_block`
+(trước đây txid tính 2 lần, leaf hash 2 lần); equivalence test với cặp hàm
+cũ trên nhiều danh sách gồm cả mẫu mutated. (2) Phase A của song song hoá
+(sig pre-verify F52) dùng read-through overlay thay vì chép toàn bộ UTXO
+set làm scratch — phase C vẫn giữ nguyên CoinsView/work như cũ.
+
+**Cache hardening (kết quả đo):** giữ một khoá duy nhất — đo co giãn verify
+song song distinct cho thấy throughput tổng 8 luồng vẫn tăng ~4.4× so với
+1 luồng warm (khoá chỉ giữ lúc tra map, việc verify nặng nằm ngoài khoá),
+nên sharding không có lợi đủ để thêm phức tạp. Bổ sung chốt chặn: input
+lệch cỡ kỳ vọng của thuật toán thì bỏ qua cache và đi thẳng đường verify
+từ chối theo cỡ (không hash dữ liệu quá cỡ của bên gửi để làm key).
+Giới hạn 8192 mục + xả toàn bộ khi đầy giữ bộ nhớ ~1–2MB kể cả khi bị spam
+chữ ký duy nhất; key có domain riêng theo thuật toán nên không lẫn chéo.
+
+**MMR persistence:** định dạng v1 (`AURMMR1`) gồm magic, version, đếm
+leaf, leaf hashes của hai MMR (UTXO + spent), peaks, và SHA3-256 checksum
+cuối; load replay toàn bộ leaf và đối chiếu peaks tính lại (phát hiện
+hỏng cả khi checksum đúng tình cờ). Lưu atomic qua `<path>.tmp` → xoay
+`<path>` thành `<path>.bak` → đổi tmp thành chính; load thử chính rồi
+`.bak`, bỏ qua `.tmp` sót lại sau crash. `NodeContext` duy trì accumulator
+ngoài consensus: khởi tạo từ persisted (chỉ nhận nếu tập leaf khớp UTXO
+hiện tại) hoặc rebuild; append tăng dần khi block nối tiếp tip, rebuild
+khi reorg/side-branch; lưu khi `snapshot_tip`. RPC `GET /mmrroot` công bố
+root/counts với nhãn `informational-not-consensus`. Test: roundtrip,
+checksum/truncate/magic hỏng, `.tmp` bị bỏ qua, `.bak` fallback, và
+NodeContext qua restart giữ nguyên root.
+
+**Benchmark (Windows, `.tmp/bench_f52.cpp`, cùng workload):**
+- Compact block 64 tx ML-DSA: full **344.195B** → compact **835B (0,24%)**
+  khi mempool đích đã có tx; reconstruct 200 lần 99ms. (Mempool lạnh thì
+  các tx thiếu được xin bổ sung theo index — tổng tải tiệm cận full block
+  cộng một round-trip, không tệ hơn ngoài chi phí đó.)
+- Merkle 1000 tx ×200: cặp hàm cũ 968ms → checked một lượt 490ms (**~2,0×**).
+- Cache/parallel như F52 (verify lặp ~5×, validate 64tx ~2.9× cặp gần nhất).
+- Accumulator append 100k: ~7–8µs/op; proof gen+verify ~68–73µs/proof tại n=100k.
+
+Unit **2516 checks PASS**; integration smoke PASS (`1b4dd567…`); compact sync
+sống PASS (digest khớp). Linux CI đợt này: xem trạng thái run mới nhất của
+commit F53 trên Actions (ghi bổ sung sau khi chạy).
