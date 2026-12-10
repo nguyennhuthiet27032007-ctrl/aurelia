@@ -119,6 +119,7 @@ static void print_usage(const char* argv0) {
               << "  " << argv0 << " sync <host> <port> [storage_path]\n"
               << "  " << argv0 << " headers <host> <port> [storage_path]\n"
               << "  " << argv0 << " rpc <port> [storage_path]\n"
+              << "  " << argv0 << " witness <host> <port> <txid_hex> <index>\n"
               << "  " << argv0 << " wallet new <path> [ed25519|mldsa]\n"
               << " wallet backup <path> <backup_path>\n"
               << " wallet restore <backup_path> <path>\n"
@@ -836,6 +837,32 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
                 } else {
                     (void)send_net_message(conn, NetMessageType::kTxNotFound, {}, err);
                 }
+            }
+        } else if (msg.type == NetMessageType::kWitnessReq) {
+            // SMT witness fetch (F56): payload is a 32-byte SMT key. Reply
+            // carries our current root + height + the serialized proof; the
+            // requester verifies locally (proof is never trusted as-is).
+            if (msg.payload.size() != 32) {
+                if ((peer_score -= 15) <= 0) {
+                    std::cerr << "peer score exhausted (malformed witness request)\n";
+                    { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                    ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                    break;
+                }
+                continue;
+            }
+            Hash256 key;
+            std::copy(msg.payload.begin(), msg.payload.end(), key.begin());
+            SparseMerkleTree::Proof proof;
+            if (node.smt_proof_for_key(key, proof)) {
+                Writer w;
+                w.bytes(node.smt_root());
+                w.u64(node.chain_height());
+                const Bytes proof_wire = SparseMerkleTree().serialize_proof(proof);
+                w.bytes(proof_wire);
+                (void)send_net_message(conn, NetMessageType::kWitness, w.take(), err);
+            } else {
+                (void)send_net_message(conn, NetMessageType::kTxNotFound, {}, err);
             }
         } else if (msg.type == NetMessageType::kTx) {
             Transaction tx;
@@ -1933,6 +1960,84 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
     return true;
 }
 
+static int cmd_witness(const std::string& host, uint16_t port, const std::string& txid_hex,
+                         uint32_t index) {
+    const ConsensusParams& params = active_params();
+    const Bytes txid_raw = hex_decode(txid_hex);
+    if (txid_raw.size() != 32) {
+        std::cerr << "txid must be 64 hex characters\n";
+        return 1;
+    }
+    OutPoint op;
+    std::copy(txid_raw.begin(), txid_raw.end(), op.txid.begin());
+    op.index = index;
+    NodeContext node(params);
+    std::string err;
+    if (!node.initialize(err)) {
+        std::cerr << "init failed: " << err << "\n";
+        return 1;
+    }
+    TcpConnection conn;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "connect failed: " << err << "\n";
+        return 1;
+    }
+    HelloPayload remote;
+    if (!perform_hello(conn, make_hello(node), remote, err)) {
+        std::cerr << "handshake failed: " << err << "\n";
+        return 1;
+    }
+    if (remote.chain_id != params.chain_id || remote.genesis_hash != genesis_hash_for(params)) {
+        std::cerr << "network mismatch: peer chain_id/genesis does not match network "
+                  << params.network_name << "\n";
+        return 1;
+    }
+    const Hash256 key = SparseMerkleTree::outpoint_key(op);
+    Writer w;
+    w.bytes(key);
+    if (!send_net_message(conn, NetMessageType::kWitnessReq, w.take(), err)) {
+        std::cerr << "witness request failed: " << err << "\n";
+        return 1;
+    }
+    NetMessage resp;
+    if (!recv_net_message(conn, NetMessageType::kWitness, resp, err)) {
+        std::cerr << "witness response failed: " << err << "\n";
+        return 1;
+    }
+    Reader r(resp.payload);
+    try {
+        Hash512 root{};
+        if (!r.bytes_into(root)) {
+            std::cerr << "short witness response\n";
+            return 1;
+        }
+        const uint64_t witness_height = r.u64();
+        const Bytes proof_wire = r.bytes(r.remaining());
+        SparseMerkleTree::Proof proof;
+        std::string perr;
+        SparseMerkleTree tree;
+        if (!tree.deserialize_proof(proof_wire, proof, perr)) {
+            std::cerr << "bad witness proof: " << perr << "\n";
+            return 1;
+        }
+        if (proof.key != key) {
+            std::cerr << "witness proof key mismatch\n";
+            return 1;
+        }
+        const bool verified = SparseMerkleTree::verify(root, proof);
+        std::cout << "network=" << params.network_name << " chain_id=" << params.chain_id << "\n"
+                  << "root=" << hex_encode(root) << "\n"
+                  << "height=" << witness_height << "\n"
+                  << "present=" << (proof.present ? "true" : "false") << "\n"
+                  << "proof_bytes=" << proof_wire.size() << "\n"
+                  << "verified=" << (verified ? "true" : "false") << "\n";
+        return verified ? 0 : 1;
+    } catch (const SerializeError&) {
+        std::cerr << "malformed witness response\n";
+        return 1;
+    }
+}
+
 static int cmd_sync(const std::string& host, uint16_t port, const std::string& storage_path) {
     const ConsensusParams& params = active_params();
     NodeContext node(params);
@@ -2147,6 +2252,16 @@ int main(int argc, char** argv) {
         std::string host = argv[2];
         uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
         return cmd_gettx(host, port, argv[4]);
+    }
+    if (cmd == "witness") {
+        if (argc < 6) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        std::string host = argv[2];
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        uint32_t index = static_cast<uint32_t>(std::stoul(argv[5]));
+        return cmd_witness(host, port, argv[4], index);
     }
     if (cmd == "sync") {
         if (argc < 4) {

@@ -477,6 +477,11 @@ bool NodeContext::smt_proof_for_outpoint(const OutPoint& op, SparseMerkleTree::P
     return smt_ && smt_->proof_for(SparseMerkleTree::outpoint_key(op), out);
 }
 
+bool NodeContext::smt_proof_for_key(const Hash256& key, SparseMerkleTree::Proof& out) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return smt_ && smt_->proof_for(key, out);
+}
+
 bool NodeContext::write_current_snapshot_manifest(std::string& err) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (storage_path_.empty()) {

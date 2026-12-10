@@ -56,6 +56,12 @@ enum class NetMessageType : uint16_t {
     // between sync rounds and compact reconstruction stays warm.
     kInv = 22,
     kGetData = 23,
+    // SMT witness fetch (F56): request carries a 32-byte SMT key; response
+    // carries server root (64B) + height (u64le) + serialized proof. The
+    // proof is verified against the carried root; the root's own trust
+    // anchor is the caller's snapshot/manifest knowledge, never the peer.
+    kWitnessReq = 24,
+    kWitness = 25,
 };
 
 struct NetMessage {

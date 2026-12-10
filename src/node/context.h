@@ -46,6 +46,7 @@ public:
     // MMR): membership and non-membership proofs against smt_root().
     Hash512 smt_root() const;
     bool smt_proof_for_outpoint(const OutPoint& op, SparseMerkleTree::Proof& out) const;
+    bool smt_proof_for_key(const Hash256& key, SparseMerkleTree::Proof& out) const;
     // Snapshot manifest: builds one from the current tip state and writes it
     // next to storage (<storage>.snapshot); verify checks every field
     // against live state (meaningful when the live tip is the manifest block).
