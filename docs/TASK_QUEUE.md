@@ -271,3 +271,16 @@
   genesis timestamp/target, ports và thời điểm tạo genesis chính thức trong
   `docs/PUBLIC_TESTNET_PARAMETERS.md` đều là PROPOSED chưa phê duyệt; chưa
   có DNS seed/seed infrastructure/rpc faucet vận hành.
+
+- T-76 Dọn dẹp F52: **DONE** — xoá gói `miner/` prototype (binary cũ không
+  build từ source, CLI chết), `emission-schedule.csv`, `favicon.png`;
+  giữ lại có bằng chứng các header vendored + fuzz mutation driver.
+- T-77 Signature cache + parallel pre-verify (F52): **DONE** — cache xác
+  định có giới hạn trong `signature_verify`; song song hoá tiền-xác-thực
+  chữ ký trong `validate_block` giữ nguyên ngữ nghĩa tuần tự; test
+  equivalence PASS, 2422 checks. Benchmark ở TEST_REPORT mục F52.
+- T-78 UTXO MMR accumulator: **PROTOTYPE** — module độc lập + property test
+  PASS (membership/spent/rollback/rebuild); chưa vào consensus/snapshot.
+  Việc production hoá (persist peaks/leaves, snapshot v3) chờ đặc tả riêng.
+- T-79 Compact block relay + fuzzing dài hạn: **PENDING** — ứng viên tiếp
+  theo có giá trị nhất sau F52 (xem CORE_RESEARCH_F52 Phần V).

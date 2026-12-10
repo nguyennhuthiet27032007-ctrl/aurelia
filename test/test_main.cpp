@@ -17,6 +17,7 @@
 #include "crypto/hash.h"
 #include "crypto/signature.h"
 #include "kernel/chainstate.h"
+#include "coins/utxo_accumulator.h"
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
 #include "net/protocol.h"
@@ -1114,6 +1115,160 @@ static void test_orphan_persist() {
     { std::error_code ec; std::filesystem::remove_all(path, ec); }
 }
 
+static void test_utxo_accumulator() {
+    // F52 research prototype: MMR membership/spent proofs, determinism,
+    // tamper rejection, checkpoint rollback, and rebuild-from-coins-view
+    // equivalence with incremental appends in canonical (map) order.
+    auto make_op = [](uint32_t i) {
+        OutPoint op;
+        op.txid.fill(static_cast<uint8_t>(i * 37 + 11));
+        op.txid[0] = static_cast<uint8_t>(i & 0xff);
+        op.txid[1] = static_cast<uint8_t>((i >> 8) & 0xff);
+        op.index = i % 5;
+        return op;
+    };
+    auto make_coin = [](uint32_t i) {
+        Coin c;
+        c.value = 1000 + i * 12345;
+        c.locking_script = Bytes{0x51, static_cast<uint8_t>(i & 0xff), 0xac};
+        c.height = i;
+        c.coinbase = (i % 3 == 0);
+        return c;
+    };
+    UtxoAccumulator acc;
+    for (uint32_t i = 0; i < 100; ++i) {
+        acc.append_utxo(make_op(i), make_coin(i));
+        if (i == 49) acc.checkpoint(50);
+    }
+    acc.checkpoint(100);
+    const Hash512 root100 = acc.utxo_root();
+    CHECK(acc.utxo_count() == 100);
+    // Determinism: a second accumulator fed the same order agrees.
+    UtxoAccumulator same;
+    for (uint32_t i = 0; i < 100; ++i) same.append_utxo(make_op(i), make_coin(i));
+    CHECK(same.utxo_root() == root100);
+    // Membership proofs verify for present leaves (sampled incl. edges).
+    for (uint32_t i : {0u, 1u, 2u, 7u, 31u, 63u, 64u, 99u}) {
+        UtxoAccumulator::Proof proof;
+        CHECK(acc.proof_for_utxo(make_op(i), make_coin(i), proof));
+        CHECK(UtxoAccumulator::verify_membership(root100, proof, false));
+        CHECK(!UtxoAccumulator::verify_membership(root100, proof, true));
+    }
+    // Tampered coin and absent outpoint have no valid proof.
+    {
+        Coin bad = make_coin(7);
+        bad.value += 1;
+        UtxoAccumulator::Proof proof;
+        CHECK(!acc.proof_for_utxo(make_op(7), bad, proof));
+        CHECK(!acc.proof_for_utxo(make_op(500), make_coin(500), proof));
+        CHECK(acc.proof_for_utxo(make_op(7), make_coin(7), proof));
+        UtxoAccumulator::Proof forged = proof;
+        forged.leaf_hash[0] ^= 0xff;
+        CHECK(!UtxoAccumulator::verify_membership(root100, forged, false));
+        forged = proof;
+        forged.path[0][0] ^= 0xff;
+        CHECK(!UtxoAccumulator::verify_membership(root100, forged, false));
+    }
+    // Spent-set proofs are family-separated by domain.
+    for (uint32_t i = 0; i < 10; ++i) acc.append_spent(make_op(i));
+    const Hash512 spent_root = acc.spent_root();
+    CHECK(acc.spent_count() == 10);
+    {
+        UtxoAccumulator::Proof proof;
+        CHECK(acc.proof_for_spent(make_op(3), proof));
+        CHECK(UtxoAccumulator::verify_membership(spent_root, proof, true));
+        CHECK(!UtxoAccumulator::verify_membership(spent_root, proof, false));
+        CHECK(!acc.proof_for_spent(make_op(50), proof));
+    }
+    // Rollback to height 50 restores the earlier root and drops later leaves.
+    CHECK(acc.rollback_to_height(50));
+    CHECK(acc.utxo_count() == 50);
+    CHECK(acc.utxo_root() != root100);
+    {
+        UtxoAccumulator fifty;
+        for (uint32_t i = 0; i < 50; ++i) fifty.append_utxo(make_op(i), make_coin(i));
+        CHECK(acc.utxo_root() == fifty.utxo_root());
+        UtxoAccumulator::Proof proof;
+        CHECK(!acc.proof_for_utxo(make_op(75), make_coin(75), proof));
+        CHECK(acc.proof_for_utxo(make_op(49), make_coin(49), proof));
+        CHECK(UtxoAccumulator::verify_membership(acc.utxo_root(), proof, false));
+    }
+    CHECK(!acc.rollback_to_height(999));
+    // Rebuild-from-view equals incremental appends in canonical map order.
+    CoinsView view;
+    for (uint32_t i = 0; i < 100; ++i) view.add(make_op(i), make_coin(i));
+    UtxoAccumulator rebuilt;
+    rebuilt.rebuild(view);
+    UtxoAccumulator incremental;
+    for (const auto& [op, coin] : view.coins()) incremental.append_utxo(op, coin);
+    CHECK(rebuilt.utxo_root() == incremental.utxo_root());
+    CHECK(rebuilt.utxo_count() == 100);
+    CHECK(rebuilt.spent_count() == 0);
+}
+
+static void test_parallel_block_validation() {
+    // F52: a block with >=8 spend transactions exercises the parallel
+    // signature pre-verification path in validate_block. The valid block
+    // must accept exactly as sequentially, and a tampered signature in a
+    // middle transaction must reject with the signature error (results are
+    // consumed in tx order; thread scheduling cannot change the verdict).
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    // Mine 120 blocks to `w`; early coinbases are mature spendable inputs.
+    struct Mature { Coin coin; OutPoint prev; };
+    std::vector<Mature> mature;
+    for (uint32_t h = 1; h <= 120; ++h) {
+        Block b;
+        CHECK(mine_block(params(), chain, w->locking_script, {}, timestamp_for(chain, h), 0,
+                         1000000, b, err));
+        CHECK(accept(chain, b, &err));
+        if (h <= 16 && !b.transactions.empty()) {
+            const TxOutput& coinbase_out = b.transactions[0].outputs[0];
+            Coin coin;
+            coin.value = coinbase_out.value;
+            coin.locking_script = coinbase_out.locking_script;
+            coin.height = h;
+            coin.coinbase = true;
+            mature.push_back({coin, OutPoint{b.transactions[0].txid(), 0}});
+        }
+    }
+    CHECK(mature.size() == 16);
+    std::vector<Transaction> spends;
+    for (const auto& m : mature) {
+        spends.push_back(make_transfer(params(), m.coin, m.prev, w->locking_script,
+                                       m.coin.value - 1000, w->keypair));
+    }
+    const uint32_t height = chain.height() + 1;
+    Block block;
+    CHECK(mine_block(params(), chain, w->locking_script, spends, timestamp_for(chain, height), 0,
+                     1000000, block, err));
+    // Median-time-past over the last <=11 ancestors, as accept_block computes.
+    std::vector<uint64_t> stamps;
+    for (uint32_t h = chain.height(); h > 0 && stamps.size() < 11; --h) {
+        const Block* a = chain.ancestor_at_height(h);
+        if (a) stamps.push_back(a->header.timestamp);
+    }
+    std::sort(stamps.begin(), stamps.end());
+    const uint64_t mtp = stamps.empty() ? 0 : stamps[stamps.size() / 2];
+    CoinsView parent_view = chain.utxo();
+    // Tampered twin: flip one signature byte in spend #7 (index 7 -> tx 8).
+    Block tampered = block;
+    CHECK(!tampered.transactions[8].inputs[0].signature.empty());
+    tampered.transactions[8].inputs[0].signature[3] ^= 0xff;
+    CoinsView post;
+    CHECK(!validate_block(params(), tampered, parent_view, height, mtp, 0, err, &post));
+    CHECK(err.find("signature verification failed") != std::string::npos);
+    // The untampered block validates (parallel pre-verify) and accepts.
+    CHECK(validate_block(params(), block, parent_view, height, mtp, 0, err, &post));
+    CHECK(accept(chain, block, &err));
+    CHECK(chain.height() == height);
+    // All 16 spends are now spent exactly once.
+    for (const auto& m : mature) CHECK(chain.utxo().get(m.prev) == nullptr);
+}
+
 static void test_network_storage_stamp() {
     // F50: a storage database stamped with one network's chain_id must be
     // refused by a node configured for another network, and accepted again
@@ -1687,6 +1842,8 @@ int main() {
     test_rpc_plain_refused();
     test_difficulty_vectors();
     test_consensus_edges();
+    test_parallel_block_validation();
+    test_utxo_accumulator();
     test_network_storage_stamp();
     test_storage();
     test_storage_corruption();

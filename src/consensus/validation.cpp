@@ -1,8 +1,14 @@
 #include "consensus/validation.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <limits>
+#include <optional>
 #include <set>
+#include <thread>
+#include <vector>
 
 #include "consensus/biguint.h"
 #include "consensus/chainwork.h"
@@ -104,8 +110,50 @@ static bool verify_input_signature(const ConsensusParams& params, const Transact
     return true;
 }
 
+namespace {
+
+// Per-transaction signature pre-verification results (F52 parallel path).
+// ok[j]/errs[j] correspond to input j, computed by verify_input_signature
+// against the exact coin the sequential phase will resolve for that input.
+struct PreverifiedSigs {
+    std::vector<char> ok;
+    std::vector<std::string> errs;
+};
+
+bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
+                               const CoinsView& view, uint32_t spend_height, std::string& err,
+                               const PreverifiedSigs* pre);
+
+// Worker count for parallel signature pre-verification. Env
+// AURELIA_VALIDATE_THREADS=0 disables parallelism (sequential path);
+// otherwise hardware_concurrency clamped to [1, 8].
+unsigned validation_threads() {
+    static const unsigned n = [] {
+        if (const char* e = std::getenv("AURELIA_VALIDATE_THREADS")) {
+            try {
+                const long v = std::stol(e);
+                if (v >= 0) return static_cast<unsigned>(std::min<long>(v, 64));
+            } catch (...) {
+            }
+        }
+        const unsigned hc = std::thread::hardware_concurrency();
+        return hc == 0 ? 1u : std::min(hc, 8u);
+    }();
+    return n;
+}
+
+} // namespace
+
 bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
                           uint32_t spend_height, std::string& err) {
+    return validate_transaction_impl(params, tx, view, spend_height, err, nullptr);
+}
+
+namespace {
+
+bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
+                               const CoinsView& view, uint32_t spend_height, std::string& err,
+                               const PreverifiedSigs* pre) {
     if (!check_tx_basic(tx, err)) return false;
     if (tx.is_coinbase()) {
         err = "coinbase transaction is not valid here";
@@ -132,7 +180,16 @@ bool validate_transaction(const ConsensusParams& params, const Transaction& tx, 
             return false;
         }
         in_sum += coin->value;
-        if (!verify_input_signature(params, tx, i, *coin, err)) return false;
+        if (pre && i < pre->ok.size()) {
+            // Pre-verified in parallel against this exact coin; consume the
+            // stored verdict (and its exact error) in sequential order.
+            if (!pre->ok[i]) {
+                err = pre->errs[i];
+                return false;
+            }
+        } else if (!verify_input_signature(params, tx, i, *coin, err)) {
+            return false;
+        }
     }
     for (const auto& out : tx.outputs) {
         out_sum += out.value;
@@ -168,6 +225,8 @@ bool validate_transaction(const ConsensusParams& params, const Transaction& tx, 
     (void)fee;
     return true;
 }
+
+} // namespace
 
 void apply_transaction(CoinsView& view, const Transaction& tx, uint32_t height) {
     Hash256 txid = tx.txid();
@@ -315,9 +374,67 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
 
     CoinsView work = parent_view;
     unsigned __int128 fees128 = 0;
+
+    // Parallel signature pre-verification (F52). Validity semantics are
+    // unchanged: phase A resolves each input's coin by replaying the exact
+    // sequential UTXO evolution on a scratch view; phase B verifies input
+    // signatures against those coins on worker threads (pure functions of
+    // tx+coin, results stored per input index); phase C below runs the
+    // original sequential validation in tx order, consuming pre-verified
+    // verdicts at the same points (and with the same errors) as before.
+    // Applying transactions and all state transitions stay sequential.
+    std::vector<PreverifiedSigs> pre_sigs;
+    const size_t spend_txs = block.transactions.size() - 1;
+    const unsigned workers = validation_threads();
+    if (workers > 1 && spend_txs >= 8) {
+        struct ResolvedTx {
+            std::vector<std::optional<Coin>> coins;
+        };
+        std::vector<ResolvedTx> resolved(spend_txs);
+        {
+            CoinsView scratch = parent_view;
+            for (size_t i = 0; i < spend_txs; ++i) {
+                const Transaction& tx = block.transactions[i + 1];
+                resolved[i].coins.resize(tx.inputs.size());
+                for (size_t j = 0; j < tx.inputs.size(); ++j) {
+                    if (const Coin* c = scratch.get(tx.inputs[j].previous)) {
+                        resolved[i].coins[j] = *c;
+                    }
+                }
+                apply_transaction(scratch, tx, height);
+            }
+        }
+        pre_sigs.resize(spend_txs);
+        std::atomic<size_t> next{0};
+        const unsigned nworkers = static_cast<unsigned>(std::min<size_t>(workers, spend_txs));
+        std::vector<std::thread> pool;
+        pool.reserve(nworkers);
+        for (unsigned w = 0; w < nworkers; ++w) {
+            pool.emplace_back([&] {
+                for (;;) {
+                    const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= spend_txs) break;
+                    const Transaction& tx = block.transactions[idx + 1];
+                    PreverifiedSigs ps;
+                    ps.ok.assign(tx.inputs.size(), char{1});
+                    ps.errs.resize(tx.inputs.size());
+                    for (size_t j = 0; j < tx.inputs.size(); ++j) {
+                        const auto& coin = resolved[idx].coins[j];
+                        if (!coin) continue; // sequential phase reports missing UTXO
+                        ps.ok[j] = verify_input_signature(params, tx, j, *coin, ps.errs[j]) ? char{1} : char{0};
+                    }
+                    pre_sigs[idx] = std::move(ps);
+                }
+            });
+        }
+        for (auto& th : pool) th.join();
+    }
+
     for (size_t tx_index = 1; tx_index < block.transactions.size(); ++tx_index) {
         const Transaction& tx = block.transactions[tx_index];
-        if (!validate_transaction(params, tx, work, height, err)) return false;
+        const PreverifiedSigs* pre =
+            pre_sigs.empty() ? nullptr : &pre_sigs[tx_index - 1];
+        if (!validate_transaction_impl(params, tx, work, height, err, pre)) return false;
         // fee = inputs - outputs; recompute cheaply from the view before applying.
         unsigned __int128 in_sum = 0;
         unsigned __int128 out_sum = 0;

@@ -164,7 +164,7 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
   `utxodigest` đối chiếu toàn bộ UTXO (6 storage của integration khớp tuyệt
   đối); RPC `/stats` + explorer hiển thị hashrate ước lượng đi bộ qua
   storage (node đã prune vẫn mẫu được ~1000 block); deny-list theo identity
-  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 2093 checks PASS.
+  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 2422 checks PASS.
 - **Soak 3 thợ đào (1500s rồi đợt 3h dừng ~6380s) + F46/F47**: soak phơi ra
   hai lỗi thật đã sửa tận gốc — fork-aware sync (F46, tổ tiên chung khi tip
   diverged) và orphan-persist brick (F47, persist cả block nhận qua
@@ -177,7 +177,8 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
 ## Bằng chứng kiểm thử gần nhất
 
 - `cmake --build` (debug + release): exit 0.
-- Unit test từ thư mục gốc repo: **checks=2093 failures=0, ALL TESTS PASS**.
+- Unit test từ thư mục gốc repo: **checks=2422 failures=0, ALL TESTS PASS**.
+- **F52 (2026-12-10):** dọn dẹp gói miner prototype cũ + artifact không tham chiếu; signature-verify cache xác định (~5× lượt lặp) và song song hoá tiền-xác-thực chữ ký trong validate_block (~2.9× đo liên tiếp gần nhất, ngữ nghĩa tuần tự giữ nguyên); prototype UTXO MMR accumulator (membership/spent/rollback/rebuild, ngoài consensus path). Nghiên cứu đối chiếu đầy đủ ở `docs/CORE_RESEARCH_F52.md`; không thay đổi genesis/consensus.
 - **F50 (2026-12-10):** network separation hoàn chỉnh trong code: tham số mạng tập trung theo `ConsensusParams` (testnet chain_id=3 với magic/prefix/genesis PROPOSED chờ owner duyệt), `--network`/env chọn mạng (mặc định regtest, không fallback mainnet), storage đóng dấu chain_id chống mở nhầm DB, hello mang genesis hash + AUTH2 binding, wallet/RPC/explorer theo prefix từng mạng, listener dual-stack IPv6. Mainnet genesis không đổi (`416a1853…` pin trong test). Chi tiết: `docs/NETWORK_SEPARATION.md`.
 - **F49 (2026-12-10):** Linux CI xanh lần đầu trên GitHub-hosted runner (run `48577417755`): Release build+unit+integration+reproducible (`86f1215e…` trùng khít), ASan/UBSan unit PASS, libFuzzer 120s/2,85M runs không crash, TSan unit PASS. Bốn lỗi Linux đã sửa ở gốc trên đường tới xanh (xem TEST_REPORT mục F49). Đánh giá rủi ro + chuẩn bị Public Testnet ở `docs/TESTNET_READINESS.md` (chưa kích hoạt mạng nào).
 - **F48 (2026-12-10):** soak v3 3600s PASS hội tụ tuyệt đối không cần epilogue (845 vòng, 34 transfer, 13 kill/restart B, A=B=C=observer height=474, digest `5984f98b…`); sửa SIGPIPE trên Linux (`06183e0`, đã push `main`). Workflow CI Linux (`5341b29`) chờ push: token thiếu scope `workflow`, GitHub từ chối nguyên văn ghi trong `TEST_REPORT.md` mục F48; libFuzzer/TSan thật vẫn chờ CI chạy lần đầu.

@@ -2,7 +2,9 @@
 
 #include <sodium.h>
 #include <algorithm>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "crypto/hash.h"
 #include "crypto/ml_dsa.h"
@@ -91,8 +93,44 @@ bool signature_sign(SignatureAlgorithm alg, const Bytes& secret_key, const Bytes
     return false;
 }
 
-bool signature_verify(SignatureAlgorithm alg, const Bytes& public_key, const Bytes& message,
-                      const Bytes& signature) {
+namespace {
+
+// Bounded memoization for signature_verify. Verification is a pure function
+// of (alg, public_key, message, signature), and the same transaction inputs
+// are routinely verified twice (mempool admission, then block validation;
+// again after a reorg). A SHA3-512 key over the full tuple costs microseconds
+// against ~10^2-10^3 us for ML-DSA/SLH-DSA verification. The cache is
+// deterministic (it only caches the pure predicate's result, never changes
+// an outcome) and bounded: at capacity it is cleared wholesale, so hostile
+// unique-signature spam cannot grow memory without bound. Thread-safe.
+struct SigVerifyCache {
+    std::mutex mutex;
+    std::unordered_map<std::string, char> entries;
+};
+constexpr size_t kSigVerifyCacheMax = 8192;
+
+SigVerifyCache& sig_verify_cache() {
+    static SigVerifyCache cache;
+    return cache;
+}
+
+std::string sig_verify_cache_key(SignatureAlgorithm alg, const Bytes& public_key,
+                                 const Bytes& message, const Bytes& signature) {
+    Writer w;
+    w.bytes("AUR-SIGVERIFY-v1", 16);
+    w.u16(static_cast<uint16_t>(alg));
+    w.compact_size(public_key.size());
+    w.bytes(public_key);
+    w.compact_size(message.size());
+    w.bytes(message);
+    w.compact_size(signature.size());
+    w.bytes(signature);
+    const Hash512 h = sha3_512(w.take());
+    return std::string(h.begin(), h.end());
+}
+
+bool signature_verify_uncached(SignatureAlgorithm alg, const Bytes& public_key,
+                               const Bytes& message, const Bytes& signature) {
     ensure_crypto_init();
     if (alg == SignatureAlgorithm::kEd25519Legacy) {
         if (public_key.size() != crypto_sign_ed25519_PUBLICKEYBYTES ||
@@ -105,6 +143,26 @@ bool signature_verify(SignatureAlgorithm alg, const Bytes& public_key, const Byt
     if (alg == SignatureAlgorithm::kMlDsa65) return ml_dsa_65_verify(public_key, message, signature);
     if (alg == SignatureAlgorithm::kSlhDsa) return slh_dsa_verify(public_key, message, signature);
     return false;
+}
+
+} // namespace
+
+bool signature_verify(SignatureAlgorithm alg, const Bytes& public_key, const Bytes& message,
+                      const Bytes& signature) {
+    std::string key = sig_verify_cache_key(alg, public_key, message, signature);
+    auto& cache = sig_verify_cache();
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        const auto it = cache.entries.find(key);
+        if (it != cache.entries.end()) return it->second != 0;
+    }
+    const bool ok = signature_verify_uncached(alg, public_key, message, signature);
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        if (cache.entries.size() >= kSigVerifyCacheMax) cache.entries.clear();
+        cache.entries.emplace(std::move(key), ok ? char{1} : char{0});
+    }
+    return ok;
 }
 
 Bytes public_key_commitment(SignatureAlgorithm alg, const Bytes& public_key, size_t commitment_len) {

@@ -333,3 +333,44 @@ chưa tạo genesis testnet chính thức, mainnet genesis/consensus không đ�
 Linux CI đợt F50: **run 48583611607 SUCCESS cả hai job** (release 7m47s gồm
 unit+integration+reproducible; fuzz-tsan 4m28s gồm ASan/UBSan unit, libFuzzer 120s,
 TSan unit) — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48583611607
+
+
+### F52: nghiên cứu lõi + dọn dẹp + tối ưu xác thực (benchmark xem Phần IV của CORE_RESEARCH_F52)
+
+**Dọn dẹp:** xoá gói `miner/` prototype cũ (binary không build từ source hiện
+tại, CLI `minehere`/BIP39 không tồn tại trong code — bằng chứng grep 0 tham
+chiếu từ src/CMake/CI), `emission-schedule.csv` (không tham chiếu, số liệu
+không khớp mô hình cung hiện tại) và `favicon.png` (tàn dư web đã gỡ).
+Đã kiểm tra và giữ lại toàn bộ header vendored (glob/umbrella include) cùng
+`fuzz/fuzz_mutation_driver.cpp` (công cụ fuzz thủ công đã ghi trong đợt trước).
+
+**Tối ưu 1 — signature-verify cache:** memoize có giới hạn (8192) phép kiểm
+chữ ký thuần theo SHA3 của toàn bộ tuple; cùng input xác thực ở mempool và
+block (và sau reorg) không còn trả giá verify ML-DSA lặp lại.
+
+**Tối ưu 2 — song song tiền-xác-thực trong validate_block:** resolve coin
+tuần tự trên scratch view, verify chữ ký song song theo chỉ số, áp dụng và
+báo lỗi tuần tự nguyên xi như bản cũ (`AURELIA_VALIDATE_THREADS=0` tắt).
+Unit test equivalence mới: block 16 spend hợp lệ PASS, block sửa chữ ký ở
+tx giữa bị từ chối đúng `signature verification failed`.
+
+**Prototype — UTXO accumulator (MMR):** module độc lập ngoài consensus với
+membership/spent proofs, rollback theo checkpoint và rebuild-from-view;
+property test PASS các tính chất trên. Chưa nối vào snapshot/production.
+
+**Benchmark (Windows, cùng máy/workload):**
+Windows, cùng máy/workload (`.tmp/bench_f52.cpp`, binary Debug-config):
+- ML-DSA-65 verify: cold distinct **314µs/op** → cache-warm lặp lại **62–65µs/op** (**~5×**).
+- validate_block 64 spend ML-DSA/block ×30 block riêng biệt: tuần tự
+  **26.7ms/block** → song song 8 luồng **9.3ms/block** (**~2.9×** lượt đo
+  liên tiếp gần nhất; một cặp đo khác ghi 56.6→9.7ms/**~5.8×** — biên độ dao
+  động theo tải máy, cả hai đều giữ ok=30/30). `AURELIA_VALIDATE_THREADS=1`
+  cho đường tuần tự trên cùng binary.
+- Accumulator: append 100.000 UTXO ~746ms (7.5µs/op gồm leaf-hash + lưu
+  internal nodes); proof generate+verify mẫu 1000 proof tại n=100k:
+  **67.6ms tổng (~68µs/proof)** sau khi thêm internal-node store + leaf-index
+  (trước tối ưu: 1188ms do segment recompute + scan tuyến tính).
+
+Unit test sau F52: **2422 checks / 0 failures** (từ 2093; tăng từ test
+equivalence song song hoá và accumulator). Nghiên cứu đối chiếu và phân
+loại ý tưởng: `docs/CORE_RESEARCH_F52.md`.
