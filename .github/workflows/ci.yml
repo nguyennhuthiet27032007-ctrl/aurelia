@@ -1,0 +1,125 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+# Linux CI for Aurelia. Prepared in-repo; executed on GitHub-hosted runners
+# (not runnable in the local Windows/MinGW environment: libFuzzer and TSan
+# are unsupported on the x86_64-w64-windows-gnu target there).
+jobs:
+  linux-release:
+    runs-on: ubuntu-latest
+    # Set for the whole job so the first build and the reproducible-build
+    # rebuild share one epoch; otherwise cmp compares binaries built under
+    # different SOURCE_DATE_EPOCH values and can never match.
+    env:
+      SOURCE_DATE_EPOCH: "1735689600"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build pkg-config libsodium-dev \
+            libleveldb-dev libsnappy-dev curl build-essential perl
+      - name: Build OpenSSL 3.5 (needed for SLH-DSA EVP support)
+        run: |
+          curl -fsSL https://www.openssl.org/source/openssl-3.5.4.tar.gz -o /tmp/ossl.tar.gz
+          tar -xzf /tmp/ossl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.4
+          ./config --prefix=$HOME/openssl35 --openssldir=$HOME/openssl35/ssl no-shared
+          make -j"$(nproc)" build_sw
+          make install_sw
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DAURELIA_OPENSSL_ROOT=$HOME/openssl35 \
+            -DAURELIA_LEVELDB_ROOT=/usr \
+            -DAURELIA_BUILD_TESTS=ON
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Integration smoke (3-node fork/partition/malicious)
+        run: bash test/integration_smoke.sh build/src/aurelia
+      - name: Reproducible build check
+        run: |
+          cmake -S . -B build2 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DAURELIA_OPENSSL_ROOT=$HOME/openssl35 \
+            -DAURELIA_LEVELDB_ROOT=/usr \
+            -DAURELIA_BUILD_TESTS=ON
+          cmake --build build2 --target aurelia -j"$(nproc)"
+          sha256sum build/src/aurelia build2/src/aurelia
+          cmp build/src/aurelia build2/src/aurelia
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aurelia-linux-release
+          path: build/src/aurelia
+
+  linux-fuzz-tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang ninja-build pkg-config libsodium-dev \
+            libleveldb-dev libsnappy-dev curl build-essential perl
+      - name: Build OpenSSL 3.5 (needed for SLH-DSA EVP support)
+        run: |
+          curl -fsSL https://www.openssl.org/source/openssl-3.5.4.tar.gz -o /tmp/ossl.tar.gz
+          tar -xzf /tmp/ossl.tar.gz -C /tmp
+          cd /tmp/openssl-3.5.4
+          ./config --prefix=$HOME/openssl35 --openssldir=$HOME/openssl35/ssl no-shared
+          make -j"$(nproc)" build_sw
+          make install_sw
+      - name: Configure (ASan/UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DAURELIA_OPENSSL_ROOT=$HOME/openssl35 \
+            -DAURELIA_LEVELDB_ROOT=/usr \
+            -DAURELIA_BUILD_TESTS=ON
+      - name: Build ASan/UBSan
+        run: cmake --build build-asan -j"$(nproc)"
+      - name: Unit tests (ASan/UBSan)
+        run: ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-asan --output-on-failure
+      - name: Coverage-guided fuzzing (libFuzzer, 120s)
+        run: |
+          mkdir -p /tmp/fuzz_corpus
+          # OpenSSL may install to lib/ or lib64/ depending on platform
+          # defaults; locate the static library instead of hardcoding.
+          OPENSSL_LIBDIR="$(find "$HOME/openssl35" -name 'libcrypto.a' -printf '%h\n' | head -n1)"
+          echo "openssl libdir: $OPENSSL_LIBDIR"
+          clang++ -std=c++20 -O1 -g -pthread \
+            -fsanitize=fuzzer,address,undefined \
+            -I src -I src/libsodium/include \
+            -I src/crypto/third_party/dilithium/ref \
+            -I "$HOME/openssl35/include" \
+            fuzz/fuzz_deserialize.cpp -o /tmp/fuzz_harness \
+            build-asan/src/libaurelia_core.a \
+            -L"$OPENSSL_LIBDIR" -lcrypto -lsodium -lleveldb -lsnappy -ldl
+          /tmp/fuzz_harness /tmp/fuzz_corpus -max_total_time=120 -rss_limit_mb=2048
+      - name: Configure (TSan)
+        run: |
+          cmake -S . -B build-tsan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread" \
+            -DAURELIA_OPENSSL_ROOT=$HOME/openssl35 \
+            -DAURELIA_LEVELDB_ROOT=/usr \
+            -DAURELIA_BUILD_TESTS=ON
+      - name: Build TSan
+        run: cmake --build build-tsan -j"$(nproc)"
+      - name: Unit tests (TSan)
+        run: ctest --test-dir build-tsan --output-on-failure
