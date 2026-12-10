@@ -538,5 +538,6 @@ trước khi dùng ở quy mô triệu UTXO (ngoại suy ghi rõ trong
 `docs/STATE_ARCHITECTURE_F55.md`, không phải số đo).
 
 Unit sau F55: **3450 checks PASS**; tests mới gồm SMT differential/rollback/
-tamper/witness/persistence và snapshot manifest tamper. Linux CI: xem run
-mới nhất của commit F55.
+tamper/witness/persistence và snapshot manifest tamper. Linux CI đợt F55:
+**run 48608110964 SUCCESS cả hai job** (release 3m36s, fuzz-tsan 6m01s gồm
+ASan/UBSan + fuzz + TSan) — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48608110964
