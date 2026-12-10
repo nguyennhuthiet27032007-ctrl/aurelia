@@ -1463,6 +1463,166 @@ static void test_accumulator_persistence() {
     }
 }
 
+static void test_mempool_reorg_restore() {
+    // F54: transactions disconnected by a reorg return to the mempool when
+    // still valid, and stay out when the winning branch conflicts with them.
+    auto setup = [](NodeContext& node, const WalletKey& a, const WalletKey& b,
+                    const WalletKey& c, Transaction& spend_tx, Block& spend_block,
+                    Block& heavier_fork, bool fork_conflicts) {
+        std::string err;
+        CHECK(node.initialize(err));
+        Coin mature_coin;
+        OutPoint mature_prev;
+        for (uint32_t h = 1; h <= 120; ++h) {
+            Block blk;
+            CHECK(mine_block(params(), node.chain(), a.locking_script, {},
+                             timestamp_for(node.chain(), h), 0, 1000000, blk, err));
+            CHECK(node.accept_block(blk, kNow, err));
+            if (h == 1) {
+                mature_coin.value = blk.transactions[0].outputs[0].value;
+                mature_coin.locking_script = blk.transactions[0].outputs[0].locking_script;
+                mature_coin.height = h;
+                mature_coin.coinbase = true;
+                mature_prev = OutPoint{blk.transactions[0].txid(), 0};
+            }
+        }
+        spend_tx = make_transfer(params(), mature_coin, mature_prev, b.locking_script,
+                                 mature_coin.value - 1000, a.keypair);
+        CHECK(node.accept_transaction(spend_tx, err));
+        CHECK(node.mempool().get(spend_tx.txid()) != nullptr);
+        const uint32_t h = node.chain().height() + 1;
+        CHECK(mine_block(params(), node.chain(), a.locking_script, {spend_tx},
+                         timestamp_for(node.chain(), h), 0, 1000000, spend_block, err));
+        // Fork sibling at the same height; optionally spends the same mature
+        // coin (conflict), then made heavier via a stricter target.
+        std::vector<Transaction> fork_txs;
+        if (fork_conflicts) {
+            fork_txs.push_back(make_transfer(params(), mature_coin, mature_prev,
+                                             c.locking_script, mature_coin.value - 2000,
+                                             a.keypair));
+        }
+        CHECK(mine_block(params(), node.chain(), c.locking_script, fork_txs,
+                         timestamp_for(node.chain(), h), 0, 1000000, heavier_fork, err));
+        heavier_fork.header.target =
+            biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 4000000 && !found; ++nonce) {
+            heavier_fork.header.nonce = nonce;
+            found = hash_meets_target(heavier_fork.header.hash(), heavier_fork.header.target);
+        }
+        CHECK(found);
+    };
+    auto a = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto b = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto c = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(a && b && c);
+    std::string err;
+    {   // Non-conflicting fork: disconnected spend returns to mempool.
+        NodeContext node(params());
+        Transaction spend_tx;
+        Block spend_block, heavier_fork;
+        setup(node, *a, *b, *c, spend_tx, spend_block, heavier_fork, false);
+        CHECK(node.accept_block(spend_block, kNow, err));
+        CHECK(node.mempool().get(spend_tx.txid()) == nullptr); // mined
+        CHECK(node.accept_block(heavier_fork, kNow, err));     // reorgs spend_block out
+        CHECK(node.mempool().get(spend_tx.txid()) != nullptr); // restored
+    }
+    {   // Conflicting fork: the spend stays out (its input is taken).
+        NodeContext node(params());
+        Transaction spend_tx;
+        Block spend_block, heavier_fork;
+        setup(node, *a, *b, *c, spend_tx, spend_block, heavier_fork, true);
+        CHECK(node.accept_block(spend_block, kNow, err));
+        CHECK(node.accept_block(heavier_fork, kNow, err));
+        CHECK(node.mempool().get(spend_tx.txid()) == nullptr);
+    }
+}
+
+static void test_accumulator_spent_rebuild() {
+    // F54 differential test: after losing the persisted .mmr file, a reopened
+    // node rebuilds UTXO + spent accumulators from canonical chain state.
+    // The spent set must equal the canonical spend history computed
+    // independently here from the blocks, spent proofs must verify, and
+    // completeness must be reported honestly.
+    const char* path = "build/test_mmr_spent.aub";
+    auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::remove(std::string(path) + ".mmr", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.tmp", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.bak", ec);
+        std::filesystem::remove(std::string(path) + ".peers", ec);
+    };
+    cleanup();
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    std::string err;
+    std::vector<OutPoint> canonical_spends;
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        std::vector<std::pair<Coin, OutPoint>> mature;
+        for (uint32_t h = 1; h <= 120; ++h) {
+            Block b;
+            CHECK(mine_block(params(), node.chain(), w->locking_script, {}, timestamp_for(node.chain(), h), 0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+            if (h <= 3) {
+                Coin c;
+                c.value = b.transactions[0].outputs[0].value;
+                c.locking_script = b.transactions[0].outputs[0].locking_script;
+                c.height = h;
+                c.coinbase = true;
+                mature.push_back({c, OutPoint{b.transactions[0].txid(), 0}});
+            }
+        }
+        // Three spend blocks, one spend each (distinct mature coinbases).
+        for (auto& [coin, prev] : mature) {
+            Transaction tx = make_transfer(params(), coin, prev, w->locking_script,
+                                           coin.value - 1000, w->keypair);
+            canonical_spends.push_back(prev);
+            Block b;
+            const uint32_t h = node.chain().height() + 1;
+            CHECK(mine_block(params(), node.chain(), w->locking_script, {tx}, timestamp_for(node.chain(), h), 0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+        }
+        CHECK(node.accumulator_spent_count() == 3);
+        CHECK(node.accumulator_spent_complete());
+        CHECK(node.snapshot_tip(err)); // persists .mmr alongside snapshot
+    }
+    // Lose the persisted accumulator entirely.
+    {
+        std::error_code ec;
+        std::filesystem::remove(std::string(path) + ".mmr", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.bak", ec);
+        std::filesystem::remove(std::string(path) + ".mmr.tmp", ec);
+    }
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        // Spent history rebuilt from canonical blocks, not invented.
+        CHECK(node.accumulator_spent_complete());
+        CHECK(node.accumulator_spent_count() == canonical_spends.size());
+        const Hash512 spent_root = node.utxo_accumulator_root(true);
+        for (const auto& op : canonical_spends) {
+            UtxoAccumulator::Proof proof;
+            CHECK(node.accumulator_proof_for_spent(op, proof));
+            CHECK(UtxoAccumulator::verify_membership(spent_root, proof, true));
+        }
+        // An outpoint that was never spent has no spent proof.
+        UtxoAccumulator::Proof proof;
+        OutPoint never;
+        never.txid.fill(0x77);
+        never.index = 0;
+        CHECK(!node.accumulator_proof_for_spent(never, proof));
+        // UTXO side matches the live view exactly (count + a live proof).
+        CHECK(node.accumulator_utxo_count() == node.chain().utxo().size());
+        const auto& [op0, coin0] = *node.chain().utxo().coins().begin();
+        CHECK(node.accumulator_proof_for_utxo(op0, coin0, proof));
+        CHECK(UtxoAccumulator::verify_membership(node.utxo_accumulator_root(false), proof, false));
+    }
+    cleanup();
+}
+
 static void test_parallel_block_validation() {
     // F52: a block with >=8 spend transactions exercises the parallel
     // signature pre-verification path in validate_block. The valid block
@@ -2102,6 +2262,8 @@ int main() {
     test_parallel_block_validation();
     test_utxo_accumulator();
     test_accumulator_persistence();
+    test_accumulator_spent_rebuild();
+    test_mempool_reorg_restore();
     test_network_storage_stamp();
     test_storage();
     test_storage_corruption();

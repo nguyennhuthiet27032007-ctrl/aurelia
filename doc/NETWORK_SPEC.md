@@ -167,3 +167,19 @@ validation — compact form is transport only, never trust. Ambiguous short
 ids (duplicated in the block or colliding in the receiver's mempool) are
 treated as missing and resolved by index. Pre-v6 peers always receive
 full blocks.
+
+
+## Transaction inventory relay (F54)
+
+During a sync connection to a v6+ peer, after block sync the dialing node
+requests the peer's mempool inventory (`kInv` with zero entries), asks for
+the transactions it lacks (`kGetData`, bounded per sync), and admits each
+through the normal `accept_transaction` validation. Servers also answer
+peer announcements (`kInv`) by requesting what they lack (bounded per
+connection) and serve `kGetData` from mempool with exactly one response
+per requested txid. This pull model fits Aurelia's dial-out sync
+architecture: mempools converge at each sync round, which is what makes
+compact-block reconstruction effective. Transactions that are not yet
+valid against the local tip (e.g. spending outputs not yet synced) are
+skipped without penalty and re-announced later. Operational counters are
+exposed at RPC `GET /relaystats`.

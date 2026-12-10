@@ -437,3 +437,65 @@ Unit **2516 checks PASS**; integration smoke PASS (`1b4dd567…`); compact sync
 sống PASS (digest khớp). Linux CI đợt F53: **run 48596994527 SUCCESS cả hai job** (release 4m25s,
 fuzz-tsan 5m02s gồm ASan/UBSan + fuzz + TSan trên code song song mới)
 — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48596994527
+
+
+### F54: transaction relay, mempool consistency, MMR spent-state completion
+
+**Transaction relay (inventory pull):** trên mỗi kết nối sync với peer v6+
+(sau khi đồng bộ block), node xin inventory mempool của peer (`kInv` rỗng),
+yêu cầu đúng các tx chưa có (`kGetData`, tối đa 256 lần thử/sync, hạn
+20s, theo batch 64), và nạp qua `accept_transaction` như mọi tx khác —
+tx chưa hợp lệ tại tip hiện tại (thiếu UTXO do chưa đồng bộ xong) bị bỏ
+qua vô hại và sẽ được announce lại ở vòng sync sau, phân biệt rõ "chưa
+biết/chưa đủ trạng thái" với "không hợp lệ". Server-side `handle_peer`
+cũng xử lý `kInv` từ peer (xin các tx thiếu, giới hạn 512/connection) và
+`kGetData` (trả đúng một response/tx theo thứ tự yêu cầu). Đếm chống lạm
+dụng: inventory/getdata sai định dạng trừ peer-score như tx hỏng; payload
+có trần 2000 mục; mempool có trần 10000 tx / 256MiB từ trước.
+Kiểm chứng sống hai node: node B sync từ A và log `mempool pull: 1 new
+transactions` với tx do `txbroadcast` gửi vào A trước đó — mempool hai
+node hội tụ qua các vòng dial 15s, không cần cơ chế push-registry mới
+không khớp mô hình kết nối của Aurelia.
+
+**Compact reconstruction theo độ ấm mempool** (64 tx ML-DSA, full block
+344.195B): ấm 0% → wire 345.027B (**+0,2%** overhead, gồm cả các tx xin bổ
+sung); ấm 50% → 172.931B (**−49,8%**); ấm 100% → 835B (**−99,8%**).
+Counters vận hành qua RPC `GET /relaystats` (attempts/success/fallbacks/
+missing/inv_pulled/mempool size).
+
+**Mempool reorg-restore:** khi tip chuyển sang branch không chứa tip cũ,
+các tx của branch bị ngắt được nạp lại vào mempool theo thứ tự cũ→mới qua
+`accept_transaction` (tự lọc trùng đột/không còn hợp lệ). Test cả hai
+trường hợp: fork không xung đột → tx trở lại mempool; fork xung đột
+(chi cùng UTXO) → tx không trở lại.
+
+**MMR spent-state correctness (định nghĩa lại):** UTXO leaf gắn toàn bộ
+coin (membership = coin chính xác đó tồn tại trong tập unspent theo đúng
+thứ tự append); spent leaf gắn outpoint (membership = outpoint đã bị tiêu
+thụ trong lịch sử đã theo dõi); MMR không chứng minh non-membership.
+`spent_complete` phân biệt lịch sử đầy đủ từ genesis với lịch sử bị cắt
+bởi prune horizon và được persist cùng file. Khi mất file `.mmr`,
+NodeContext rebuild spent từ canonical chain đi qua storage bodies tới
+genesis (differential test: spent set sau rebuild khớp tập input đã chi
+tiêu của chain chuẩn từng outpoint; outpoint chưa chi tiêu không có proof).
+Trước F54 đường rebuild này để trống spent — nay đã lấp kín cho chuỗi
+chưa prune; sau prune chỉ rebuild được phần còn giữ lại và cờ
+`spent_complete=false` nói rõ điều đó ở RPC `/mmrroot`.
+
+**Storage lifecycle:** file v1 = 64B×(số leaf) + peaks + checksum
+(đo 110.000 leaf → 7,04MB; save 60ms; load replay 1,13s tại 100k leaf —
+chi phí khởi động tuyến tính theo số UTXO, là đánh đổi đã ghi rõ).
+Xoay vòng: giữ tối đa 2 thế hệ (chính + `.bak`), `.tmp` dở dang bị bỏ qua,
+hỏng checksum/peaks thì fallback `.bak` rồi mới rebuild từ chain.
+
+**Block processing:** validate_block chuyển hẳn sang read-through overlay
+(không chép UTXO set ở cả phase C), materialize post-view chỉ khi caller
+xin; ChainState có fast-path cho block nối tiếp tip (validate trên overlay
+của tip_utxo_, áp dụng trực tiếp sau khi hợp lệ — thất bại không chạm
+trạng thái). Đo trên tập 100.000 UTXO: validate 1 spend tx từ
+**30,96ms/block → 0,16ms/block** ở đường không-không-post-view; đường
+reorg giữ nguyên cơ chế chép như cũ. Thứ tự lỗi và ngữ nghĩa không đổi
+(toàn bộ suite PASS, 3286 checks).
+
+Unit sau F54: **3286 checks / 0 failures**; ctest Release PASS; integration
+smoke PASS (`48f6c957…`). Linux CI: xem run mới nhất của commit F54.

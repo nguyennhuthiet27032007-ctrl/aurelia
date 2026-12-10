@@ -297,3 +297,14 @@
   format v1 có checksum + replay-verify peaks, lưu atomic tmp/bak,
   NodeContext duy trì/rebuild đúng ngữ nghĩa, RPC /mmrroot; vẫn ngoài
   consensus path theo thiết kế.
+
+- T-84 Inventory transaction relay (F54): **DONE** — kInv/kGetData, pull
+  sau block sync (<=256/sync, deadline 20s), server-side announce handling
+  có giới hạn, counters qua /relaystats; live 2-node pull PASS.
+- T-85 Mempool reorg restore (F54): **DONE** — tx của branch bị ngắt nạp
+  lại nếu còn hợp lệ; test cả hai trường hợp xung đột/không xung đột.
+- T-86 MMR spent rebuild + completeness (F54): **DONE** — rebuild từ
+  canonical chain qua storage bodies tới genesis; spent_complete persist
+  và công bố qua RPC; differential test khớp tập chi tiêu chuẩn.
+- T-87 Validate overlay + tip fast-path (F54): **DONE** — không chép UTXO
+  set ở đường nối tip (31ms -> 0,16ms/block tại 100k UTXO); reorg giữ đường cũ.
