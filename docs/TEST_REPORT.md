@@ -660,7 +660,8 @@ sao lưu/phục hồi, nâng cấp, xử lý sự cố — mọi thao tác đã 
 mạng riêng cục bộ) và `scripts/make_release_linux.sh` (đối xứng bản Windows,
 kèm SHA256SUMS và tuỳ chọn ký GPG).
 
-Unit sau đợt này: **3503 checks PASS** (trước các test bổ sung của F58).
+Unit sau đợt này: **3503 checks PASS**. Linux CI đợt F58–F60: **run 48676440085
+SUCCESS cả hai job** — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48676440085
 **Soak regression 900s (script epilogue mới):** 1981 vòng push, 395 resync,
 2 transfer (miner thường xuyên thiếu spendable trên fork cục bộ — hành vi
 script đã biết), 13 chaos kill/restart B theo lịch script; tại deadline

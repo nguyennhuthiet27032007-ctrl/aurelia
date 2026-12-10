@@ -335,7 +335,7 @@
   hội tụ 4 storage cùng height 356/digest sau khi seed-sync từ node dài nhất
   (script thô báo digests_equal=False tại thời điểm cắt fork, đúng artefakt đã biết).
 
-- T-97 Persist-failure rollback (F58): **DONE** — accept_block_persist
+- T-97 Persist-failure rollback (F58): **DONE** — Linux CI xanh run `48676440085`; — accept_block_persist
   rollback tip + forget entry khi ghi đĩa thất bại; unit test phủ rollback/forget.
 - T-98 Ghi file bền vững dùng chung (F58): **DONE** — write_file_atomic
   (fd + fsync/_commit + rotate bak + dir fsync POSIX) cho MMR/SMT/manifest;
