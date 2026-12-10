@@ -113,4 +113,4 @@
 
 ## 4. Kết luận
 
-Sau 47 bản sửa (F1–F47), toàn bộ unit test hiện có **đạt 2043/2043**. Mã nguồn vẫn ở trạng thái MVP/regtest như `README.md` mô tả — các mục 3 ở trên là điều kiện tiên quyết trước khi public, cùng với lộ trình trong `BAN_KE_HOACH.md` (P2P production hoàn chỉnh, CA certificates cho production, fuzzing coverage-guided, independent audit).
+Sau 47 bản sửa (F1–F47), toàn bộ unit test hiện có **đạt 2045/2045**. Mã nguồn vẫn ở trạng thái MVP/regtest như `README.md` mô tả — các mục 3 ở trên là điều kiện tiên quyết trước khi public, cùng với lộ trình trong `BAN_KE_HOACH.md` (P2P production hoàn chỉnh, CA certificates cho production, fuzzing coverage-guided, independent audit).
