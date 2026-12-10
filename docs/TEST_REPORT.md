@@ -575,4 +575,5 @@ bounds, AUTH2 challenge, compact/inventory caps, storage checksum/rotation.
 
 Unit sau F56: **3450 checks PASS** (không tăng số lượng vì không có test
 hình thức mới ngoài phần witness đi kèm kiểm chứng sống); Release build +
-ctest + integration smoke PASS. Linux CI của đợt này: xem run mới nhất.
+ctest + integration smoke PASS. Linux CI đợt F56: **run 48612216806 SUCCESS
+cả hai job** — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48612216806

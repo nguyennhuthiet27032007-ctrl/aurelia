@@ -320,7 +320,7 @@
   cần batch-build từ khóa đã sắp xếp hoặc disk-backed nodes trước khi
   dùng ở mức triệu UTXO. Stateless witness sync tự động chưa có.
 
-- T-92 Witness sync (F56): **DONE** — kWitnessReq/kWitness + CLI witness,
+- T-92 Witness sync (F56): **DONE** — Linux CI xanh run `48612216806`; — kWitnessReq/kWitness + CLI witness,
   verify proof với root trong response; live test present/absent PASS.
 - T-93 Combine/cache tối ưu (F56): **DONE** — thread-local EVP context dùng
   chung cho MMR/SMT combiners; SMT insert ~602us/op tại 30k (Debug) vẫn đắt
