@@ -263,7 +263,7 @@
 - T-23b Fuzzing dài hạn: coverage-guided đã chạy thật 120s/2,85M runs không crash
   (CI); chiến dịch dài hơn (giờ/ngày) vẫn là việc nên làm trước mainnet — **PARTIAL**.
 
-- T-74 Network separation F50: **DONE trong code, chờ CI đợt này xác nhận** —
+- T-74 Network separation F50: **DONE** — Linux CI xanh run `48583611607`; —
   magic/prefix/genesis/chain riêng theo mạng, `--network` chọn mạng, storage
   stamp chống mở nhầm, hello genesis + AUTH2 binding, dual-stack IPv6,
   RPC/explorer theo mạng. 2093 checks PASS local.

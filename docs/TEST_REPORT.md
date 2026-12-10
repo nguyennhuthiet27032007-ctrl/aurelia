@@ -330,5 +330,6 @@ loopback trên testnet PASS; client regtest nối server testnet bị từ chố
 `bad magic (wrong network?)`; integration smoke PASS với release binary.
 Giá trị nhận diện testnet vẫn là PROPOSED (`docs/PUBLIC_TESTNET_PARAMETERS.md`),
 chưa tạo genesis testnet chính thức, mainnet genesis/consensus không đổi.
-Kết quả Linux CI cho đợt này: xem run được tham chiếu ở mục F49 phía trên
-và trạng thái mới nhất trên GitHub Actions của commit F50.
+Linux CI đợt F50: **run 48583611607 SUCCESS cả hai job** (release 7m47s gồm
+unit+integration+reproducible; fuzz-tsan 4m28s gồm ASan/UBSan unit, libFuzzer 120s,
+TSan unit) — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48583611607
