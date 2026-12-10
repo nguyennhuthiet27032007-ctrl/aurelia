@@ -49,6 +49,13 @@ enum class NetMessageType : uint16_t {
     kGetCompactBlock = 19,
     kGetBlockTx = 20,
     kBlockTx = 21,
+    // Transaction inventory relay (F54). kInv announces txids (empty =
+    // "send me your inventory"); kGetData requests specific txids and the
+    // peer answers with one kTx (or kTxNotFound) per requested txid, in
+    // request order. Pulled during sync connections so mempools converge
+    // between sync rounds and compact reconstruction stays warm.
+    kInv = 22,
+    kGetData = 23,
 };
 
 struct NetMessage {
@@ -117,5 +124,10 @@ bool decode_blocktx_request(const Bytes& payload, uint64_t& height, std::vector<
                             std::string& err);
 Bytes encode_blocktx_response(const std::vector<Transaction>& txs);
 bool decode_blocktx_response(const Bytes& payload, std::vector<Transaction>& txs, std::string& err);
+
+// Inventory payloads (kInv / kGetData): compact_size count + Hash256 each.
+// Empty inventory = inventory request (kInv only).
+Bytes encode_inventory(const std::vector<Hash256>& txids);
+bool decode_inventory(const Bytes& payload, std::vector<Hash256>& txids, std::string& err);
 
 } // namespace aurelia

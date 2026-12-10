@@ -646,6 +646,7 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
     // connection is dropped. Syntactically valid but mempool-rejected
     // transactions are NOT penalized (they may be valid for another tip).
     int peer_score = 100;
+    size_t inv_wants = 0; // cumulative kGetData requests issued for kInv announcements (F54 cap)
     while (true) {
         NetMessage msg;
         if (!conn.recv_message(msg, err)) break;
@@ -769,6 +770,73 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
             }
             (void)send_net_message(conn, NetMessageType::kHeaders,
                                    encode_headers_payload(headers), err);
+        } else if (msg.type == NetMessageType::kInv) {
+            std::vector<Hash256> txids;
+            std::string derr;
+            if (!decode_inventory(msg.payload, txids, derr)) {
+                if ((peer_score -= 15) <= 0) {
+                    std::cerr << "peer score exhausted (malformed inventory)\n";
+                    { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                    ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                    break;
+                }
+            } else if (txids.empty()) {
+                // Inventory request: answer with our mempool txids (cap 2000,
+                // txid order from the mempool map).
+                std::vector<Hash256> mine;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                    mine = node.mempool().txids();
+                }
+                if (mine.size() > 2000) mine.resize(2000);
+                (void)send_net_message(conn, NetMessageType::kInv, encode_inventory(mine), err);
+            } else {
+                // Announcement: request only what we lack, bounded per connection.
+                std::vector<Hash256> want;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                    for (const auto& id : txids) {
+                        if (inv_wants >= 512) break;
+                        if (!node.mempool().get(id)) {
+                            want.push_back(id);
+                            ++inv_wants;
+                        }
+                    }
+                }
+                if (!want.empty()) {
+                    (void)send_net_message(conn, NetMessageType::kGetData, encode_inventory(want), err);
+                }
+            }
+        } else if (msg.type == NetMessageType::kGetData) {
+            std::vector<Hash256> txids;
+            std::string derr;
+            if (!decode_inventory(msg.payload, txids, derr)) {
+                if ((peer_score -= 15) <= 0) {
+                    std::cerr << "peer score exhausted (malformed getdata)\n";
+                    { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                    ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                    break;
+                }
+                continue;
+            }
+            // Exactly one response per requested txid, in request order:
+            // kTx when held in mempool, kTxNotFound otherwise.
+            std::vector<std::optional<Transaction>> answers;
+            answers.reserve(txids.size());
+            {
+                std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                for (const auto& id : txids) {
+                    const Transaction* tx = node.mempool().get(id);
+                    answers.push_back(tx ? std::optional<Transaction>(*tx) : std::nullopt);
+                }
+            }
+            for (auto& answer : answers) {
+                if (answer) {
+                    (void)send_net_message(conn, NetMessageType::kTx, answer->serialize_full(), err);
+                } else {
+                    (void)send_net_message(conn, NetMessageType::kTxNotFound, {}, err);
+                }
+            }
         } else if (msg.type == NetMessageType::kTx) {
             Transaction tx;
             if (tx.deserialize_full(msg.payload)) {
@@ -1677,6 +1745,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
             // full validation below either way — compact data is transport,
             // never trust.
             if (remote.version >= 6) {
+                node.count_compact_attempt();
                 Writer cw;
                 cw.u64(h);
                 bool compact_ok = false;
@@ -1703,6 +1772,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                                 std::vector<std::optional<Transaction>> filled;
                                 std::vector<uint32_t> missing;
                                 reconstruct_compact_block(cb, available, filled, missing);
+                                node.count_compact_missing(missing.size());
                                 bool assembled_ok = true;
                                 if (!missing.empty()) {
                                     NetMessage rm;
@@ -1742,7 +1812,9 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                 }
                 if (compact_ok) {
                     have_block = true;
+                    node.count_compact_success();
                 } else {
+                    node.count_compact_fallback();
                     err.clear(); // fall back to the full-block fetch below (bounded: one fallback)
                 }
             }
@@ -1776,6 +1848,72 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         }
         if (headers.size() < 2000) break;
     }
+    // Inventory pull (F54): warm the local mempool from this peer so compact
+    // block reconstruction hits more often. Bounded (<=256 fetches, 20s
+    // deadline, batches of 64); any failure is non-fatal to the sync.
+    // Transactions that fail validation against the *current* tip (e.g.
+    // spending outputs we have not synced yet) are skipped, not treated as
+    // peer malice: they may become valid after the block sync below and
+    // will be re-announced on a later round.
+    bool pull_desync = false;
+    if (remote.version >= 6) { // compact-capable peers also serve inventory (F54)
+        const auto pull_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        Writer iw;
+        iw.compact_size(0);
+        if (send_net_message(conn, NetMessageType::kInv, iw.take(), err)) {
+            NetMessage imsg;
+            if (recv_skip_gossip(conn, imsg, err, book) && imsg.type == NetMessageType::kInv) {
+                std::vector<Hash256> inv;
+                std::string ierr;
+                if (decode_inventory(imsg.payload, inv, ierr)) {
+                    std::vector<Hash256> unknowns;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                        for (const auto& id : inv) {
+                            if (!node.mempool().get(id)) unknowns.push_back(id);
+                        }
+                    }
+                    uint64_t pulled = 0;
+                    for (size_t base = 0; base < unknowns.size() && pulled < 256; ++base) {
+                        if (std::chrono::steady_clock::now() > pull_deadline) break;
+                        const size_t batch_end =
+                            std::min(unknowns.size(), base + 64);
+                        if (batch_end - base + pulled > 256) {
+                            // keep the per-sync fetch budget hard-capped
+                            if (pulled >= 256) break;
+                        }
+                        std::vector<Hash256> batch(unknowns.begin() + static_cast<std::ptrdiff_t>(base),
+                                                    unknowns.begin() + static_cast<std::ptrdiff_t>(batch_end));
+                        if (!send_net_message(conn, NetMessageType::kGetData, encode_inventory(batch), err)) break;
+                        bool batch_ok = true;
+                        bool& desync = pull_desync;
+                        for (size_t k = 0; k < batch.size(); ++k) {
+                            NetMessage tm;
+                            if (!recv_skip_gossip(conn, tm, err, book)) { batch_ok = false; desync = true; break; }
+                            if (tm.type == NetMessageType::kTxNotFound) continue;
+                            if (tm.type != NetMessageType::kTx) { batch_ok = false; desync = true; break; }
+                            Transaction tx;
+                            if (!tx.deserialize_full(tm.payload)) continue;
+                            std::string aerr;
+                            if (node.accept_transaction(tx, aerr)) ++pulled;
+                        }
+                        if (!batch_ok) break;
+                        base = batch_end - 1;
+                    }
+                    if (pulled > 0) {
+                        node.count_inv_pulled(pulled);
+                        std::cout << "mempool pull: " << pulled << " new transactions\n";
+                    }
+                }
+            }
+        }
+        err.clear();
+        if (pull_desync) {
+            err = "inventory pull desynchronized connection; aborting sync";
+            return false;
+        }
+    }
+
     if (book) {
         // Best-effort address gossip: ask the peer for its known endpoints
         // and learn any new ones (persisted + dialed by book_learn).

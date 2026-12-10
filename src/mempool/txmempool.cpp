@@ -77,6 +77,13 @@ const Transaction* TxMempool::get(const Hash256& txid) const {
     return it == txs_.end() ? nullptr : &it->second;
 }
 
+std::vector<Hash256> TxMempool::txids() const {
+    std::vector<Hash256> out;
+    out.reserve(txs_.size());
+    for (const auto& [id, tx] : txs_) out.push_back(id);
+    return out;
+}
+
 std::vector<Transaction> TxMempool::transactions() const {
     std::vector<Transaction> out;
     out.reserve(txs_.size());

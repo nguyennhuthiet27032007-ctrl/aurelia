@@ -24,6 +24,8 @@ public:
     size_t purge_expired(std::chrono::steady_clock::time_point cutoff);
     const Transaction* get(const Hash256& txid) const;
     std::vector<Transaction> transactions() const;
+    // Txids only (no transaction copies) for inventory announcements.
+    std::vector<Hash256> txids() const;
     std::vector<Transaction> select_for_block(const CoinsView& view, size_t max_count) const;
     void clear();
     size_t size() const { return txs_.size(); }

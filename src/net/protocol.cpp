@@ -305,4 +305,36 @@ bool decode_blocktx_response(const Bytes& payload, std::vector<Transaction>& txs
     }
 }
 
+
+Bytes encode_inventory(const std::vector<Hash256>& txids) {
+    Writer w;
+    w.compact_size(txids.size());
+    for (const auto& id : txids) w.bytes(id);
+    return w.take();
+}
+
+bool decode_inventory(const Bytes& payload, std::vector<Hash256>& txids, std::string& err) {
+    Reader r(payload);
+    txids.clear();
+    try {
+        const size_t count = r.compact_size();
+        if (count > 2000 || r.remaining() != count * 32) {
+            err = "bad inventory count";
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            Hash256 id;
+            if (!r.bytes_into(id)) {
+                err = "truncated inventory";
+                return false;
+            }
+            txids.push_back(id);
+        }
+        return true;
+    } catch (const SerializeError&) {
+        err = "malformed inventory payload";
+        return false;
+    }
+}
+
 } // namespace aurelia
