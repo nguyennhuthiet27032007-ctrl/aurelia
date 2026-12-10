@@ -371,6 +371,10 @@ Windows, cùng máy/workload (`.tmp/bench_f52.cpp`, binary Debug-config):
   **67.6ms tổng (~68µs/proof)** sau khi thêm internal-node store + leaf-index
   (trước tối ưu: 1188ms do segment recompute + scan tuyến tính).
 
+Linux CI đợt F52: **run 48592120731 SUCCESS cả hai job** (release 4m24s,
+fuzz-tsan 5m02s gồm ASan/UBSan + libFuzzer 120s + TSan trên code song song mới)
+— https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48592120731
+
 Unit test sau F52: **2422 checks / 0 failures** (từ 2093; tăng từ test
 equivalence song song hoá và accumulator). Nghiên cứu đối chiếu và phân
 loại ý tưởng: `docs/CORE_RESEARCH_F52.md`.

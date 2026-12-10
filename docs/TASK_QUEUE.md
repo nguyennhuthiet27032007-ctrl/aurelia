@@ -278,7 +278,7 @@
 - T-77 Signature cache + parallel pre-verify (F52): **DONE** — cache xác
   định có giới hạn trong `signature_verify`; song song hoá tiền-xác-thực
   chữ ký trong `validate_block` giữ nguyên ngữ nghĩa tuần tự; test
-  equivalence PASS, 2422 checks. Benchmark ở TEST_REPORT mục F52.
+  equivalence PASS, 2422 checks; Linux CI xanh run `48592120731`. Benchmark ở TEST_REPORT mục F52.
 - T-78 UTXO MMR accumulator: **PROTOTYPE** — module độc lập + property test
   PASS (membership/spent/rollback/rebuild); chưa vào consensus/snapshot.
   Việc production hoá (persist peaks/leaves, snapshot v3) chờ đặc tả riêng.
