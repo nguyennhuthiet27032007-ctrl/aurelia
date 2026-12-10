@@ -298,7 +298,7 @@
   NodeContext duy trì/rebuild đúng ngữ nghĩa, RPC /mmrroot; vẫn ngoài
   consensus path theo thiết kế.
 
-- T-84 Inventory transaction relay (F54): **DONE** — kInv/kGetData, pull
+- T-84 Inventory transaction relay (F54): **DONE** — Linux CI xanh run `48602385299`; — kInv/kGetData, pull
   sau block sync (<=256/sync, deadline 20s), server-side announce handling
   có giới hạn, counters qua /relaystats; live 2-node pull PASS.
 - T-85 Mempool reorg restore (F54): **DONE** — tx của branch bị ngắt nạp

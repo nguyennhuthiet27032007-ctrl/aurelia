@@ -498,4 +498,6 @@ reorg giữ nguyên cơ chế chép như cũ. Thứ tự lỗi và ngữ nghĩa 
 (toàn bộ suite PASS, 3286 checks).
 
 Unit sau F54: **3286 checks / 0 failures**; ctest Release PASS; integration
-smoke PASS (`48f6c957…`). Linux CI: xem run mới nhất của commit F54.
+smoke PASS (`48f6c957…`). Linux CI đợt F54: **run 48602385299 SUCCESS cả hai job**
+(release 4m35s, fuzz-tsan 5m35s gồm ASan/UBSan + fuzz + TSan)
+— https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48602385299
