@@ -100,8 +100,16 @@ static void ip_handshake_reset(const std::string& ip) {
 }
 static void on_shutdown_signal(int) { g_shutdown = true; }
 
+// Active network for this process (F50). Defaults to regtest for backward
+// compatibility with every existing invocation/script; --network or
+// AURELIA_NETWORK selects another network explicitly. Never falls back to
+// mainnet silently: unknown names are rejected in main() before dispatch.
+static const ConsensusParams* g_active_params = &regtest_params();
+static const ConsensusParams& active_params() { return *g_active_params; }
+
 static void print_usage(const char* argv0) {
     std::cout << "usage:\n"
+              << "  " << argv0 << " [--network mainnet|testnet|regtest] <command> [args]  (default network: regtest; env AURELIA_NETWORK also works)\n"
               << "  " << argv0 << " info [chain_id]\n"
               << "  " << argv0 << " demo <blocks> [chain_id]\n"
               << "  " << argv0 << " serve <port> [storage_path]\n"
@@ -125,7 +133,7 @@ static void print_usage(const char* argv0) {
 }
 
 static int cmd_utxodigest(const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     bool ok = storage_path.empty() ? node.initialize(err)
@@ -142,7 +150,7 @@ static int cmd_utxodigest(const std::string& storage_path) {
 }
 
 static int cmd_stats(const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     bool ok = storage_path.empty() ? node.initialize(err)
@@ -189,7 +197,8 @@ static int cmd_info(uint32_t chain_id) {
     const ConsensusParams* selected = select_params(chain_id);
     if (!selected) {
         std::cerr << "unknown chain_id " << chain_id << " (valid: "
-                  << mainnet_params().chain_id << "=mainnet params, "
+                  << mainnet_params().chain_id << "=mainnet, "
+                  << testnet_params().chain_id << "=testnet, "
                   << regtest_params().chain_id << "=regtest)\n";
         return 1;
     }
@@ -214,7 +223,8 @@ static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
     const ConsensusParams* selected = select_params(chain_id);
     if (!selected) {
         std::cerr << "unknown chain_id " << chain_id << " (valid: "
-                  << mainnet_params().chain_id << "=mainnet params, "
+                  << mainnet_params().chain_id << "=mainnet, "
+                  << testnet_params().chain_id << "=testnet, "
                   << regtest_params().chain_id << "=regtest)\n";
         return 1;
     }
@@ -260,9 +270,12 @@ static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
 static HelloPayload make_hello(const NodeContext& node) {
     HelloPayload hello;
     hello.chain_id = node.chain_id();
-    hello.version = peer_auth_mode() != 0 ? 2 : kNetVersion;
+    // v4 = genesis-aware (AUTH2 still mandatory, as since v2). Gossip-capable
+    // clients raise this to 5 at their call sites.
+    hello.version = 4;
     hello.height = node.chain_height();
     hello.tip_hash = node.tip_hash();
+    hello.genesis_hash = genesis_hash_for(node.chain().params());
     std::random_device rd;
     hello.nonce = (static_cast<uint64_t>(rd()) << 32) ^ rd();
     return hello;
@@ -292,8 +305,44 @@ struct PeerBookState {
 static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& node, std::string& err,
                            const std::shared_ptr<PeerBookState>& book);
 
+// Canonical peer-book endpoint key (F50): IPv6 hosts are bracketed so
+// "[::1]:19001" stays unambiguous next to "127.0.0.1:19001".
+static std::string endpoint_key(const std::string& host, uint16_t port) {
+    if (host.find(':') != std::string::npos) return "[" + host + "]:" + std::to_string(port);
+    return host + ":" + std::to_string(port);
+}
+
+// Parses "host:port" or "[ipv6]:port". Unbracketed hosts containing ':'
+// (bare IPv6 without port separation) are rejected rather than misparsed.
+static bool parse_endpoint(const std::string& entry, std::string& host, uint16_t& port) {
+    std::string port_part;
+    if (!entry.empty() && entry[0] == '[') {
+        const size_t close = entry.find(']');
+        if (close == std::string::npos || close + 1 >= entry.size() || entry[close + 1] != ':') {
+            return false;
+        }
+        host = entry.substr(1, close - 1);
+        port_part = entry.substr(close + 2);
+    } else {
+        const size_t colon = entry.rfind(':');
+        if (colon == std::string::npos) return false;
+        host = entry.substr(0, colon);
+        if (host.find(':') != std::string::npos) return false;
+        port_part = entry.substr(colon + 1);
+    }
+    if (host.empty() || port_part.empty()) return false;
+    try {
+        const long v = std::stol(port_part);
+        if (v < 1 || v > 65535) return false;
+        port = static_cast<uint16_t>(v);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 static void dial_peer_loop(const std::shared_ptr<PeerBookState>& book, std::string host, uint16_t sport) {
-    const std::string entry = host + ":" + std::to_string(sport);
+    const std::string entry = endpoint_key(host, sport);
     int consecutive_failures = 0;
     bool gave_up = false;
     while (!g_shutdown) {
@@ -354,7 +403,7 @@ static void dial_peer_loop(const std::shared_ptr<PeerBookState>& book, std::stri
 
 static void book_spawn_dial(const std::shared_ptr<PeerBookState>& book, const std::string& host,
                             uint16_t sport) {
-    const std::string entry = host + ":" + std::to_string(sport);
+    const std::string entry = endpoint_key(host, sport);
     {
         std::lock_guard<std::mutex> lock(book->mutex);
         if (book->outbound >= 16) return;
@@ -362,7 +411,8 @@ static void book_spawn_dial(const std::shared_ptr<PeerBookState>& book, const st
         if (qit != book->quality.end() && qit->second < 0.2) return; // low-quality peer: don't spend dial slots
         // Eclipse resistance: at most 2 concurrent outbound dials per host.
         int same_host = 0;
-        const std::string prefix = host + ":";
+        const std::string prefix =
+            host.find(':') != std::string::npos ? "[" + host + "]:" : host + ":";
         for (const auto& d : book->dialing) {
             if (d.rfind(prefix, 0) == 0) ++same_host;
         }
@@ -393,7 +443,7 @@ static bool book_learn(const std::shared_ptr<PeerBookState>& book, const std::st
         const auto u = static_cast<unsigned char>(c);
         if (u <= 32 || u == 127) return false;
     }
-    const std::string entry = host + ":" + std::to_string(sport);
+    const std::string entry = endpoint_key(host, sport);
     bool added = false;
     bool should_dial = false;
     {
@@ -468,15 +518,9 @@ static bool send_addr_snapshot(TcpConnection& conn, const std::shared_ptr<PeerBo
         std::lock_guard<std::mutex> lock(book->mutex);
         for (const auto& entry : book->known) {
             if (snapshot.size() >= 16) break;
-            const size_t colon = entry.rfind(':');
-            if (colon == std::string::npos) continue;
+            std::string ehost;
             uint16_t pnum = 0;
-            try {
-                pnum = static_cast<uint16_t>(std::stoul(entry.substr(colon + 1)));
-            } catch (...) {
-                continue;
-            }
-            if (pnum != 0) snapshot.emplace_back(entry.substr(0, colon), pnum);
+            if (parse_endpoint(entry, ehost, pnum)) snapshot.emplace_back(ehost, pnum);
         }
     }
     Writer w;
@@ -550,21 +594,14 @@ static void discovery_loop(const std::shared_ptr<PeerBookState>& book) {
         int queried = 0;
         for (const auto& entry : candidates) {
             if (queried >= 3 || g_shutdown) break;
-            const size_t colon = entry.rfind(':');
-            if (colon == std::string::npos) continue;
-            const std::string host = entry.substr(0, colon);
+            std::string host;
             uint16_t sport = 0;
-            try {
-                sport = static_cast<uint16_t>(std::stoul(entry.substr(colon + 1)));
-            } catch (...) {
-                continue;
-            }
-            if (sport == 0) continue;
+            if (!parse_endpoint(entry, host, sport)) continue;
             TcpConnection conn;
             std::string err;
             if (!conn.connect_to(host, sport, err)) continue;
             HelloPayload hello = make_hello(*book->node);
-            hello.version = 3; // gossip-capable client
+            hello.version = 5; // genesis-aware + gossip-capable client
             HelloPayload remote;
             if (!perform_hello(conn, hello, remote, err)) continue;
             Writer w;
@@ -596,7 +633,7 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
     }
     ip_handshake_reset(conn.peer_address());
     std::cout << "peer height=" << remote.height << " nonce=" << remote.nonce << "\n";
-    if (book && remote.version >= 3) {
+    if (book && remote.version >= 5) {
         // Gossip-capable peer (v3 sync client): share our known endpoints
         // unsolicited-newstyle. Clients below v3 never receive unsolicited
         // messages, so their request/response flows cannot break.
@@ -739,8 +776,14 @@ static bool decode_headers_payload(const Bytes& payload, std::vector<BlockHeader
 static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& node, std::string& err,
                            const std::shared_ptr<PeerBookState>& book = nullptr);
 
-static int cmd_serve(uint16_t port, const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+static int cmd_serve(uint16_t port_arg, const std::string& storage_path) {
+    const ConsensusParams& params = active_params();
+    const uint16_t port = port_arg != 0 ? port_arg : params.default_p2p_port;
+    if (port == 0) {
+        std::cerr << "no P2P port given and network " << params.network_name
+                  << " has no default\n";
+        return 1;
+    }
     // Heap-owned so detached peer threads keep the node alive by shared_ptr
     // capture instead of referencing this stack frame.
     auto node_ptr = std::make_shared<NodeContext>(params);
@@ -804,17 +847,10 @@ static int cmd_serve(uint16_t port, const std::string& storage_path) {
         if (!storage_path.empty()) book->file = storage_path + ".peers";
         std::vector<std::pair<std::string, uint16_t>> dial;
         auto consider = [&](const std::string& entry, bool from_file) {
-            const size_t colon = entry.rfind(':');
-            if (colon == std::string::npos || colon + 1 >= entry.size()) return;
+            std::string host;
             uint16_t sport = 0;
-            try {
-                sport = static_cast<uint16_t>(std::stoul(entry.substr(colon + 1)));
-            } catch (...) {
-                return;
-            }
-            if (sport == 0) return;
-            const std::string host = entry.substr(0, colon);
-            const std::string key = host + ":" + std::to_string(sport);
+            if (!parse_endpoint(entry, host, sport)) return;
+            const std::string key = endpoint_key(host, sport);
             std::lock_guard<std::mutex> lock(book->mutex);
             if (book->known.insert(key).second) {
                 dial.emplace_back(host, sport);
@@ -894,7 +930,7 @@ static int cmd_serve(uint16_t port, const std::string& storage_path) {
 
 static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
                     const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     bool ok = storage_path.empty() ? node.initialize(err)
@@ -945,8 +981,14 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
     return 0;
 }
 
-static int cmd_rpc(uint16_t port, const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+static int cmd_rpc(uint16_t port_arg, const std::string& storage_path) {
+    const ConsensusParams& params = active_params();
+    const uint16_t port = port_arg != 0 ? port_arg : params.default_rpc_port;
+    if (port == 0) {
+        std::cerr << "no RPC port given and network " << params.network_name
+                  << " has no default\n";
+        return 1;
+    }
     auto node_ptr = std::make_shared<NodeContext>(params);
     NodeContext& node = *node_ptr;
     std::string err;
@@ -1045,7 +1087,7 @@ static int cmd_wallet_restore(const std::string& backup_path, const std::string&
 }
 
 static int cmd_wallet_new(const std::string& path, const std::string& alg_arg) {
-    auto key = create_wallet_key(wallet_alg_arg(alg_arg));
+    auto key = create_wallet_key(wallet_alg_arg(alg_arg), active_params().address_prefix);
     if (!key) {
         std::cerr << "key generation failed\n";
         return 1;
@@ -1061,7 +1103,7 @@ static int cmd_wallet_new(const std::string& path, const std::string& alg_arg) {
 
 static int cmd_wallet_newenc(const std::string& path, const std::string& password,
                              const std::string& alg_arg) {
-    auto key = create_wallet_key(wallet_alg_arg(alg_arg));
+    auto key = create_wallet_key(wallet_alg_arg(alg_arg), active_params().address_prefix);
     if (!key) {
         std::cerr << "key generation failed\n";
         return 1;
@@ -1146,8 +1188,9 @@ static int cmd_wallet_send(const std::string& wallet_path, const std::string& to
     }
     SignatureAlgorithm to_alg = SignatureAlgorithm::kNone;
     Bytes to_commitment;
-    if (!decode_address(to_address, to_alg, to_commitment)) {
-        std::cerr << "invalid recipient address\n";
+    if (!decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
+        std::cerr << "invalid recipient address for network " << active_params().network_name
+                  << " (expected prefix " << active_params().address_prefix << ")\n";
         return 1;
     }
     Bytes to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
@@ -1155,7 +1198,7 @@ static int cmd_wallet_send(const std::string& wallet_path, const std::string& to
         std::cerr << "cannot build recipient locking script\n";
         return 1;
     }
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     bool ok = storage_path.empty() ? node.initialize(err)
                                    : node.initialize_with_storage(storage_path, err);
@@ -1201,8 +1244,9 @@ static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::s
     }
     SignatureAlgorithm to_alg = SignatureAlgorithm::kNone;
     Bytes to_commitment;
-    if (!decode_address(to_address, to_alg, to_commitment)) {
-        std::cerr << "invalid recipient address\n";
+    if (!decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
+        std::cerr << "invalid recipient address for network " << active_params().network_name
+                  << " (expected prefix " << active_params().address_prefix << ")\n";
         return 1;
     }
     Bytes to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
@@ -1210,7 +1254,7 @@ static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::s
         std::cerr << "cannot build recipient locking script\n";
         return 1;
     }
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     bool ok = storage_path.empty() ? node.initialize(err)
                                    : node.initialize_with_storage(storage_path, err);
@@ -1253,7 +1297,7 @@ static int cmd_wallet_balance(const std::string& wallet_path, const std::string&
         std::cerr << "load wallet failed: " << err << "\n";
         return 1;
     }
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     bool ok = storage_path.empty() ? node.initialize(err)
                                    : node.initialize_with_storage(storage_path, err);
@@ -1283,7 +1327,7 @@ static int cmd_mine(uint64_t blocks, const std::string& wallet_path,
         std::cerr << "load wallet failed: " << err << "\n";
         return 1;
     }
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     bool ok = storage_path.empty() ? node.initialize(err)
                                    : node.initialize_with_storage(storage_path, err);
@@ -1313,7 +1357,7 @@ static int cmd_mine(uint64_t blocks, const std::string& wallet_path,
 
 static int cmd_fetch(const std::string& host, uint16_t port, uint64_t from, uint64_t to,
                      const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     bool ok = storage_path.empty() ? node.initialize(err)
@@ -1370,7 +1414,7 @@ static int cmd_fetch(const std::string& host, uint16_t port, uint64_t from, uint
 }
 
 static int cmd_gettx(const std::string& host, uint16_t port, const std::string& txid_hex) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     if (!node.initialize(err)) {
@@ -1469,7 +1513,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
     if (!conn.connect_to(host, port, err)) return false;
     HelloPayload remote;
     HelloPayload hello = make_hello(node);
-    if (book) hello.version = 3; // gossip-capable sync client
+    if (book) hello.version = 5; // genesis-aware + gossip-capable sync client
     if (!perform_hello(conn, hello, remote, err)) return false;
     if (remote.chain_id != params.chain_id) {
         err = "peer chain_id mismatch";
@@ -1614,7 +1658,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
 }
 
 static int cmd_sync(const std::string& host, uint16_t port, const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     bool ok = storage_path.empty() ? node.initialize(err)
@@ -1632,7 +1676,7 @@ static int cmd_sync(const std::string& host, uint16_t port, const std::string& s
 }
 
 static int cmd_headers(const std::string& host, uint16_t port, const std::string& storage_path) {
-    const ConsensusParams& params = regtest_params();
+    const ConsensusParams& params = active_params();
     NodeContext node(params);
     std::string err;
     if (!node.initialize(err)) {
@@ -1724,6 +1768,40 @@ int main(int argc, char** argv) {
     // and any other socket write inside OpenSSL's BIO layer).
     std::signal(SIGPIPE, SIG_IGN);
 #endif
+    // Network selection (F50): --network <name>|--network=<name> before the
+    // command, or AURELIA_NETWORK. Unknown names are refused outright; the
+    // default with neither specified stays regtest (existing behavior).
+    {
+        std::string network_name;
+        int consumed = 0;
+        if (argc >= 2 && std::string(argv[1]) == "--network") {
+            if (argc < 3) {
+                std::cerr << "--network requires a value (mainnet|testnet|regtest)\n";
+                return 1;
+            }
+            network_name = argv[2];
+            consumed = 2;
+        } else if (argc >= 2 && std::string(argv[1]).rfind("--network=", 0) == 0) {
+            network_name = std::string(argv[1]).substr(10);
+            consumed = 1;
+        }
+        if (consumed == 0) {
+            if (const char* env = std::getenv("AURELIA_NETWORK")) network_name = env;
+        } else {
+            for (int i = 1; i + consumed < argc; ++i) argv[i] = argv[i + consumed];
+            argc -= consumed;
+            argv[argc] = nullptr;
+        }
+        if (!network_name.empty()) {
+            const ConsensusParams* selected = params_by_network_name(network_name);
+            if (!selected) {
+                std::cerr << "unknown network '" << network_name
+                          << "' (valid: mainnet, testnet, regtest)\n";
+                return 1;
+            }
+            g_active_params = selected;
+        }
+    }
     // std::stoul/std::stoull on argv below throw on malformed numbers; convert
     // that into a clean usage error instead of an uncaught-exception abort.
     try {
@@ -1741,7 +1819,7 @@ int main(int argc, char** argv) {
         return cmd_utxodigest(storage);
     }
     if (cmd == "info") {
-        uint32_t chain_id = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : regtest_params().chain_id;
+        uint32_t chain_id = argc >= 3 ? static_cast<uint32_t>(std::stoul(argv[2])) : active_params().chain_id;
         return cmd_info(chain_id);
     }
     if (cmd == "demo") {
@@ -1750,7 +1828,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         uint64_t blocks = std::stoull(argv[2]);
-        uint32_t chain_id = argc >= 4 ? static_cast<uint32_t>(std::stoul(argv[3])) : regtest_params().chain_id;
+        uint32_t chain_id = argc >= 4 ? static_cast<uint32_t>(std::stoul(argv[3])) : active_params().chain_id;
         return cmd_demo(blocks, chain_id);
     }
     if (cmd == "serve") {

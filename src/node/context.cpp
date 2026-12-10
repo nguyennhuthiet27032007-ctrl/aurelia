@@ -33,7 +33,7 @@ bool NodeContext::initialize(std::string& err) {
 
 bool NodeContext::initialize_with_storage(const std::string& path, std::string& err) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!storage_.open(path, true, err)) return false;
+    if (!storage_.open(path, true, err, chain_.params().chain_id)) return false;
     const uint64_t prune_through = storage_.prune_through();
     uint64_t snap_index = 0;
     BlockHeader snap_header;

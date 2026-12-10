@@ -93,7 +93,14 @@ static bool parse_wallet_stream(std::istream& in, WalletKey& key, std::string& e
         err = "wallet locking script mismatch";
         return false;
     }
-    std::string expected_address = encode_address(loaded.algorithm, loaded.keypair.public_key);
+    // Recompute with the prefix carried by the stored address itself so a
+    // wallet created for any network round-trips (the prefix is part of the
+    // address string); malformed lengths fall back to the default prefix
+    // and simply mismatch below.
+    const std::string stored_prefix =
+        loaded.address.size() >= 4 ? loaded.address.substr(0, 4) : "aur1";
+    std::string expected_address =
+        encode_address(loaded.algorithm, loaded.keypair.public_key, stored_prefix);
     if (expected_address != loaded.address) {
         err = "wallet address mismatch";
         return false;

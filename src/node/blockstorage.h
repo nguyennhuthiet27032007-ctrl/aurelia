@@ -35,7 +35,10 @@ public:
 
     // append=true opens (creating if needed) and keeps existing blocks;
     // append=false destroys any existing database at path first.
-    bool open(const std::string& path, bool append, std::string& err);
+    // Opens (or creates) storage for `chain_id`. A database stamped with a
+    // different chain id is refused (wrong-network database protection);
+    // legacy unstamped databases are treated as regtest (chain_id 2).
+    bool open(const std::string& path, bool append, std::string& err, uint32_t chain_id);
     // Opens an existing database without creating one.
     bool open_read(const std::string& path);
     bool append_block(const Block& block, std::string& err);

@@ -27,6 +27,8 @@ constexpr uint32_t kMaxBlockRecord = 16u * 1024u * 1024u;
 constexpr size_t kMaxSnapshotDecompressed = 256u * 1024u * 1024u;
 const std::string kCountKey = "meta/count";
 const std::string kVersionKey = "meta/version";
+const std::string kChainIdKey = "meta/chain_id"; // F50 network stamp
+constexpr uint64_t kLegacyChainId = 2; // unstamped pre-F50 databases are regtest
 // On-disk format version. An absent version key means a legacy database
 // written before versioning existed; writable opens upgrade it in place.
 constexpr uint64_t kStorageFormatVersion = 1;
@@ -255,7 +257,7 @@ uint64_t BlockStorage::stored_count() const {
     return decode_u64be(v);
 }
 
-bool BlockStorage::open(const std::string& path, bool append, std::string& err) {
+bool BlockStorage::open(const std::string& path, bool append, std::string& err, uint32_t chain_id) {
     close();
     path_ = path;
     // LevelDB::Open creates the leaf directory but not its parents; create
@@ -305,6 +307,43 @@ bool BlockStorage::open(const std::string& path, bool append, std::string& err) 
             err = "cannot stamp block storage version: " + vs.ToString();
             close();
             return false;
+        }
+    }
+    // Network stamp (F50): a database identifies the network it belongs to
+    // so a node configured for another network refuses it instead of
+    // silently replaying a foreign chain. Unstamped databases predate the
+    // stamp: they are legacy regtest (all pre-F50 writes were regtest), and
+    // are adopted (stamped) only by a regtest node; a mainnet/testnet node
+    // refuses them when they already contain data rather than guess.
+    {
+        uint64_t stamped_chain = 0;
+        const bool has_stamp = read_meta_u64(db_, kChainIdKey, stamped_chain);
+        if (has_stamp && stamped_chain != chain_id) {
+            err = "network mismatch: storage at " + path_ + " belongs to chain_id " +
+                  std::to_string(stamped_chain) + ", this node is chain_id " +
+                  std::to_string(chain_id) + " - refusing to open a wrong-network database";
+            close();
+            return false;
+        }
+        if (!has_stamp) {
+            const bool has_data = stored_count() > 0 ||
+                                  read_meta_u64(db_, kPruneKey, stamped_chain);
+            if (has_data && chain_id != kLegacyChainId) {
+                err = "network mismatch: unstamped legacy storage at " + path_ +
+                      " is assumed regtest (chain_id " + std::to_string(kLegacyChainId) +
+                      ") but this node is chain_id " + std::to_string(chain_id) +
+                      " - refusing to guess the network of existing data";
+                close();
+                return false;
+            }
+            leveldb::WriteOptions wo;
+            wo.sync = true;
+            const auto ss = db_->Put(wo, kChainIdKey, encode_u64be(chain_id));
+            if (!ss.ok()) {
+                err = "cannot stamp storage chain_id: " + ss.ToString();
+                close();
+                return false;
+            }
         }
     }
     read_only_ = false;

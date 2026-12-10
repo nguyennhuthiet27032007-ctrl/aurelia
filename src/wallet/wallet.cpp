@@ -18,10 +18,11 @@ static Bytes address_payload(SignatureAlgorithm alg, const Bytes& public_key) {
     return w.take();
 }
 
-std::string encode_address(SignatureAlgorithm alg, const Bytes& public_key) {
+std::string encode_address(SignatureAlgorithm alg, const Bytes& public_key,
+                           const std::string& prefix) {
     Bytes payload = address_payload(alg, public_key);
     Hash256 checksum_hash = sha3_256(payload);
-    std::string out = "aur1";
+    std::string out = prefix;
     char buf[5];
     std::snprintf(buf, sizeof(buf), "%04x", static_cast<unsigned>(static_cast<uint16_t>(alg)));
     out += buf;
@@ -30,8 +31,14 @@ std::string encode_address(SignatureAlgorithm alg, const Bytes& public_key) {
     return out;
 }
 
-bool decode_address(const std::string& address, SignatureAlgorithm& alg, Bytes& public_key_hash) {
-    if (address.size() != 4 + 4 + 64 + 8 || address.substr(0, 4) != "aur1") return false;
+std::string encode_address(SignatureAlgorithm alg, const Bytes& public_key) {
+    return encode_address(alg, public_key, "aur1");
+}
+
+bool decode_address(const std::string& address, SignatureAlgorithm& alg, Bytes& public_key_hash,
+                    const std::string& expected_prefix) {
+    if (expected_prefix.size() != 4) return false;
+    if (address.size() != 4 + 4 + 64 + 8 || address.substr(0, 4) != expected_prefix) return false;
     uint16_t alg_u16 = 0;
     try {
         size_t pos = 0;
@@ -58,15 +65,24 @@ bool decode_address(const std::string& address, SignatureAlgorithm& alg, Bytes& 
     return signature_algorithm_known(alg);
 }
 
-std::optional<WalletKey> create_wallet_key(SignatureAlgorithm alg) {
+bool decode_address(const std::string& address, SignatureAlgorithm& alg, Bytes& public_key_hash) {
+    return decode_address(address, alg, public_key_hash, "aur1");
+}
+
+std::optional<WalletKey> create_wallet_key(SignatureAlgorithm alg,
+                                           const std::string& address_prefix) {
     auto kp = signature_generate_keypair(alg);
     if (!kp) return std::nullopt;
     WalletKey key;
     key.algorithm = alg;
     key.keypair = *kp;
     key.locking_script = locking_script_for_key(key);
-    key.address = encode_address(alg, key.keypair.public_key);
+    key.address = encode_address(alg, key.keypair.public_key, address_prefix);
     return key;
+}
+
+std::optional<WalletKey> create_wallet_key(SignatureAlgorithm alg) {
+    return create_wallet_key(alg, "aur1");
 }
 
 Bytes locking_script_for_key(const WalletKey& key) {

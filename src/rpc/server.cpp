@@ -12,6 +12,7 @@
 
 #include "consensus/chainwork.h"
 #include "consensus/subsidy.h"
+#include "kernel/chainstate.h"
 #include "node/context.h"
 #include "wallet/wallet.h"
 #include "net/net.h"
@@ -245,7 +246,8 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
     const BlockHeader& tip = node.chain().tip().header;
     if (path == "/" || path == "/info" || path == "/health") {
         std::ostringstream os;
-        os << "{\"chain_id\":" << params.chain_id
+        os << "{\"network\":\"" << params.network_name << "\",\"genesis\":\""
+           << hex_encode(genesis_hash_for(params)) << "\",\"chain_id\":" << params.chain_id
            << ",\"height\":" << node.chain().height()
            << ",\"tip\":\"" << hex_encode(node.chain().tip_hash()) << "\""
            << ",\"utxos\":" << node.chain().utxo().size()
@@ -264,7 +266,8 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
     if (path == "/stats") {
         const ChainStats s = compute_chain_stats(node);
         std::ostringstream os;
-        os << "{\"chain_id\":" << s.chain_id
+        os << "{\"network\":\"" << params.network_name << "\",\"genesis\":\""
+           << hex_encode(genesis_hash_for(params)) << "\",\"chain_id\":" << s.chain_id
            << ",\"height\":" << s.height
            << ",\"tip\":\"" << s.tip_hex << "\""
            << ",\"issued\":" << s.issued
@@ -377,8 +380,8 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
         SignatureAlgorithm alg = SignatureAlgorithm::kNone;
         Bytes commitment;
         const std::string address = path.substr(9);
-        if (!decode_address(address, alg, commitment)) {
-            return {404, "{\"error\":\"bad address\"}"};
+        if (!decode_address(address, alg, commitment, params.address_prefix)) {
+            return {404, "{\"error\":\"bad address for this network\"}"};
         }
         const Bytes script = make_p2sig_locking_script_commitment(alg, commitment);
         unsigned __int128 balance = 0;
@@ -609,7 +612,9 @@ void RpcServer::handle_client(TcpConnection& conn) {
                  << "input{background:#222;color:#eee;border:1px solid #444;padding:.3em}"
                  << "button{background:#333;color:#eee;border:1px solid #666;padding:.3em}</style>"
                  << "</head><body><h1>Aurelia Explorer</h1><table>"
+                 << "<tr><th>network</th><td>" << params.network_name << "</td></tr>"
                  << "<tr><th>chain_id</th><td>" << params.chain_id << "</td></tr>"
+                 << "<tr><th>genesis</th><td>" << hex_encode(genesis_hash_for(params)) << "</td></tr>"
                  << "<tr><th>height</th><td>" << height << "</td></tr>"
                  << "<tr><th>tip</th><td><a href=\"/explorer/block/" << hex_encode(node_.chain().tip_hash())
                  << "\">" << hex_encode(node_.chain().tip_hash()) << "</a></td></tr>"
@@ -762,8 +767,8 @@ void RpcServer::handle_client(TcpConnection& conn) {
             SignatureAlgorithm alg = SignatureAlgorithm::kNone;
             Bytes commitment;
             const std::string address = target.substr(18);
-            if (!decode_address(address, alg, commitment)) {
-                (void)send_http_typed(conn, 404, "<h1>404 bad address</h1>", "text/html; charset=utf-8", err);
+            if (!decode_address(address, alg, commitment, node_.chain().params().address_prefix)) {
+                (void)send_http_typed(conn, 404, "<h1>404 bad address for this network</h1>", "text/html; charset=utf-8", err);
                 return;
             }
             const Bytes script = make_p2sig_locking_script_commitment(alg, commitment);
