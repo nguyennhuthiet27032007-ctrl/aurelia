@@ -262,3 +262,12 @@
   (unit test fail dưới ctest). Mỗi lỗi một commit riêng, không bỏ job/test nào.
 - T-23b Fuzzing dài hạn: coverage-guided đã chạy thật 120s/2,85M runs không crash
   (CI); chiến dịch dài hơn (giờ/ngày) vẫn là việc nên làm trước mainnet — **PARTIAL**.
+
+- T-74 Network separation F50: **DONE trong code, chờ CI đợt này xác nhận** —
+  magic/prefix/genesis/chain riêng theo mạng, `--network` chọn mạng, storage
+  stamp chống mở nhầm, hello genesis + AUTH2 binding, dual-stack IPv6,
+  RPC/explorer theo mạng. 2093 checks PASS local.
+- T-75 Chốt tham số Public Testnet: **EXTERNAL (owner)** — magic, prefix,
+  genesis timestamp/target, ports và thời điểm tạo genesis chính thức trong
+  `docs/PUBLIC_TESTNET_PARAMETERS.md` đều là PROPOSED chưa phê duyệt; chưa
+  có DNS seed/seed infrastructure/rpc faucet vận hành.

@@ -69,3 +69,17 @@ if the format version increased, rollback requires the pre-upgrade backup.
 - **Consensus bug suspected**: preserve the storage directory and logs
   untouched for analysis, do not delete; coordinate upgrade/rollback per
   `doc/UPGRADE_PROCESS.md`.
+
+
+## Network selection (F50)
+
+Choose the network explicitly per process: `aurelia --network testnet serve <port> <storage>`,
+`--network=<name>`, or env `AURELIA_NETWORK`. Omitting it defaults to
+regtest (existing behavior); unknown names are refused before any storage
+is touched. Storage directories are stamped with their chain_id: opening
+one network's database with another network selected fails with a
+`network mismatch` error and leaves data untouched — use a separate
+storage path per network. Port `0` for `serve`/`rpc` means the network's
+proposed default port. Testnet identity values are proposals pending
+owner approval (`docs/PUBLIC_TESTNET_PARAMETERS.md`); no public network
+is launched from them yet.

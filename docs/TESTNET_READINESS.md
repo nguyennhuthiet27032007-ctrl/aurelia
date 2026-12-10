@@ -78,7 +78,19 @@ bằng chứng Windows/regtest trừ khi ghi chú riêng.
 - VERIFIED một phần: upgrade/rollback bằng tay theo OPERATIONS.md đã có quy trình;
   ký release bằng GPG là EXTERNAL (chưa cấu hình key) — binary hiện unsigned.
 
-## 2. Chuẩn bị kỹ thuật cho Testnet (đề xuất, CHƯA kích hoạt)
+## 2. Chuẩn bị kỹ thuật cho Testnet — cập nhật F50
+
+Đã triển khai cơ chế tách mạng (chi tiết `docs/NETWORK_SEPARATION.md`,
+giá trị đề xuất ở `docs/PUBLIC_TESTNET_PARAMETERS.md`): tham số mạng tập
+trung trong `ConsensusParams` (magic/prefix/ports/data-dir/genesis theo
+mạng), `select_params` từ chối chain_id lạ, `--network`/env chọn mạng,
+storage đóng dấu chain_id và từ chối mở nhầm mạng, magic framing riêng,
+genesis hash trong hello + AUTH2, prefix địa chỉ riêng cho testnet (đề xuất),
+RPC/explorer hiển thị network+genesis, listener dual-stack IPv6.
+Testnet genesis (`577c9a2e…` từ tham số đề xuất) **chưa đóng băng** —
+mọi giá trị nhận diện testnet vẫn chờ owner phê duyệt.
+
+## 2 (bản cũ). Chuẩn bị kỹ thuật cho Testnet (đề xuất, CHƯA kích hoạt)
 
 Hiện trạng code (đã kiểm chứng bằng đọc source tại F49):
 - Chỉ có 2 bộ tham số: mainnet `chain_id=1`, regtest `chain_id=2`

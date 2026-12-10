@@ -192,6 +192,22 @@ static void test_wallet_address() {
     std::string bad = addr;
     bad[10] = (bad[10] == '0') ? '1' : '0';
     CHECK(!decode_address(bad, alg, commitment));
+    // F50: addresses are bound to their network prefix. A testnet-prefixed
+    // address decodes only as testnet and is rejected as mainnet/regtest
+    // (and vice versa), so funds cannot be aimed at the wrong network by
+    // pasting an address from another chain.
+    std::string taddr = encode_address(key->algorithm, key->keypair.public_key,
+                                       testnet_params().address_prefix);
+    CHECK(taddr.substr(0, 4) == testnet_params().address_prefix);
+    CHECK(decode_address(taddr, alg, commitment, testnet_params().address_prefix));
+    CHECK(!decode_address(taddr, alg, commitment, mainnet_params().address_prefix));
+    CHECK(!decode_address(taddr, alg, commitment, regtest_params().address_prefix));
+    CHECK(!decode_address(addr, alg, commitment, testnet_params().address_prefix));
+    auto tkey = create_wallet_key(SignatureAlgorithm::kEd25519Legacy,
+                                  testnet_params().address_prefix);
+    CHECK(tkey.has_value());
+    CHECK(tkey->address.substr(0, 4) == testnet_params().address_prefix);
+    CHECK(decode_address(tkey->address, alg, commitment, testnet_params().address_prefix));
 }
 
 static void test_biguint() {
@@ -272,9 +288,30 @@ static void test_pow_target() {
     // rejected (nullptr) instead of falling through to mainnet parameters.
     CHECK(select_params(mainnet_params().chain_id) == &mainnet_params());
     CHECK(select_params(regtest_params().chain_id) == &regtest_params());
+    CHECK(select_params(testnet_params().chain_id) == &testnet_params());
     CHECK(select_params(0) == nullptr);
-    CHECK(select_params(3) == nullptr);
+    CHECK(select_params(4) == nullptr);
     CHECK(select_params(9999) == nullptr);
+    CHECK(params_by_network_name("mainnet") == &mainnet_params());
+    CHECK(params_by_network_name("testnet") == &testnet_params());
+    CHECK(params_by_network_name("regtest") == &regtest_params());
+    CHECK(params_by_network_name("bogus") == nullptr);
+    CHECK(params_by_network_name("") == nullptr);
+    // F50 network identity separation: every network has distinct chain id,
+    // framing magic and genesis hash; testnet also has its own prefix.
+    CHECK(mainnet_params().network_magic != testnet_params().network_magic);
+    CHECK(mainnet_params().network_magic != regtest_params().network_magic);
+    CHECK(testnet_params().network_magic != regtest_params().network_magic);
+    CHECK(testnet_params().address_prefix != mainnet_params().address_prefix);
+    CHECK(testnet_params().chain_id != mainnet_params().chain_id);
+    CHECK(genesis_hash_for(mainnet_params()) != genesis_hash_for(testnet_params()));
+    CHECK(genesis_hash_for(mainnet_params()) != genesis_hash_for(regtest_params()));
+    CHECK(genesis_hash_for(testnet_params()) != genesis_hash_for(regtest_params()));
+    // Launched identities are pinned: mainnet/regtest genesis must never drift.
+    CHECK(hex_encode(genesis_hash_for(regtest_params())) ==
+          "226f65f57ba8aa9c758aca5488752b9601584916e75487c8fa2da923d618c269c582d4d00e0a4061c879c5dd4fa5fe0896fdfcc93d657a1b10ce3c179648bff1");
+    CHECK(hex_encode(genesis_hash_for(mainnet_params())) ==
+          "416a18538376fc0361369a192e44ed5de7e2b68a08949ffa6c096f5f5b134a1f11c37d95bfd78a41e6e458b03e3dcb28aa2986a94b63610b7f95d3dd14a04a8a");
 }
 
 static void test_chain_mine() {
@@ -674,6 +711,20 @@ static void test_net_protocol() {
     CHECK(decode_hello(hello_bytes, decoded));
     CHECK(decoded.chain_id == hello.chain_id && decoded.height == hello.height && decoded.nonce == hello.nonce);
     CHECK(decoded.tip_hash == hello.tip_hash);
+    // Genesis-aware hello (F50): genesis round-trips; a legacy hello without
+    // the genesis field decodes with zero genesis (rejected later, at the
+    // network-validation layer in perform_hello).
+    hello.genesis_hash = genesis_hash_for(regtest_params());
+    hello_bytes = encode_hello(hello);
+    CHECK(decode_hello(hello_bytes, decoded));
+    CHECK(decoded.genesis_hash == hello.genesis_hash);
+    {
+        Bytes legacy(hello_bytes.begin(), hello_bytes.end() - 64);
+        HelloPayload legacy_decoded;
+        CHECK(decode_hello(legacy, legacy_decoded));
+        CHECK(legacy_decoded.genesis_hash == Hash512{});
+        CHECK(legacy_decoded.chain_id == hello.chain_id);
+    }
 
     Block block;
     block.header.version = kBlockVersion1;
@@ -700,6 +751,21 @@ static void test_net_protocol() {
     Bytes bad = msg;
     bad[0] ^= 0xff;
     CHECK(!decode_message(bad, out, err));
+
+    // Per-network framing magic (F50): a message framed for one network must
+    // not decode under another network's magic, and must round-trip under
+    // its own.
+    {
+        Bytes reg_msg = encode_message(NetMessageType::kPing, payload, kRegtestMagic);
+        NetMessage rout;
+        std::string rerr;
+        CHECK(decode_message(reg_msg, rout, rerr, kRegtestMagic));
+        CHECK(!decode_message(reg_msg, rout, rerr, kMainnetMagic));
+        CHECK(!decode_message(reg_msg, rout, rerr, kTestnetMagicProposed));
+        Bytes test_msg = encode_message(NetMessageType::kPing, payload, kTestnetMagicProposed);
+        CHECK(decode_message(test_msg, rout, rerr, kTestnetMagicProposed));
+        CHECK(!decode_message(test_msg, rout, rerr, kRegtestMagic));
+    }
 }
 
 static void set_env_portable(const char* name, const char* value) {
@@ -1048,6 +1114,50 @@ static void test_orphan_persist() {
     { std::error_code ec; std::filesystem::remove_all(path, ec); }
 }
 
+static void test_network_storage_stamp() {
+    // F50: a storage database stamped with one network's chain_id must be
+    // refused by a node configured for another network, and accepted again
+    // by the owning network (restart keeps network identity).
+    const char* path = "build/test_netstamp.aub";
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    {
+        NodeContext node(regtest_params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+    }
+    {
+        NodeContext node(testnet_params());
+        std::string err;
+        CHECK(!node.initialize_with_storage(path, err));
+        CHECK(err.find("network mismatch") != std::string::npos);
+    }
+    {
+        NodeContext node(mainnet_params());
+        std::string err;
+        CHECK(!node.initialize_with_storage(path, err));
+        CHECK(err.find("network mismatch") != std::string::npos);
+    }
+    {
+        NodeContext node(regtest_params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+    }
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    // A fresh database is stamped for the network that creates it.
+    {
+        NodeContext node(testnet_params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+    }
+    {
+        NodeContext node(regtest_params());
+        std::string err;
+        CHECK(!node.initialize_with_storage(path, err));
+        CHECK(err.find("network mismatch") != std::string::npos);
+    }
+    { std::error_code ec; std::filesystem::remove_all(path, ec); }
+}
+
 static void test_storage() {
     const char* path = "build/test_chain_storage.aub";
     {
@@ -1187,7 +1297,7 @@ static void test_utxo_digest_and_snapshot_guard() {
     {
         BlockStorage st;
         std::string err;
-        CHECK(st.open(path, true, err));
+        CHECK(st.open(path, true, err, params().chain_id));
         Block blk;
         blk.header.version = kBlockVersion1;
         blk.header.previous_hash.fill(1);
@@ -1242,7 +1352,7 @@ static void test_storage_corruption() {
     {
         BlockStorage st;
         std::string err;
-        CHECK(st.open(path, true, err));
+        CHECK(st.open(path, true, err, params().chain_id));
         {
             OutPoint spent_op;
             spent_op.txid.fill(0xab);
@@ -1284,7 +1394,7 @@ static void test_storage_corruption() {
     {
         BlockStorage st;
         std::string err;
-        CHECK(st.open(path, true, err));
+        CHECK(st.open(path, true, err, params().chain_id));
         CHECK(st.append_block(make_block(4), err));
         st.close();
     }
@@ -1301,7 +1411,7 @@ static void test_storage_corruption() {
     {
         BlockStorage st;
         std::string err;
-        CHECK(st.open(path, true, err));
+        CHECK(st.open(path, true, err, params().chain_id));
         BlockHeader hdr;
         hdr.version = 1;
         hdr.tx_count = 0;
@@ -1335,7 +1445,7 @@ static void test_storage_corruption() {
         auto corrupt_snapshot = [&](const std::function<void(std::string&)>& mutate) {
             BlockStorage st;
             std::string err;
-            CHECK(st.open(path, true, err));
+            CHECK(st.open(path, true, err, params().chain_id));
             BlockHeader hdr;
             hdr.version = 1;
             hdr.tx_count = 0;
@@ -1382,7 +1492,7 @@ static void test_storage_corruption() {
     {
         BlockStorage st;
         std::string err;
-        CHECK(st.open(path, true, err));
+        CHECK(st.open(path, true, err, params().chain_id));
         BlockHeader hdr;
         hdr.version = 1;
         hdr.tx_count = 0;
@@ -1577,6 +1687,7 @@ int main() {
     test_rpc_plain_refused();
     test_difficulty_vectors();
     test_consensus_edges();
+    test_network_storage_stamp();
     test_storage();
     test_storage_corruption();
     test_utxo_digest_and_snapshot_guard();

@@ -137,3 +137,18 @@ without distinguishing offenders behind NAT.
   already passed AUTH2.
 - Header-first sync exists; retarget-rule validation inside header batches
   beyond target/timestamp/linkage checks is pending.
+
+
+## Network separation (F50)
+
+Nodes select their network explicitly (`--network mainnet|testnet|regtest`
+or `AURELIA_NETWORK`; default regtest for existing scripts, never a silent
+mainnet fallback). Each network has its own chain_id, framing magic,
+address prefix and genesis hash in `ConsensusParams`. Peers are rejected
+in three layers: framing magic, hello chain_id + genesis hash, and the
+AUTH2 signed challenge (which binds both genesis hashes). Storage is
+stamped with its chain_id and refuses to open under another network.
+Listener sockets are dual-stack (IPv6 socket with V6ONLY off, IPv4
+fallback); endpoint strings for IPv6 hosts use `[host]:port`. Full
+architecture and the proposed testnet values: `docs/NETWORK_SEPARATION.md`,
+`docs/PUBLIC_TESTNET_PARAMETERS.md`.

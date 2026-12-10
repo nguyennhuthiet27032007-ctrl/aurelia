@@ -309,3 +309,26 @@ ThreadSanitizer thực sự được thực thi trên mã nguồn này (trước
 trên Windows/MinGW). Ghi chú hạ tầng: actions còn cảnh báo Node.js 20 deprecation
 (chạy được, sẽ tự chuyển Node 24) — không ảnh hưởng kết quả.
 Liên kết run: https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48577417755
+
+
+### F50: network separation (mainnet/testnet/regtest)
+
+Triển khai lõi tách mạng: `ConsensusParams` mang danh tính mạng đầy đủ
+(chain_id, magic, prefix, genesis timestamp, ports, data-dir);
+`select_params`/`params_by_network_name` từ chối giá trị lạ; CLI
+`--network`/env chọn mạng (mặc định regtest giữ tương thích, không rơi về
+mainnet); framing magic theo mạng trong `TcpConnection`; hello v4/v5 mang
+`genesis_hash` và được `perform_hello` kiểm tra chain_id+genesis, đồng thời
+đưa vào AUTH2 challenge đã ký; storage đóng dấu `meta/chain_id` và từ chối
+mở nhầm mạng (DB cũ chưa dấu được coi là regtest); địa chỉ ví theo prefix
+từng mạng và bị từ chối chéo hai chiều ở wallet send/RPC/explorer;
+RPC `/info`/`/stats` và explorer hiển thị `network`+`genesis`; listener
+dual-stack IPv6 (fallback IPv4) và endpoint `[ipv6]:port` cho peer book/seed.
+Kiểm chứng local: unit **2093 checks PASS** (thêm kiểm thử genesis pinning,
+magic chéo, hello genesis/legacy, prefix chéo, storage stamp); sync IPv6
+loopback trên testnet PASS; client regtest nối server testnet bị từ chối
+`bad magic (wrong network?)`; integration smoke PASS với release binary.
+Giá trị nhận diện testnet vẫn là PROPOSED (`docs/PUBLIC_TESTNET_PARAMETERS.md`),
+chưa tạo genesis testnet chính thức, mainnet genesis/consensus không đổi.
+Kết quả Linux CI cho đợt này: xem run được tham chiếu ở mục F49 phía trên
+và trạng thái mới nhất trên GitHub Actions của commit F50.
