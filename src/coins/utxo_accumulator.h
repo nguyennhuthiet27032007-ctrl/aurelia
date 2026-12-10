@@ -35,6 +35,7 @@
 //    canonical order (e.g. block order, then txid/index) to agree.
 
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -123,13 +124,25 @@ private:
         };
         std::vector<Hash512> leaves;
         std::vector<Peak> peaks;
-        // Internal nodes created by merges, keyed by (level, leaf offset of
-        // the segment start). Lets proof generation fetch each sibling in
-        // O(1) instead of recomputing segment hashes from leaves (O(n)).
-        std::map<std::pair<uint32_t, uint64_t>, Hash512> nodes;
-        // leaf hash (raw bytes as string) -> leaf index, for O(1) proof lookup
-        std::unordered_map<std::string, uint32_t> index_by_leaf;
+        // Internal nodes created by merges, keyed by
+        // (level << 56) | leaf offset of the segment start. Lets proof
+        // generation fetch each sibling in O(1) instead of recomputing
+        // segment hashes from leaves (O(n)).
+        std::unordered_map<uint64_t, Hash512> nodes;
+        // leaf hash -> leaf index, for O(1) proof lookup
+        struct LeafHash {
+            size_t operator()(const Hash512& h) const noexcept {
+                uint64_t v = 0;
+                std::memcpy(&v, h.data(), sizeof(v));
+                return static_cast<size_t>(v);
+            }
+        };
+        std::unordered_map<Hash512, uint32_t, LeafHash> index_by_leaf;
         void append(Hash512 leaf);
+        // O(n) bulk construction from existing leaf hashes (load/rebuild
+        // path): computes peaks by segment pairing and populates nodes_ in
+        // one pass instead of replaying single appends.
+        void bulk_load(std::vector<Hash512> leaves_in);
         Hash512 root(const char* domain) const;
         bool proof_for_leaf(uint32_t leaf_index, const Hash512& leaf_hash, Proof& out) const;
         void truncate(size_t leaf_count);

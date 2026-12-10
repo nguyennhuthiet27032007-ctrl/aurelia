@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <openssl/evp.h>
 #include <filesystem>
 #include <fstream>
 
@@ -10,11 +11,17 @@ namespace aurelia {
 namespace {
 
 Hash512 mmr_combine(const Hash512& left, const Hash512& right) {
-    Writer w;
-    w.bytes("AUR-MMR-NODE-v1", 15);
-    w.bytes(left);
-    w.bytes(right);
-    return sha3_512(w.take());
+    alignas(8) unsigned char buf[15 + 64 + 64];
+    std::memcpy(buf, "AUR-MMR-NODE-v1", 15);
+    std::memcpy(buf + 15, left.data(), 64);
+    std::memcpy(buf + 79, right.data(), 64);
+    Hash512 out{};
+    size_t got = 0;
+    if (EVP_Q_digest(nullptr, "SHA3-512", nullptr, buf, sizeof(buf), out.data(), &got) != 1 ||
+        got != out.size()) {
+        std::abort();
+    }
+    return out;
 }
 
 // Segment hash over leaves[lo, hi) by recursive pairing. Sizes are powers of
@@ -30,11 +37,11 @@ Hash512 segment_hash(const std::vector<Hash512>& leaves, size_t lo, size_t hi) {
 }
 
 Hash512 sibling_hash(const std::vector<Hash512>& leaves,
-                     const std::map<std::pair<uint32_t, uint64_t>, Hash512>& nodes, size_t lo,
-                     size_t hi) {
+                     const std::unordered_map<uint64_t, Hash512>& nodes, size_t lo, size_t hi) {
     uint32_t level = 0;
     while ((size_t{1} << level) < hi - lo) ++level;
-    const auto it = nodes.find({level, static_cast<uint64_t>(lo)});
+    const uint64_t key = (static_cast<uint64_t>(level) << 56) | static_cast<uint64_t>(lo);
+    const auto it = nodes.find(key);
     if (it != nodes.end()) return it->second;
     return segment_hash(leaves, lo, hi);
 }
@@ -44,7 +51,7 @@ Hash512 sibling_hash(const std::vector<Hash512>& leaves,
 void UtxoAccumulator::Mmr::append(Hash512 leaf) {
     const uint64_t leaf_offset = leaves.size();
     leaves.push_back(leaf);
-    index_by_leaf[std::string(leaf.begin(), leaf.end())] = static_cast<uint32_t>(leaf_offset);
+    index_by_leaf[leaf] = static_cast<uint32_t>(leaf_offset);
     Hash512 cur = leaf;
     uint32_t level = 0;
     uint64_t cur_offset = leaf_offset;
@@ -54,9 +61,45 @@ void UtxoAccumulator::Mmr::append(Hash512 leaf) {
         cur_offset -= size_t{1} << level; // merged segment starts at the left peak
         cur = mmr_combine(left, cur);
         ++level;
-        nodes[{level, cur_offset}] = cur;
+        nodes[(static_cast<uint64_t>(level) << 56) | cur_offset] = cur;
     }
     peaks.push_back(Peak{cur, level});
+}
+
+void UtxoAccumulator::Mmr::bulk_load(std::vector<Hash512> leaves_in) {
+    leaves = std::move(leaves_in);
+    peaks.clear();
+    nodes.clear();
+    index_by_leaf.clear();
+    index_by_leaf.reserve(leaves.size() * 2);
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        index_by_leaf[leaves[i]] = static_cast<uint32_t>(i);
+    }
+    // Recursive segment builder: registers every internal node once.
+    struct Builder {
+        const std::vector<Hash512>& leaves;
+        std::unordered_map<uint64_t, Hash512>& nodes;
+        Hash512 build(size_t lo, size_t hi, uint32_t level) {
+            if (hi - lo == 1) return leaves[lo];
+            const size_t mid = lo + (hi - lo) / 2;
+            const Hash512 left = build(lo, mid, level - 1);
+            const Hash512 right = build(mid, hi, level - 1);
+            Hash512 combined = mmr_combine(left, right);
+            nodes[(static_cast<uint64_t>(level) << 56) | static_cast<uint64_t>(lo)] = combined;
+            return combined;
+        }
+    };
+    Builder builder{leaves, nodes};
+    size_t offset = 0;
+    size_t remaining = leaves.size();
+    while (remaining > 0) {
+        uint32_t level = 0;
+        while ((size_t{1} << (level + 1)) <= remaining) ++level;
+        const size_t seg = size_t{1} << level;
+        peaks.push_back(Peak{builder.build(offset, offset + seg, level), level});
+        offset += seg;
+        remaining -= seg;
+    }
 }
 
 Hash512 UtxoAccumulator::Mmr::root(const char* domain) const {
@@ -118,15 +161,9 @@ bool UtxoAccumulator::Mmr::proof_for_leaf(uint32_t leaf_index, const Hash512& le
 }
 
 void UtxoAccumulator::Mmr::truncate(size_t leaf_count) {
-    nodes.clear();
-    index_by_leaf.clear();
     leaves.resize(leaf_count);
-    // Rebuild peaks from scratch over the retained leaves (simple and
-    // obviously correct; rollback is rare compared to appends).
-    peaks.clear();
     std::vector<Hash512> kept = leaves;
-    leaves.clear();
-    for (const auto& h : kept) append(h);
+    bulk_load(std::move(kept));
 }
 
 Hash512 UtxoAccumulator::utxo_leaf_hash(const OutPoint& op, const Coin& coin) {
@@ -163,14 +200,14 @@ Hash512 UtxoAccumulator::spent_root() const { return spent_.root("AUR-SPENT-ROOT
 
 bool UtxoAccumulator::proof_for_utxo(const OutPoint& op, const Coin& coin, Proof& out) const {
     const Hash512 leaf = utxo_leaf_hash(op, coin);
-    const auto it = utxo_.index_by_leaf.find(std::string(leaf.begin(), leaf.end()));
+    const auto it = utxo_.index_by_leaf.find(leaf);
     if (it == utxo_.index_by_leaf.end()) return false;
     return utxo_.proof_for_leaf(it->second, leaf, out);
 }
 
 bool UtxoAccumulator::proof_for_spent(const OutPoint& op, Proof& out) const {
     const Hash512 leaf = spent_leaf_hash(op);
-    const auto it = spent_.index_by_leaf.find(std::string(leaf.begin(), leaf.end()));
+    const auto it = spent_.index_by_leaf.find(leaf);
     if (it == spent_.index_by_leaf.end()) return false;
     return spent_.proof_for_leaf(it->second, leaf, out);
 }
@@ -196,11 +233,14 @@ bool UtxoAccumulator::verify_membership(const Hash512& root, const Proof& proof,
 }
 
 void UtxoAccumulator::rebuild(const CoinsView& utxo) {
+    std::vector<Hash512> leaves;
+    leaves.reserve(utxo.size());
+    for (const auto& [op, coin] : utxo.coins()) leaves.push_back(utxo_leaf_hash(op, coin));
     utxo_ = Mmr{};
+    utxo_.bulk_load(std::move(leaves));
     spent_ = Mmr{};
     spent_complete_ = false; // spent history is not derivable from the live set
     checkpoints_.clear();
-    for (const auto& [op, coin] : utxo.coins()) append_utxo(op, coin);
 }
 
 void UtxoAccumulator::checkpoint(uint64_t height) {
@@ -314,15 +354,25 @@ bool UtxoAccumulator::deserialize(const Bytes& data, std::string& err) {
             return false;
         }
         Mmr new_utxo, new_spent;
-        for (uint64_t i = 0; i < utxo_count; ++i) {
-            Hash512 h;
-            if (!r.bytes_into(h)) { err = "truncated utxo leaves"; return false; }
-            new_utxo.append(h);
+        {
+            std::vector<Hash512> leaves;
+            leaves.reserve(static_cast<size_t>(utxo_count));
+            for (uint64_t i = 0; i < utxo_count; ++i) {
+                Hash512 h;
+                if (!r.bytes_into(h)) { err = "truncated utxo leaves"; return false; }
+                leaves.push_back(h);
+            }
+            new_utxo.bulk_load(std::move(leaves));
         }
-        for (uint64_t i = 0; i < spent_count; ++i) {
-            Hash512 h;
-            if (!r.bytes_into(h)) { err = "truncated spent leaves"; return false; }
-            new_spent.append(h);
+        {
+            std::vector<Hash512> leaves;
+            leaves.reserve(static_cast<size_t>(spent_count));
+            for (uint64_t i = 0; i < spent_count; ++i) {
+                Hash512 h;
+                if (!r.bytes_into(h)) { err = "truncated spent leaves"; return false; }
+                leaves.push_back(h);
+            }
+            new_spent.bulk_load(std::move(leaves));
         }
         std::vector<Mmr::Peak> stored_utxo_peaks, stored_spent_peaks;
         if (!read_peaks(r, stored_utxo_peaks, err)) return false;
