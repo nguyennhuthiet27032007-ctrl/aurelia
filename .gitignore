@@ -37,3 +37,12 @@ Thumbs.db
 .aurelia-node-identity.trust.deny
 *.log
 .zcode/
+
+# Secrets — NEVER commit
+miner_mnemonic.txt
+miner_wallet.txt
+node_key_*.txt
+aurelia_chain*.txt
+aurelia-tx-signed.txt
+aurelia-mnemonic.txt
+*_mnemonic.txt
