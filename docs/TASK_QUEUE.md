@@ -236,3 +236,15 @@
   `unsupported option '-fsanitize=thread'` cho target Windows; WSL chưa cài.
   Cần môi trường Linux (CI) để chạy; race review tĩnh hiện dựa vào mutex đã
   kiểm chứng qua unit test + smoke đa luồng.
+
+- T-70 Đánh giá rủi ro + chuẩn bị Public Testnet (F49): **DONE (tài liệu)** —
+  `docs/TESTNET_READINESS.md`: ma trận VERIFIED / IMPLEMENTED-UNVERIFIED /
+  MISSING / EXTERNAL cho consensus, P2P/Sybil/DoS, AUTH2, storage, wallet,
+  RPC/explorer, seed/bootstrap, monitoring; danh sách việc kỹ thuật tách
+  testnet (chain_id riêng cho `select_params()` vốn đang rơi về mainnet,
+  network magic riêng, tiền tố địa chỉ riêng, genesis testnet đóng băng,
+  lựa chọn mạng qua CLI/env) — tất cả ở mức đề xuất chờ owner phê duyệt,
+  chưa kích hoạt, chưa tạo genesis chính thức.
+- T-71 Hạ tầng Public Testnet: **EXTERNAL** — seed nodes 24/7 bởi nhiều
+  operator độc lập, faucet, explorer/monitoring công khai, ký release GPG;
+  cần quyết định nguồn lực của owner.
