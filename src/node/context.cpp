@@ -31,6 +31,7 @@ bool NodeContext::initialize(std::string& err) {
     if (!chain_.initialize(err)) return false;
     mmr_ = std::make_unique<UtxoAccumulator>();
     mmr_->rebuild(chain_.utxo());
+    mmr_->set_spent_complete(true); // genesis-only chain: empty history is complete
     mmr_tip_ = chain_.tip_hash();
     mmr_has_tip_ = true;
     mmr_path_.clear();
@@ -146,6 +147,9 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
             *mmr_ = std::move(persisted);
         } else {
             mmr_->rebuild(chain_.utxo());
+            // Recover spent history from canonical blocks when available
+            // (full history unless pruned below the snapshot horizon).
+            (void)rebuild_spent_from_chain();
         }
     }
     mmr_tip_ = chain_.tip_hash();
@@ -157,6 +161,8 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
                                std::vector<std::pair<OutPoint, Coin>>* spent_out,
                                std::vector<std::pair<Block, std::vector<std::pair<OutPoint, Coin>>>>* accepted_out) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    const Hash512 tip_at_entry = chain_.tip_hash();
+    const uint32_t height_at_entry = chain_.height();
     std::vector<std::pair<OutPoint, Coin>> top_spent;
     auto* const top_spent_ptr = spent_out ? spent_out : (accepted_out ? &top_spent : nullptr);
     if (!chain_.accept_block(block, now, err, top_spent_ptr)) {
@@ -196,6 +202,64 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
                 progressed = true;
             } else {
                 ++it;
+            }
+        }
+    }
+    // Mempool reorg restore (F54): if accepting this block moved the tip to
+    // a branch that does not contain the previous tip, transactions from
+    // the disconnected branch that are still valid against the new state
+    // return to the mempool (oldest first). Conflicting/invalid ones are
+    // dropped by accept_transaction's normal validation - this never
+    // affects consensus state, only mempool contents.
+    if (height_at_entry > 0 && chain_.tip_hash() != tip_at_entry) {
+        bool extends = false;
+        if (chain_.height() >= height_at_entry) {
+            const Block* anc = chain_.ancestor_at_height(height_at_entry);
+            extends = anc && anc->header.hash() == tip_at_entry;
+        }
+        if (!extends) {
+            Hash512 cur_new = chain_.tip_hash();
+            Hash512 cur_old = tip_at_entry;
+            uint32_t h_new = chain_.height();
+            uint32_t h_old = height_at_entry;
+            while (h_new > h_old) {
+                const Block* b = chain_.find_block(cur_new);
+                if (!b) break;
+                cur_new = b->header.previous_hash;
+                --h_new;
+            }
+            while (h_old > h_new) {
+                const Block* b = chain_.find_block(cur_old);
+                if (!b) break;
+                cur_old = b->header.previous_hash;
+                --h_old;
+            }
+            size_t guard = 0;
+            while (cur_new != cur_old && guard++ < 100000) {
+                const Block* bn = chain_.find_block(cur_new);
+                const Block* bo = chain_.find_block(cur_old);
+                if (!bn || !bo) break;
+                cur_new = bn->header.previous_hash;
+                cur_old = bo->header.previous_hash;
+            }
+            if (cur_new == cur_old) {
+                std::vector<const Block*> branch;
+                Hash512 cur = tip_at_entry;
+                size_t guard2 = 0;
+                while (cur != cur_old && guard2++ < 100000) {
+                    const Block* b = chain_.find_block(cur);
+                    if (!b) break;
+                    branch.push_back(b);
+                    cur = b->header.previous_hash;
+                }
+                for (auto it = branch.rbegin(); it != branch.rend(); ++it) {
+                    for (const auto& tx : (*it)->transactions) {
+                        if (!tx.is_coinbase()) {
+                            std::string rerr;
+                            (void)accept_transaction(tx, rerr);
+                        }
+                    }
+                }
             }
         }
     }
@@ -374,6 +438,63 @@ bool NodeContext::accumulator_proof_for_utxo(const OutPoint& op, const Coin& coi
                                              UtxoAccumulator::Proof& out) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     return mmr_ && mmr_->proof_for_utxo(op, coin, out);
+}
+
+bool NodeContext::accumulator_proof_for_spent(const OutPoint& op,
+                                              UtxoAccumulator::Proof& out) const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return mmr_ && mmr_->proof_for_spent(op, out);
+}
+
+bool NodeContext::accumulator_spent_complete() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return mmr_ && mmr_->spent_complete();
+}
+
+bool NodeContext::rebuild_spent_from_chain() {
+    if (!mmr_) return false;
+    // Walk the canonical ancestry from the tip. In-memory index entries may
+    // be header-only after a snapshot restore, so prefer stored block
+    // bodies (load_block_by_hash) and fall back to the index. The walk stops
+    // at genesis (complete) or at the first body that is neither in memory
+    // nor in storage (prune horizon -> incomplete, reported honestly).
+    std::vector<Block> canonical; // reverse chronological
+    Hash512 cur = chain_.tip_hash();
+    bool complete = false;
+    while (true) {
+        Block blk;
+        std::string lerr;
+        const Block* src = nullptr;
+        if (load_block_by_hash(cur, blk, lerr)) {
+            src = &blk;
+        } else if (const Block* mem = chain_.find_block(cur)) {
+            src = mem;
+        }
+        if (!src) break;
+        const bool is_genesis = src->header.previous_hash == Hash512{};
+        canonical.push_back(*src);
+        if (is_genesis) {
+            complete = true;
+            break;
+        }
+        // Genesis itself is implicit (not a stored record): reaching a block
+        // whose parent is the genesis hash means the full spend history has
+        // been walked (the genesis block carries no transactions).
+        if (src->header.previous_hash == genesis_hash_for(chain_.params())) {
+            complete = true;
+            break;
+        }
+        cur = src->header.previous_hash;
+    }
+    for (auto it = canonical.rbegin(); it != canonical.rend(); ++it) {
+        for (size_t ti = 1; ti < it->transactions.size(); ++ti) {
+            for (const auto& in : it->transactions[ti].inputs) {
+                mmr_->append_spent(in.previous);
+            }
+        }
+    }
+    mmr_->set_spent_complete(complete);
+    return complete;
 }
 
 bool NodeContext::prune_below_height(uint32_t height, std::string& err) {

@@ -273,7 +273,19 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
            << "\",\"spent_root\":\"" << hex_encode(node.utxo_accumulator_root(true))
            << "\",\"utxo_count\":" << node.accumulator_utxo_count()
            << ",\"spent_count\":" << node.accumulator_spent_count()
+           << ",\"spent_complete\":" << (node.accumulator_spent_complete() ? "true" : "false")
            << ",\"mode\":\"informational-not-consensus\"}";
+        return {200, os.str()};
+    }
+    if (path == "/relaystats") {
+        std::ostringstream os;
+        os << "{\"network\":\"" << params.network_name << "\",\"chain_id\":" << params.chain_id
+           << ",\"compact_attempts\":" << node.compact_attempts()
+           << ",\"compact_success\":" << node.compact_success()
+           << ",\"compact_fallbacks\":" << node.compact_fallbacks()
+           << ",\"compact_missing_txs\":" << node.compact_missing_txs()
+           << ",\"inv_pulled_txs\":" << node.inv_pulled_txs()
+           << ",\"mempool\":" << node.mempool().size() << "}";
         return {200, os.str()};
     }
     if (path == "/stats") {

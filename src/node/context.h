@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,21 @@ public:
     size_t accumulator_spent_count() const;
     bool accumulator_proof_for_utxo(const OutPoint& op, const Coin& coin,
                                      UtxoAccumulator::Proof& out) const;
+    bool accumulator_proof_for_spent(const OutPoint& op, UtxoAccumulator::Proof& out) const;
+    bool accumulator_spent_complete() const;
+
+    // Relay/reconstruction counters (F54, informational; atomics because
+    // many dial threads sync concurrently).
+    void count_compact_attempt() { ++compact_attempts_; }
+    void count_compact_success() { ++compact_success_; }
+    void count_compact_fallback() { ++compact_fallbacks_; }
+    void count_compact_missing(uint64_t n) { compact_missing_ += n; }
+    void count_inv_pulled(uint64_t n) { inv_pulled_ += n; }
+    uint64_t compact_attempts() const { return compact_attempts_.load(); }
+    uint64_t compact_success() const { return compact_success_.load(); }
+    uint64_t compact_fallbacks() const { return compact_fallbacks_.load(); }
+    uint64_t compact_missing_txs() const { return compact_missing_.load(); }
+    uint64_t inv_pulled_txs() const { return inv_pulled_.load(); }
 
     // Persists a UTXO snapshot of the current tip (see BlockStorage).
     bool snapshot_tip(std::string& err);
@@ -76,7 +92,17 @@ private:
     // entries are retried whenever an accept succeeds and re-fetched by
     // sync after a restart).
     std::deque<Block> orphans_;
+    // Rebuilds the spent MMR from canonical block history (parent-link walk
+    // from the tip). Returns (and records) whether genesis was reached;
+    // after pruning it returns false and only the retained window's spends
+    // are present. Assumes mmr_'s spent MMR is empty.
+    bool rebuild_spent_from_chain();
     // MMR accumulator maintenance (informational only, see accessors above).
+    std::atomic<uint64_t> compact_attempts_{0};
+    std::atomic<uint64_t> compact_success_{0};
+    std::atomic<uint64_t> compact_fallbacks_{0};
+    std::atomic<uint64_t> compact_missing_{0};
+    std::atomic<uint64_t> inv_pulled_{0};
     std::unique_ptr<UtxoAccumulator> mmr_;
     Hash512 mmr_tip_{};
     bool mmr_has_tip_ = false;

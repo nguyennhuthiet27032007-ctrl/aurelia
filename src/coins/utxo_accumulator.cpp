@@ -198,6 +198,7 @@ bool UtxoAccumulator::verify_membership(const Hash512& root, const Proof& proof,
 void UtxoAccumulator::rebuild(const CoinsView& utxo) {
     utxo_ = Mmr{};
     spent_ = Mmr{};
+    spent_complete_ = false; // spent history is not derivable from the live set
     checkpoints_.clear();
     for (const auto& [op, coin] : utxo.coins()) append_utxo(op, coin);
 }
@@ -266,6 +267,7 @@ Bytes UtxoAccumulator::serialize() const {
     w.u64(1);
     w.u64(static_cast<uint64_t>(utxo_.leaves.size()));
     w.u64(static_cast<uint64_t>(spent_.leaves.size()));
+    w.u8(spent_complete_ ? 1 : 0);
     for (const auto& h : utxo_.leaves) w.bytes(h);
     for (const auto& h : spent_.leaves) w.bytes(h);
     write_peaks(w, utxo_.peaks);
@@ -301,6 +303,7 @@ bool UtxoAccumulator::deserialize(const Bytes& data, std::string& err) {
         }
         const uint64_t utxo_count = r.u64();
         const uint64_t spent_count = r.u64();
+        const bool spent_complete_flag = r.u8() != 0;
         constexpr uint64_t kMaxLeaves = 100000000ULL;
         if (utxo_count > kMaxLeaves || spent_count > kMaxLeaves) {
             err = "accumulator leaf count unreasonable";
@@ -342,6 +345,7 @@ bool UtxoAccumulator::deserialize(const Bytes& data, std::string& err) {
         }
         utxo_ = std::move(new_utxo);
         spent_ = std::move(new_spent);
+        spent_complete_ = spent_complete_flag;
         checkpoints_.clear();
         return true;
     } catch (const SerializeError&) {

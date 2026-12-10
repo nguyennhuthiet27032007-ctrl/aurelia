@@ -10,6 +10,20 @@
 // proof shows an outpoint was appended to the spent set (i.e. consumed at
 // some point in this accumulator's history).
 //
+// Definitions (F54):
+//  - UTXO leaf = SHA3-512(domain || outpoint || value || script || height ||
+//    coinbase): membership proves that exact coin is in the set, in this
+//    append order. MMRs give NO non-membership proof: absence from the UTXO
+//    set cannot be proven from a root alone (that needs a sorted/sparse
+//    structure; see docs/CORE_RESEARCH_F52.md Part IV evaluation).
+//  - Spent leaf = SHA3-512(domain || outpoint): membership proves the
+//    outpoint was consumed by a canonical-block transaction at some point
+//    in the tracked append history. spent_complete_ records whether that
+//    history is whole (rebuilt from genesis) or truncated (prune horizon).
+//  - Root = SHA3-512(domain || leaf_count || peaks...), family-separated.
+//  - Rollback = truncate leaves/peaks to a checkpoint (module level) or
+//    rebuild from the canonical chain (NodeContext level).
+//
 // Honest limitations of this prototype:
 //  - Leaves are retained in memory (hashes only) to generate proofs.
 //  - Rollback works to in-memory per-height checkpoints only; nothing is
@@ -93,6 +107,11 @@ public:
     void checkpoint(uint64_t height);
     bool rollback_to_height(uint64_t height);
 
+    // Whether the spent MMR covers the full canonical history from genesis
+    // (false after a prune-horizon rebuild). Persisted with the state.
+    bool spent_complete() const { return spent_complete_; }
+    void set_spent_complete(bool complete) { spent_complete_ = complete; }
+
     static Hash512 utxo_leaf_hash(const OutPoint& op, const Coin& coin);
     static Hash512 spent_leaf_hash(const OutPoint& op);
 
@@ -121,6 +140,7 @@ private:
 
     Mmr utxo_;
     Mmr spent_;
+    bool spent_complete_ = true;
     struct SavedState {
         std::vector<Mmr::Peak> utxo_peaks;
         std::vector<Mmr::Peak> spent_peaks;
