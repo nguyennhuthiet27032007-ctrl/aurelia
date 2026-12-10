@@ -320,8 +320,13 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
     }
     if (path.rfind("/height/", 0) == 0) {
         uint32_t height = 0;
-        try { height = static_cast<uint32_t>(std::stoul(path.substr(8))); }
-        catch (...) { return {404, "{\"error\":\"bad height\"}"}; }
+        try {
+            const std::string num = path.substr(8);
+            if (num.empty() || num.find_first_not_of("0123456789") != std::string::npos) {
+                throw std::invalid_argument("bad height");
+            }
+            height = static_cast<uint32_t>(std::stoul(num));
+        } catch (...) { return {404, "{\"error\":\"bad height\"}"}; }
         Block found_block;
         std::string err;
         if (node.load_block_by_height(height, found_block, err)) {
