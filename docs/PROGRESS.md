@@ -164,7 +164,7 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
   `utxodigest` đối chiếu toàn bộ UTXO (6 storage của integration khớp tuyệt
   đối); RPC `/stats` + explorer hiển thị hashrate ước lượng đi bộ qua
   storage (node đã prune vẫn mẫu được ~1000 block); deny-list theo identity
-  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 3475 checks PASS.
+  cho peer đã xác thực vi phạm (ngoài ban IP). Unit 3503 checks PASS.
 - **Soak 3 thợ đào (1500s rồi đợt 3h dừng ~6380s) + F46/F47**: soak phơi ra
   hai lỗi thật đã sửa tận gốc — fork-aware sync (F46, tổ tiên chung khi tip
   diverged) và orphan-persist brick (F47, persist cả block nhận qua
@@ -177,7 +177,8 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
 ## Bằng chứng kiểm thử gần nhất
 
 - `cmake --build` (debug + release): exit 0.
-- Unit test từ thư mục gốc repo: **checks=3475 failures=0, ALL TESTS PASS**.
+- Unit test từ thư mục gốc repo: **checks=3503 failures=0, ALL TESTS PASS**.
+- **F58–F60 (2026-12-11):** sửa lỗ hổng RAM/đĩa lệch khi ghi block thất bại (rollback + forget trong accept_block_persist); ghi file bền vững dùng chung (fsync/_commit + retry khi tmp read-only sót lại — bắt được lỗi thiếu mode của _open trên Windows); crash-campaign fault-injection PASS toàn bộ; soak script đánh giá bằng epilogue hội tụ (bản vào repo ở scripts/soak3miners.py); thêm TESTNET_OPERATOR_GUIDE và make_release_linux.sh. Vẫn chưa mở Public Testnet (tham số chờ phê duyệt).
 - **F57 (2026-12-11):** audit sâu P0/P1 (retarget/BigUInt/emission/MTP sạch lỗi; mọi đường ghi LevelDB là một WriteBatch sync duy nhất), thêm kiểm thử đối kháng ở tầng decode (length-field dối, inventory truncated, compact tx_count, SMT present-rỗng, manifest version), soak regression 600s + epilogue hội tụ tuyệt đối (356 khối, digest `f6a52b9c…` cả 4 storage).
 - **F56 (2026-12-11):** witness sync protocol (kWitnessReq/kWitness + CLI `witness`, kiểm chứng sống cả present/absent), tối ưu combine MMR/SMT bằng EVP context tái sử dụng + unordered_map (append 7,5→4,8µs/op, load 1126ms→729ms, SMT insert ~602µs/op tại 30k), audit toàn repo không phát hiện lỗi nghiêm trọng mới (siết thêm `/height/` RPC digits-only). Vẫn ngoài consensus.
 - **F55 (2026-12-10):** authenticated state hai lớp ngoài consensus: Sparse Merkle Tree (membership + non-membership cùng một root, proof nén bitmap ~1,1KB, journal rollback, persistence checksum) được NodeContext duy trì; snapshot manifest gắn block_hash + smt/mmr roots có verify đối chiếu trạng thái sống; MMR chuyển sang bulk-load O(n) (load 110k leaf 1126ms→729ms). SMT insert ~602µs/op tại 30k (Debug) đắt hơn MMR ~100× — đánh đổi đã đo và ghi trong `docs/STATE_ARCHITECTURE_F55.md`.

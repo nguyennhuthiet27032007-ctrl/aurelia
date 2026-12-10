@@ -1784,6 +1784,55 @@ static void test_accumulator_persistence() {
     }
 }
 
+static void test_rollback_and_forget() {
+    // F58: rollback_to_hash disconnects back along the tip chain restoring
+    // the exact UTXO view; forget_block drops non-tip entries so a block
+    // whose persistence failed can be accepted anew afterwards.
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    std::vector<Hash512> tips;
+    std::vector<Block> blocks;
+    for (uint32_t h = 1; h <= 3; ++h) {
+        Block b;
+        CHECK(mine_block(params(), chain, w->locking_script, {}, timestamp_for(chain, h), 0, 1000000, b, err));
+        CHECK(accept(chain, b, &err));
+        tips.push_back(b.header.hash());
+        blocks.push_back(b);
+    }
+    CHECK(chain.height() == 3);
+    CHECK(chain.utxo().size() == 3);
+    // Rollback to a non-ancestor hash fails without touching state.
+    Hash512 bogus{};
+    bogus.fill(0xAB);
+    CHECK(!chain.rollback_to_hash(bogus));
+    CHECK(chain.tip_hash() == tips[2]);
+    // Rollback to height 1 restores the exact view then.
+    CHECK(chain.rollback_to_hash(tips[0]));
+    CHECK(chain.height() == 1);
+    CHECK(chain.tip_hash() == tips[0]);
+    CHECK(chain.utxo().size() == 1);
+    // Forgetting the tip is refused; forgetting descendants works.
+    CHECK(!chain.forget_block(tips[0]));
+    CHECK(chain.forget_block(tips[2]));
+    CHECK(chain.forget_block(tips[1]));
+    CHECK(chain.find_block(tips[2]) == nullptr);
+    // A fresh block at height 2 (different coinbase script) accepts cleanly.
+    auto w2 = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w2.has_value());
+    Block fork2;
+    CHECK(mine_block(params(), chain, w2->locking_script, {}, timestamp_for(chain, 2), 0, 1000000, fork2, err));
+    CHECK(accept(chain, fork2, &err));
+    CHECK(chain.height() == 2);
+    CHECK(chain.tip_hash() == fork2.header.hash());
+    // Rollback to genesis restores the empty view.
+    CHECK(chain.rollback_to_hash(genesis_hash_for(params())));
+    CHECK(chain.height() == 0);
+    CHECK(chain.utxo().empty());
+}
+
 static void test_mempool_reorg_restore() {
     // F54: transactions disconnected by a reorg return to the mempool when
     // still valid, and stay out when the winning branch conflicts with them.
@@ -2587,6 +2636,7 @@ int main() {
     test_accumulator_persistence();
     test_accumulator_spent_rebuild();
     test_mempool_reorg_restore();
+    test_rollback_and_forget();
     test_network_storage_stamp();
     test_storage();
     test_storage_corruption();

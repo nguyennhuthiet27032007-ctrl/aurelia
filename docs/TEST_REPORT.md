@@ -619,3 +619,62 @@ Unit sau F57: **3475 checks PASS**. Linux CI đợt F57: **run 48619262441 +
 48620450521 đều SUCCESS cả hai job** (release/fuzz-tsan gồm ASan/UBSan +
 libFuzzer đã mở rộng parser + TSan) — run mới nhất:
 https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48620550497
+
+
+### F58–F60: storage crash-consistency, P2P hardening, testnet readiness
+
+**F58 — Độ bền ghi dữ liệu:**
+- Mọi đường ghi LevelDB là một WriteBatch sync duy nhất (đã kiểm chứng ở
+  F57): append (block + mọi index + undo + count), snapshot (bản trước +
+  bản mới), prune (xoá body/undo + prune_through). Crash-campaign
+  fault-injection chạy lại toàn bộ: các điểm crash tại snapshot/prune/
+  append và disk-fail mô phỏng đều **PASS** (count/prune_through đúng kỳ
+  vọng từng điểm, restart đồng bộ lại và khớp UTXO digest với pusher);
+  kill-9 giữa lúc push cũng PASS.
+- **Sửa lỗ hổng nhất quán RAM/đĩa:** `accept_block_persist` trước đây đã
+  chuyển tip trong bộ nhớ rồi mới ghi đĩa — nếu ghi thất bại, RAM và đĩa
+  lệch nhau cho tới restart. Nay khi append thất bại, node rollback tip về
+  trước khi accept (`rollback_to_hash` dùng undo record sẵn có) và quên
+  các entry chưa persist (`forget_block`), trả lỗi và giữ nguyên trạng
+  thái đã commit. Unit test phủ rollback/forget/re-accept.
+- Ba file persistence (MMR/SMT/manifest) dùng chung helper ghi bền vững
+  `write_file_atomic`: ghi `.tmp` bằng fd trực tiếp, `fsync`/`_commit`,
+  xoay `.bak`, rename, fsync thư mục (POSIX). Trong lúc refactor phát hiện
+  và sửa hai lỗi thật của bản ghi đầu tiên: `_open` thiếu tham số mode khi
+  có `_O_CREAT` (UB trên Windows/MinGW — file tạo ra read-only khiến mọi
+  lần ghi sau thất bại) và file `.tmp` sót read-only chặn các lần ghi sau
+  (nay tự dọn và thử lại một lần, kèm xoá thuộc tính read-only khi xoay vòng).
+
+**F59 — P2P:** script soak nay đánh giá hội tụ bằng epilogue (đồng bộ mọi
+node từ node cao nhất rồi mới so digest, ghi thời gian hội tụ và trạng thái
+thô trước epilogue) thay vì so digest tại khoảnh khắc cắt fork; bản script
+đã vào repo tại `scripts/soak3miners.py`. Server giới hạn tổng số response
+`kGetData` mỗi kết nối (10.000) để peer đã xác thực không thể dùng node làm
+máy phát băng thông không giới hạn.
+
+**F60 — Accumulator/snapshot/release:** reload MMR/SMT sau crash giữa
+chuỗi snapshot được kiểm chứng qua các test corrupt/truncate/xoá file ở
+F57–F58 (adopt chỉ khi khớp tập, nếu không rebuild; spent completeness báo
+thật). Thêm `docs/TESTNET_OPERATOR_GUIDE.md` (khởi tạo, seed, RPC health,
+sao lưu/phục hồi, nâng cấp, xử lý sự cố — mọi thao tác đã diễn tập trên
+mạng riêng cục bộ) và `scripts/make_release_linux.sh` (đối xứng bản Windows,
+kèm SHA256SUMS và tuỳ chọn ký GPG).
+
+Unit sau đợt này: **3503 checks PASS** (trước các test bổ sung của F58).
+**Soak regression 900s (script epilogue mới):** 1981 vòng push, 395 resync,
+2 transfer (miner thường xuyên thiếu spendable trên fork cục bộ — hành vi
+script đã biết), 13 chaos kill/restart B theo lịch script; tại deadline
+ba node ở 434/440/459 rồi epilogue trong script tự đồng bộ từ node cao
+nhất và hội tụ trong ~8 giây: cả bốn storage cùng height 459, cùng tip,
+cùng digest `36dc5a01…`, `digests_equal=True` ngay trong script (không còn
+cần epilogue thủ công như các đợt trước).
+
+**Diễn tập Public Testnet riêng hai node (--network testnet, tham số đề xuất):**
+ví mặc định tạo khóa ML-DSA (xem lỗi dưới), đào 120 khối, gửi 9000 đơn vị
+thành công, node B đồng bộ qua seed và khớp UTXO digest với A; lệnh
+`witness` cho output của tx thật trả present=true/verified=true (709B).
+Trong lúc diễn tập phát hiện và đã sửa lỗi thật: ví mặc định trước đây
+tạo khóa Ed25519-legacy ngay cả trên mạng cấm legacy (testnet/mainnet
+params) khiến coin không chi tiêu được — nay thuật toán mặc định theo
+`params.allow_legacy_signatures` (cả `wallet new/newenc` lẫn miner nội bộ
+của `push`).

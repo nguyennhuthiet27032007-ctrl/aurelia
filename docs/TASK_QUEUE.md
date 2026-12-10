@@ -334,3 +334,16 @@
 - T-96 Soak regression 600s (F57): **PASS qua epilogue** — 1350 vòng,
   hội tụ 4 storage cùng height 356/digest sau khi seed-sync từ node dài nhất
   (script thô báo digests_equal=False tại thời điểm cắt fork, đúng artefakt đã biết).
+
+- T-97 Persist-failure rollback (F58): **DONE** — accept_block_persist
+  rollback tip + forget entry khi ghi đĩa thất bại; unit test phủ rollback/forget.
+- T-98 Ghi file bền vững dùng chung (F58): **DONE** — write_file_atomic
+  (fd + fsync/_commit + rotate bak + dir fsync POSIX) cho MMR/SMT/manifest;
+  sửa lỗi thiếu mode của _open và tmp read-only sót lại.
+- T-99 Crash campaign regression (F58): **PASS** — fault-injection qua các
+  điểm snapshot/prune/append + disk-fail + kill-9, mọi invariant đúng.
+- T-100 Soak epilogue + getdata serve cap (F59): **DONE** — script đánh giá
+  hội tụ sau epilogue; giới hạn 10000 response kGetData/connection.
+- T-101 Operator guide + linux release script (F60): **DONE (tài liệu)** —
+  docs/TESTNET_OPERATOR_GUIDE.md, scripts/make_release_linux.sh (bash -n OK);
+  mở Public Testnet vẫn chờ phê duyệt tham số (T-75).

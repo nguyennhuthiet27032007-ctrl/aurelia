@@ -1097,7 +1097,10 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
         std::cerr << "init failed: " << err << "\n";
         return 1;
     }
-    auto wallet = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto wallet = create_wallet_key(params.allow_legacy_signatures
+                                        ? SignatureAlgorithm::kEd25519Legacy
+                                        : SignatureAlgorithm::kMlDsa65,
+                                    params.address_prefix);
     if (!wallet) {
         std::cerr << "wallet unavailable\n";
         return 1;
@@ -1203,7 +1206,13 @@ static std::string wallet_password_arg(const std::string& arg) {
 }
 
 static SignatureAlgorithm wallet_alg_arg(const std::string& arg) {
-    return arg == "mldsa" ? SignatureAlgorithm::kMlDsa65 : SignatureAlgorithm::kEd25519Legacy;
+    if (arg == "mldsa") return SignatureAlgorithm::kMlDsa65;
+    if (arg == "ed25519") return SignatureAlgorithm::kEd25519Legacy;
+    // Default follows the active network: networks that disable legacy
+    // signatures (mainnet/testnet params) must not hand out wallets whose
+    // coins can never be spent under current consensus rules.
+    return active_params().allow_legacy_signatures ? SignatureAlgorithm::kEd25519Legacy
+                                                   : SignatureAlgorithm::kMlDsa65;
 }
 
 static int cmd_wallet_copy(const std::string& src_path, const std::string& dst_path, bool overwrite,
