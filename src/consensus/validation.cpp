@@ -120,8 +120,41 @@ struct PreverifiedSigs {
     std::vector<std::string> errs;
 };
 
+// Read-through UTXO overlay (F54): reads resolve overlay writes first, then
+// the immutable parent view; spends/adds stay in a small changes map. This
+// avoids copying the entire UTXO set per validated block (the dominant cost
+// at large sets). Map nodes are stable, so Coin* from get() stays valid
+// while the overlay lives.
+struct OverlayView {
+    const CoinsView* base;
+    std::map<OutPoint, std::optional<Coin>> changes;
+    const Coin* get(const OutPoint& op) const {
+        const auto it = changes.find(op);
+        if (it != changes.end()) return it->second ? &it->second.value() : nullptr;
+        return base->get(op);
+    }
+    void spend(const OutPoint& op) { changes[op] = std::nullopt; }
+    void add(const OutPoint& op, const Coin& coin) { changes[op] = coin; }
+};
+
+void apply_tx_overlay(OverlayView& view, const Transaction& tx, uint32_t height, bool coinbase) {
+    const Hash256 txid = tx.txid();
+    if (!coinbase) {
+        for (const auto& in : tx.inputs) view.spend(in.previous);
+    }
+    for (size_t i = 0; i < tx.outputs.size(); ++i) {
+        Coin coin;
+        coin.value = tx.outputs[i].value;
+        coin.locking_script = tx.outputs[i].locking_script;
+        coin.height = height;
+        coin.coinbase = coinbase;
+        view.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+    }
+}
+
+template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
-                               const CoinsView& view, uint32_t spend_height, std::string& err,
+                               const View& view, uint32_t spend_height, std::string& err,
                                const PreverifiedSigs* pre);
 
 // Worker count for parallel signature pre-verification. Env
@@ -151,8 +184,9 @@ bool validate_transaction(const ConsensusParams& params, const Transaction& tx, 
 
 namespace {
 
+template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
-                               const CoinsView& view, uint32_t spend_height, std::string& err,
+                               const View& view, uint32_t spend_height, std::string& err,
                                const PreverifiedSigs* pre) {
     if (!check_tx_basic(tx, err)) return false;
     if (tx.is_coinbase()) {
@@ -376,7 +410,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         }
     }
 
-    CoinsView work = parent_view;
+    OverlayView work{&parent_view, {}};
     unsigned __int128 fees128 = 0;
 
     // Parallel signature pre-verification (F52). Validity semantics are
@@ -396,32 +430,9 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         };
         std::vector<ResolvedTx> resolved(spend_txs);
         {
-            // Read-through overlay instead of copying the whole parent UTXO
-            // set for the scratch evolution: reads hit the overlay first,
-            // then the parent view; writes stay in the small overlay map.
-            // (The sequential phase below still materializes its own work
-            // view exactly as before.)
-            struct Overlay {
-                const CoinsView* base;
-                std::map<OutPoint, std::optional<Coin>> changes;
-                const Coin* get(const OutPoint& op) const {
-                    const auto it = changes.find(op);
-                    if (it != changes.end()) return it->second ? &it->second.value() : nullptr;
-                    return base->get(op);
-                }
-            };
-            Overlay scratch{&parent_view, {}};
+            OverlayView scratch{&parent_view, {}};
             auto apply_overlay = [&](const Transaction& tx, uint32_t h) {
-                const Hash256 txid = tx.txid();
-                for (const auto& in : tx.inputs) scratch.changes[in.previous] = std::nullopt;
-                for (size_t i = 0; i < tx.outputs.size(); ++i) {
-                    Coin coin;
-                    coin.value = tx.outputs[i].value;
-                    coin.locking_script = tx.outputs[i].locking_script;
-                    coin.height = h;
-                    coin.coinbase = false;
-                    scratch.changes[OutPoint{txid, static_cast<uint32_t>(i)}] = coin;
-                }
+                apply_tx_overlay(scratch, tx, h, false);
             };
             for (size_t i = 0; i < spend_txs; ++i) {
                 const Transaction& tx = block.transactions[i + 1];
@@ -474,7 +485,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         }
         for (const auto& out : tx.outputs) out_sum += out.value;
         if (in_sum >= out_sum) fees128 += in_sum - out_sum;
-        apply_transaction(work, tx, height);
+        apply_tx_overlay(work, tx, height, false);
     }
 
     if (fees128 > std::numeric_limits<uint64_t>::max()) {
@@ -485,9 +496,22 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
     const Transaction& coinbase = block.transactions.front();
     uint64_t subsidy = subsidy_at_height(params, height);
     if (!validate_coinbase(params, coinbase, subsidy, fees, height, err)) return false;
-    apply_coinbase(work, coinbase, height);
+    apply_tx_overlay(work, coinbase, height, true);
 
-    if (post_view) *post_view = std::move(work);
+    if (post_view) {
+        // Materialize only on request: copy parent once and fold the small
+        // overlay diff in. Callers that apply the block themselves (the
+        // straight-extension fast path in ChainState) pass nullptr and pay
+        // no copy at all.
+        *post_view = parent_view;
+        for (const auto& [op, change] : work.changes) {
+            if (change) {
+                post_view->add(op, *change);
+            } else {
+                post_view->spend(op);
+            }
+        }
+    }
     return true;
 }
 

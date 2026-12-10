@@ -182,6 +182,40 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
         }
     };
 
+    // Fast path (F54): block extends the current tip. Validation runs over
+    // a read-through overlay on tip_utxo_ with no post-view materialization
+    // (no whole-UTXO-set copies); only after validation succeeds do we apply
+    // the block to the live tip view. A validation failure therefore leaves
+    // state untouched, exactly as the copy-based path did. The child always
+    // has strictly more chainwork than its parent, so it becomes the tip.
+    if (block.header.previous_hash == tip_hash_) {
+        if (!validate_block(params_, block, tip_utxo_, height, mtp, effective_now, err, nullptr)) {
+            return false;
+        }
+        std::vector<std::pair<OutPoint, Coin>> spent;
+        for (size_t tx_i = 1; tx_i < block.transactions.size(); ++tx_i) {
+            for (const auto& in : block.transactions[tx_i].inputs) {
+                if (const Coin* coin = tip_utxo_.get(in.previous)) {
+                    spent.emplace_back(in.previous, *coin);
+                }
+            }
+        }
+        if (spent_out) *spent_out = spent;
+        const BigUInt new_chainwork =
+            parent_it->second.chainwork.add(work_for_target(block.header.target));
+        Entry entry;
+        entry.block = block;
+        entry.height = height;
+        entry.chainwork = new_chainwork;
+        entry.parent = block.header.previous_hash;
+        entry.spent = spent;
+        index_.emplace(block_hash, std::move(entry));
+        apply_block_unchecked(block, height, tip_utxo_);
+        tip_hash_ = block_hash;
+        return true;
+    }
+
+
     std::map<Hash512, const Entry*> tip_chain;
     {
         const Entry* cur = &index_.at(tip_hash_);
