@@ -648,6 +648,7 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
     // transactions are NOT penalized (they may be valid for another tip).
     int peer_score = 100;
     size_t inv_wants = 0; // cumulative kGetData requests issued for kInv announcements (F54 cap)
+    size_t getdata_served = 0; // cumulative kGetData tx responses served on this connection (F58 cap)
     while (true) {
         NetMessage msg;
         if (!conn.recv_message(msg, err)) break;
@@ -832,6 +833,10 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
                 }
             }
             for (auto& answer : answers) {
+                if (++getdata_served > 10000) {
+                    std::cerr << "getdata serve budget exhausted; dropping peer\n";
+                    return;
+                }
                 if (answer) {
                     (void)send_net_message(conn, NetMessageType::kTx, answer->serialize_full(), err);
                 } else {
