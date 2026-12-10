@@ -183,3 +183,13 @@ compact-block reconstruction effective. Transactions that are not yet
 valid against the local tip (e.g. spending outputs not yet synced) are
 skipped without penalty and re-announced later. Operational counters are
 exposed at RPC `GET /relaystats`.
+
+
+## Witness fetch (F56)
+
+A v6+ peer can be asked for a Sparse Merkle proof of any outpoint key
+(`kWitnessReq`, 32-byte key). It answers with its current SMT root, the
+height, and the serialized proof (`kWitness`, bitmap-compressed siblings).
+The requester verifies the proof against the carried root; the root's
+trust anchor remains whatever snapshot/manifest knowledge the requester
+already has — the witness response itself is never trusted.

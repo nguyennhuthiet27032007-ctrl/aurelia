@@ -541,3 +541,38 @@ Unit sau F55: **3450 checks PASS**; tests mới gồm SMT differential/rollback/
 tamper/witness/persistence và snapshot manifest tamper. Linux CI đợt F55:
 **run 48608110964 SUCCESS cả hai job** (release 3m36s, fuzz-tsan 6m01s gồm
 ASan/UBSan + fuzz + TSan) — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48608110964
+
+
+### F56: witness sync, combine/cache optimization, audit pass
+
+**SMT/MMR combine tối ưu:** cả hai combiner chuyển sang
+`sha3_512_pieces` dùng thread-local EVP context tái sử dụng (không cấp
+phát ctx/Writer mỗi phép băm) và internal-node/leaf-index chuyển sang
+unordered_map với khóa nguyên/chuỗi không cấp phát thừa. Cổng đo cùng
+binary Debug: MMR append 7,5µs → **4,8µs/op**; MMR proof gen+verify
+~68µs → **~30µs/proof** tại 100k; MMR load 110k leaf 1126ms → **729ms**
+(bulk-load F55). SMT insert 30k leaf: 1750µs/op (bản đầu, 100k) →
+**~602µs/op** sau tối ưu — vẫn đắt hơn MMR ~100×, đúng đánh đổi đã ghi ở
+F55; proof gen+verify ~132µs/proof, wire trung bình ~1,1KB.
+
+**Witness sync (kWitnessReq/kWitness):** client gửi SMT key (32B), server
+trả root + height + proof đã nén; client verify proof với root trong
+chính response và kiểm tra network bằng hello genesis như mọi kết nối
+khác. Root neo tin cậy là kiến thức snapshot/manifest của client, không
+phải lời nói của peer (ghi rõ trong code). CLI `witness <host> <port>
+<txid> <index>` in root/height/present/proof_bytes/verified.
+Kiểm chứng sống hai chiều: outpoint vắng mặt → present=false,
+verified=true (197B); output của tx thật → present=true, verified=true
+(581B).
+
+**Audit tự chủ (toàn repo):** không còn TODO/FIXME trong src (ngoài
+vendored); `.at()` chỉ dùng cho invariant nội bộ đã có kiểm tra
+initialized; các `stoul` trên dữ liệu mạng đều nằm trong try/catch —
+đã siết thêm `/height/` của RPC thành digits-only như explorer;
+reinterpret_cast còn lại đều là chuyển đổi view sang chuỗi. Không phát
+hiện lỗi bảo mật nghiêm trọng mới; các đường đã rà soát gồm serialization
+bounds, AUTH2 challenge, compact/inventory caps, storage checksum/rotation.
+
+Unit sau F56: **3450 checks PASS** (không tăng số lượng vì không có test
+hình thức mới ngoài phần witness đi kèm kiểm chứng sống); Release build +
+ctest + integration smoke PASS. Linux CI của đợt này: xem run mới nhất.
