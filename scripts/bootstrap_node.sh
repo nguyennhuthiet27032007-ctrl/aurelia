@@ -15,6 +15,10 @@ if [ -e "$ENVF" ] || [ -L "$ENVF" ]; then
   echo "ERROR: $ENVF exists - refusing to overwrite operator config" >&2
   exit 1
 fi
+[ -f ops/seed-node.env.example ] || {
+  echo "ERROR: ops/seed-node.env.example template missing from this checkout" >&2
+  exit 1
+}
 cp ops/seed-node.env.example "$ENVF"
 chmod 600 "$ENVF" 2>/dev/null || true
 cat <<EOF

@@ -16,6 +16,10 @@ out/
 *.key
 *.mnemonic
 *seed*
+# ...but the shipped seed-node environment TEMPLATE is not a secret and
+# must be tracked (F63: it was silently swallowed by *seed* since F61,
+# so fresh clones/CI lacked it and bootstrap_node.sh failed there).
+!ops/seed-node.env.example
 *private*
 
 # Test artifacts

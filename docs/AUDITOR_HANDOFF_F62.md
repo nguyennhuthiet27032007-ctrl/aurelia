@@ -146,7 +146,11 @@ token constant-time, rate-limit theo lớp endpoint, trần 64 handler đồng t
   layout CLI thật); ký GPG chấp nhận key ID ngắn (nay bắt buộc full
   fingerprint); `verify_release` không cảnh báo file executable ngoài
   SHA256SUMS; systemd template dùng cú pháp biến shell `${VAR:-default}`
-  mà systemd không hỗ trợ (nay là literal theo node). Chi tiết quyết
+  mà systemd không hỗ trợ (nay là literal theo node); và
+  `ops/seed-node.env.example` chưa từng được commit vì bị `.gitignore`
+  pattern `*seed*` nuốt mất từ F61 — file chỉ tồn tại ở máy local, mọi
+  fresh clone/CI đều thiếu và bootstrap fail (đã thêm negation tường
+  minh + commit template, regression bắt buộc này chạy trong CI). Chi tiết quyết
   định chờ chủ sở hữu: `docs/OWNER_DECISIONS_F63.md`.
 
 ## 7. Khu vực ưu tiên (ngoài checklist bắt buộc)
