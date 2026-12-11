@@ -60,8 +60,8 @@ VERIFIED (fix re-tested) · ACCEPTED RISK (known, owner acceptance needed).
   longer valid chains), not deleted.
 - **Regression test:** `test_expected_target_enforcement` + reworked tests;
   full suite local: `checks=3548 failures=0`.
-- **Verification:** VERIFIED locally (build+unit). CI on
-  `f64-security-remediation` required before merge (see PR #2 checks).
+- **Verification:** VERIFIED — local unit suite plus Linux CI run
+  48693169800 (both jobs, incl. ASan/UBSan + libFuzzer + TSan) at `3da2175`.
 
 ## F64-02 — Wallet load accepted truncated/mismatched secret keys and overflowing algorithm ids
 
@@ -206,6 +206,8 @@ use `newenc` (runbook already says so).
 - Unit suite: **checks=3548 failures=0** (was 3508 at F61; F64 adds
   `test_expected_target_enforcement` and expands wallet/reorg tests).
 - Standalone mutation fuzz smoke: 200,000 iterations, no crash.
-- Linux CI (libFuzzer 120s + ASan/UBSan + TSan): on branch
-  `f64-security-remediation` — see PR #2 checks; this register is updated
-  with run ids when recorded in `docs/PROGRESS.md`.
+- Linux CI (libFuzzer 120s + ASan/UBSan + TSan): branch
+  `f64-security-remediation` run **48693169800 SUCCESS both jobs**
+  (linux-release incl. unit/integration/reproducible-cmp and the F63 ops
+  regression step; linux-fuzz-tsan incl. ASan/UBSan unit, libFuzzer,
+  TSan unit) at commit `3da2175`.
