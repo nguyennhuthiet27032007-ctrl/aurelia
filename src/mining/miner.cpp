@@ -32,16 +32,12 @@ Transaction make_coinbase(const ConsensusParams& params, uint32_t height,
 
 Target next_target_for_height(const ConsensusParams& params, const ChainState& chain,
                               uint32_t height) {
-    const Block* parent = chain.ancestor_at_height(height - 1);
-    if (!parent) return params.initial_target;
-    if (height % params.difficulty_interval_blocks == 0 && height >= params.difficulty_interval_blocks) {
-        const Block* anchor = chain.ancestor_at_height(height - params.difficulty_interval_blocks);
-        if (anchor) {
-            return retarget_target(params, anchor->header.target, anchor->header.timestamp,
-                                   parent->header.timestamp);
-        }
-    }
-    return parent->header.target;
+    // F68: single source of truth — the miner asks ChainState for the exact
+    // target acceptance will demand for the next tip block (ASERT anchor
+    // stamps), so miner and verifier can never disagree by construction.
+    (void)params;
+    (void)height;
+    return chain.expected_target_for_height(chain.height() + 1);
 }
 
 static uint64_t fees_for_txs(const CoinsView& view, const std::vector<Transaction>& txs) {

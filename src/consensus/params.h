@@ -49,8 +49,14 @@ struct ConsensusParams {
     std::string default_data_dir; // per-network default storage dir name (proposed)
     bool is_test_network = false; // testnet/regtest: true; mainnet: false
     uint64_t total_supply_units = 5000000000000000ULL; // 50,000,000 AUR * 1e8
-    uint64_t emission_blocks = 52596000ULL;
-    uint64_t block_interval_seconds = 600;
+    // F68 decision (owner-authorized autonomous iteration): emission over
+    // 6,575,000 blocks at 480 s spacing ≈ 100 years. The previous
+    // 52,596,000 at 600 s was ~1000 years (52,596,000 is the minute count
+    // of a century — a likely unit slip). Total supply unchanged.
+    uint64_t emission_blocks = 6575000ULL;
+    // F68 decision: 480 s block interval (not Bitcoin's 600 s) — see
+    // docs/F68_BEYOND_BITCOIN_REPORT.md §4 for the tradeoff analysis.
+    uint64_t block_interval_seconds = 480;
     uint32_t difficulty_interval_blocks = 2016;
     uint32_t mtp_blocks = 11;
     uint64_t max_future_block_time_seconds = 2 * 60 * 60;

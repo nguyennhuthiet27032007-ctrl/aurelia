@@ -15,8 +15,8 @@ normative specification.
 | chain_id mainnet | 1 |
 | chain_id regtest | 2 |
 | total supply units | 5,000,000,000,000,000 |
-| emission blocks N | 52,596,000 |
-| block interval target | 600 seconds |
+| emission blocks N | 6,575,000 (F68: ~100 years at 480 s) |
+| block interval target | 480 seconds (F68 decision, pre-genesis) |
 | difficulty interval | 2,016 blocks |
 | MTP window | 11 blocks |
 | max future block time | 2 hours |
@@ -35,13 +35,13 @@ A block is valid only if all of the following hold:
 1. `header.version == 1`.
 2. `header.tx_count == transactions.size()` and `1 <= transactions.size() <= 100000`.
 3. `header.target != 0` and `target <= pow_limit`.
-4. `header.target` equals the branch-expected target (F64-01): the parent
-   target, except at retarget heights (`h % 2016 == 0`) where it must equal
-   the AUR-DIFF-1 recomputation from the anchor block. Enforced in
-   `ChainState::accept_block` (`expected_target_for`); when the anchor is
-   not indexed (pruned/snapshot-seeded chain) the parent target is expected,
-   mirroring the miner's fallback. This makes difficulty a consensus rule,
-   not miner policy.
+4. `header.target` equals the branch-expected target (F64-01, ASERT as
+   activated in F68): the ASERT-style exponential adjustment from the
+   branch epoch anchor (see Difficulty). Enforced in
+   `ChainState::accept_block` (`expected_target_for`); unstamped legacy
+   entries fall back to the AUR-DIFF-1 walk, and an unindexed anchor
+   falls back to the parent target (see F65-01 / header-retention note).
+   This makes difficulty a consensus rule, not miner policy.
 5. `SHA3-512(domain || header) <= target` where the hash is interpreted as a
    512-bit unsigned integer.
 6. `header.timestamp > median_time_past(parent)` and
@@ -57,24 +57,35 @@ A block is valid only if all of the following hold:
 
 ## Difficulty
 
-Implemented retarget identifier: `AUR-DIFF-1`.
-
-For a block at height `h` where `h % 2016 == 0`, the target is recomputed from the
-anchor block at `h - 2016` and the parent at `h - 1`:
+Activated algorithm (F68 decision, pre-genesis — no live chain exists to
+migrate): **ASERT-style exponential anchor adjustment**, halflife 96 blocks.
+The anchor is the epoch-start block of the parent's branch (epoch length =
+`difficulty_interval_blocks` = 2016), stamped into each accepted entry at
+acceptance time so verification is O(1):
 
 ```
-span    = 2016 * 600
-observed = clamp(parent.time - anchor.time, span/4, span*4)
-next    = clamp(anchor.target * observed / span, pow_limit bounds)
+expected = (tip_height - anchor_height) * block_interval_seconds
+actual   = tip_time - anchor_time
+exponent = (expected - actual) / (96 * block_interval_seconds)   [in bits]
+target   = clamp(anchor_target * 2^(-exponent), [min_target, pow_limit])
 ```
 
-Mainnet sets a minimum target floor at approximately `pow_limit / 2^32` so repeated
-fast retargets cannot force the target to an impossible value. Regtest keeps no
-extra floor for testing.
+Implemented in integer arithmetic (`asert_next_target`, 1/8-bit
+quantization): fast chains raise difficulty smoothly per block; slow
+chains ease it; there is no boundary jump. Rationale and differential
+simulation vs AUR-DIFF-1/LWMA: `docs/F68_BEYOND_BITCOIN_REPORT.md` §5.
 
-All arithmetic uses `BigUInt`; no floating point is used. This is a deterministic
-integer retarget, not yet the final ASERT parameterization. It must be re-reviewed
-before testnet.
+Historical note: **AUR-DIFF-1** (2016-block retarget,
+`observed clamp [span/4, span*4]`, `target *= observed/span`) was the
+algorithm through F67 and its `retarget_target` implementation remains in
+tree for test vectors; it is no longer on the consensus acceptance path.
+
+Mainnet sets a minimum target floor at approximately `pow_limit / 2^32`.
+Regtest keeps no extra floor for testing.
+
+All arithmetic uses `BigUInt`/`__int128`; no floating point is used in
+consensus paths (the ASERT prototype's fractional-bit factors are integer
+rationals, `chainwork.cpp`).
 
 ## Chain selection
 

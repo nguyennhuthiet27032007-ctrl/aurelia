@@ -756,13 +756,20 @@ static void test_expected_target_enforcement() {
         Block b1;
         CHECK(mine_block(p, chain, key->locking_script, {}, timestamp_for(chain, 1), 0, 1000000, b1, err));
         CHECK(accept(chain, b1));
-        // Height 2 crosses the interval boundary: expected target halves
-        // (600s observed of a 1200s span). Parent-target block must fail.
+        // F68 ASERT: on-time spacing keeps the target at the anchor value
+        // at every height (no boundary jump). A tampered target (max/2)
+        // must fail even with valid PoW for that stated target.
         Block bad = create_block(p, chain, key->locking_script, {}, timestamp_for(chain, 2));
-        CHECK(bad.header.target == biguint_to_target(target_to_biguint(max_target()) / BigUInt(2)));
-        bad.header.target = max_target();
-        bad.header.nonce = 0;
-        CHECK(hash_meets_target(bad.header.hash(), bad.header.target));
+        CHECK(bad.header.target == max_target());
+        bad.header.target = biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
+        {
+            bool found = false;
+            for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+                bad.header.nonce = nonce;
+                found = hash_meets_target(bad.header.hash(), bad.header.target);
+            }
+            CHECK(found);
+        }
         std::string aerr;
         CHECK(!accept(chain, bad, &aerr));
         CHECK(aerr.find("target") != std::string::npos);
@@ -799,8 +806,8 @@ static void test_historical_compat_boundaries() {
             const Block* anchor = chain.ancestor_at_height(h - 3);
             const Block* parent = chain.ancestor_at_height(h - 1);
             CHECK(anchor != nullptr && parent != nullptr);
-            Target expected = retarget_target(p, anchor->header.target, anchor->header.timestamp,
-                                              parent->header.timestamp);
+            Target expected = asert_next_target(p, anchor->header.target, anchor->header.timestamp,
+                                                h - 3, parent->header.timestamp, h - 1, 96);
             CHECK(b.header.target == expected);
         }
         CHECK(accept(chain, b));
@@ -855,17 +862,18 @@ static void test_reorg_across_boundary() {
         fork.push_back(b);
     }
     CHECK(builder.height() == 6);
-    // Chainwork (genesis=1): main h1..h5 = 1+2+2+4+4=13 (+genesis).
-    // Fork shares h1,h2 (cum 4 incl genesis), h3' +2, h4' retargets from
-    // anchor h2 (max/2) with observed clamped to span/4 -> max/8 (+8, tie
-    // with main at 14), h5' +8 wins outright. The reorg therefore lands
-    // when h5' is accepted, mid-sequence after the boundary.
+    // F68 ASERT semantics: with a 96-block halflife, a handful of fast
+    // fork blocks barely moves the target, so every block here carries
+    // work ~= 1 (genesis=1): main cum at h5 = 6; fork shares h1,h2 (cum 3)
+    // and reaches 6 at h5' (tie — main tip kept) and 7 at h6' (reorg).
+    // The reorg across the epoch boundary is decided by length/chainwork,
+    // with branch-relative ASERT targets matching on both paths.
     CHECK(accept(chain, fork[0]));
     CHECK(chain.tip_hash() == main_tip);
     CHECK(accept(chain, fork[1]));
     CHECK(chain.tip_hash() == main_tip);
     CHECK(accept(chain, fork[2]));
-    CHECK(chain.tip_hash() == fork[2].header.hash());
+    CHECK(chain.tip_hash() == main_tip);
     CHECK(accept(chain, fork[3]));
     CHECK(chain.tip_hash() == fork[3].header.hash());
     CHECK(chain.height() == 6);
@@ -879,72 +887,76 @@ static void test_reorg_across_boundary() {
     CHECK(chain.utxo().size() == 6);
 }
 
-// F65: snapshot-anchor fallback — the precise boundary of the new rule.
-// With the retarget anchor indexed (snapshot at the anchor height), a
-// snapshot-seeded node computes the identical expected target as a full
-// node. With the anchor below the snapshot, it cannot recompute the
-// retarget and falls back to the parent target (mirroring the miner):
-// the two nodes then DISAGREE at the boundary. This test pins that exact
-// behavior so the limitation is explicit, not accidental.
+// F65/F68: snapshot-anchor behavior under ASERT.
+// ASERT's exponential anchor adjustment is anchor-invariant in continuous
+// math; with 1/8-bit quantization the expected target from a genesis
+// anchor vs a snapshot anchor can differ by one eighth-step. Pinned here
+// with 2x-fast spacing (240s vs 480s target spacing):
+//  * snapshot at h95: block 96 targets coincide -> cross-accept.
+//  * snapshot at h119: targets first differ at h145 (full: floor(144/24)=6
+//    eighths; snapshot-anchored: 4 + floor(25/24)=5) -> mutual rejection.
 static void test_snapshot_anchor_fallback() {
     auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
-    CHECK(key.has_value());
-    ConsensusParams p = regtest_params();
-    p.difficulty_interval_blocks = 2;
+    auto key2 = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value() && key2.has_value());
+    ConsensusParams p = regtest_params(); // epoch 2016 (default)
+    const uint64_t G = p.genesis_timestamp;
+    auto ts_at = [&](uint32_t h) { return G + 240ULL * h; };
     std::string err;
-    auto mine_next = [&](ChainState& c, Block& out) {
-        return mine_block(p, c, key->locking_script, {}, timestamp_for(c, c.height() + 1),
-                          0, 1000000, out, err);
-    };
     ChainState full(p);
     CHECK(full.initialize(err));
-    Block snap5_block, work5_block;
-    BigUInt snap5_work;
-    CoinsView snap5_utxo;
-    Block snap4_block;
-    BigUInt snap4_work;
-    CoinsView snap4_utxo;
-    for (uint32_t h = 1; h <= 5; ++h) {
+    std::vector<Block> blocks;
+    Block snap_block[2];
+    BigUInt snap_work[2];
+    CoinsView snap_utxo[2];
+    const uint32_t snap_h[2] = {95, 119};
+    for (uint32_t h = 1; h <= 145; ++h) {
         Block b;
-        CHECK(mine_next(full, b));
+        CHECK(mine_block(p, full, key->locking_script, {}, ts_at(h), 0, 1000000, b, err));
         CHECK(accept(full, b));
-        if (h == 4) {
-            snap4_block = b; snap4_work = full.tip_chainwork(); snap4_utxo = full.utxo();
-        }
-        if (h == 5) {
-            snap5_block = b; snap5_work = full.tip_chainwork(); snap5_utxo = full.utxo();
+        blocks.push_back(b);
+        if (h == snap_h[0] || h == snap_h[1]) {
+            const int idx = (h == snap_h[0]) ? 0 : 1;
+            snap_block[idx] = b;
+            snap_work[idx] = full.tip_chainwork();
+            snap_utxo[idx] = full.utxo();
         }
     }
-    (void)work5_block;
-    Block b6_full;
-    CHECK(mine_next(full, b6_full)); // boundary h6 on the full chain: retargeted
-    // Snapshot at h5 (anchor h4 NOT indexed): miner + verifier fall back to
-    // the parent target; the full node rejects that block and vice versa.
-    ChainState snap5(p);
-    CHECK(snap5.initialize_from_snapshot(5, snap5_block, snap5_work, snap5_utxo, err));
-    Block b6_snap;
-    CHECK(mine_next(snap5, b6_snap));
-    CHECK(b6_snap.header.target == snap5_block.header.target); // parent-target fallback
-    CHECK(!(b6_full.header.target == b6_snap.header.target));
-    CHECK(accept(full, b6_full));
-    std::string aerr;
-    CHECK(!accept(full, b6_snap, &aerr));
-    CHECK(aerr.find("target") != std::string::npos);
-    CHECK(accept(snap5, b6_snap));
-    CHECK(!accept(snap5, b6_full, &aerr));
-    CHECK(aerr.find("target") != std::string::npos);
-    CHECK(full.tip_hash() != snap5.tip_hash()); // documented divergence, same height
-    CHECK(full.height() == 6 && snap5.height() == 6);
-    // Snapshot at h4 (anchor for h6 IS the snapshot tip, indexed): the
-    // snapshot node computes the identical expected target as the full node.
-    ChainState snap4(p);
-    CHECK(snap4.initialize_from_snapshot(4, snap4_block, snap4_work, snap4_utxo, err));
-    Block b5_snap, b6_snap4;
-    CHECK(mine_next(snap4, b5_snap));
-    CHECK(accept(snap4, b5_snap));
-    CHECK(mine_next(snap4, b6_snap4));
-    CHECK(b6_snap4.header.target == b6_full.header.target);
-    CHECK(accept(snap4, b6_snap4));
+    // Equality case: snapshot at 95, block 96 targets coincide and the
+    // full block is accepted by the snapshot chain (distinct coinbase
+    // script on the snapshot-mined twin keeps the blocks different).
+    {
+        ChainState snap(p);
+        CHECK(snap.initialize_from_snapshot(95, snap_block[0], snap_work[0], snap_utxo[0], err));
+        Block snap96;
+        CHECK(mine_block(p, snap, key2->locking_script, {}, ts_at(96), 0, 1000000, snap96, err));
+        CHECK(snap96.header.target == blocks[95].header.target); // equal expected targets
+        std::string aerr;
+        CHECK(snap.accept_block(blocks[95], kNow, aerr));
+    }
+    // Divergence case: snapshot at 119. Full-chain exponent at height h is
+    // floor((h-1)/24) eighths; snapshot-anchored exponent is
+    // 4 + floor((h-120)/24). They agree through h120 and split at h121
+    // (full steps to 5, snapshot still 4) — mutually rejected there.
+    {
+        ChainState snap(p);
+        CHECK(snap.initialize_from_snapshot(119, snap_block[1], snap_work[1], snap_utxo[1], err));
+        Block snap121;
+        for (uint32_t h = 120; h <= 121; ++h) {
+            Block b;
+            CHECK(mine_block(p, snap, key->locking_script, {}, ts_at(h), 0, 1000000, b, err));
+            CHECK(accept(snap, b));
+            if (h == 120) CHECK(b.header.hash() == blocks[119].header.hash()); // identical through 120
+            if (h == 121) snap121 = b;
+        }
+        CHECK(!(snap121.header.target == blocks[120].header.target));
+        std::string aerr;
+        CHECK(!accept(full, snap121, &aerr));
+        CHECK(aerr.find("target") != std::string::npos);
+        aerr.clear();
+        CHECK(!accept(snap, blocks[120], &aerr));
+        CHECK(aerr.find("target") != std::string::npos);
+    }
 }
 
 // F65: restart in the middle of a fork (side block persisted, reorg not yet
@@ -1473,7 +1485,7 @@ static void test_difficulty_vectors() {
     const ConsensusParams& reg = params();
     const uint64_t span =
         static_cast<uint64_t>(reg.difficulty_interval_blocks) * reg.block_interval_seconds;
-    CHECK(span == 1209600ULL);
+    CHECK(span == 967680ULL); // 2016 * 480 (F68 interval)
     const Target anchor = max_target(); // regtest pow_limit == initial_target == max
     Target expected_half{};
     expected_half.fill(0xff);
@@ -2192,12 +2204,11 @@ static void test_selfish_mining_model() {
 // F67-06: snapshot + prune + restart at storage level, incl. the F65-01
 // anchor-fallback divergence pinned against full-history replay.
 static void test_persist_prune_restart() {
-    ConsensusParams p = regtest_params();
-    p.difficulty_interval_blocks = 2;
+    ConsensusParams p = regtest_params(); // epoch 2016; custom 240s spacing below
     const char* path = "build/test_f67_prune.aub";
     auto cleanup = [&] {
         std::error_code ec;
-        std::filesystem::remove_all(path, ec);
+        std::filesystem::remove_all(path, ec); // LevelDB directory itself
         for (const char* suffix : {".mmr", ".mmr.tmp", ".mmr.bak", ".smt", ".smt.tmp",
                                    ".smt.bak", ".peers", ".snapshot"}) {
             std::filesystem::remove(std::string(path) + suffix, ec);
@@ -2205,25 +2216,20 @@ static void test_persist_prune_restart() {
     };
     cleanup();
     auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
-    CHECK(key.has_value());
+    auto key2 = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value() && key2.has_value());
+    const uint64_t G = p.genesis_timestamp;
+    auto ts_at = [&](uint32_t h) { return G + 240ULL * h; }; // 2x-fast chain
     std::string err;
     std::vector<Block> history;
     Hash512 tip211;
     size_t utxo211 = 0;
-    // Timestamps spaced 1200s (= full retarget span for interval=2) keep the
-    // target stable at max across boundaries (mining stays trivial), except
-    // block 211 which is deliberately fast (+300s) so the NEXT boundary's
-    // retarget would be /4 on a full chain — the F65-01 divergence wedge.
-    const uint64_t genesis_ts = regtest_params().genesis_timestamp;
-    auto ts_for = [&](uint32_t h) {
-        return h <= 210 ? genesis_ts + 1200ULL * h : genesis_ts + 1200ULL * 210 + 300ULL;
-    };
     {
         NodeContext node(p);
         CHECK(node.initialize_with_storage(path, err));
         for (uint32_t h = 1; h <= 211; ++h) {
             Block b;
-            CHECK(mine_block(p, node.chain(), key->locking_script, {}, ts_for(h),
+            CHECK(mine_block(p, node.chain(), key->locking_script, {}, ts_at(h),
                              0, 1000000, b, err));
             CHECK(node.accept_block_persist(b, kNow, err));
             history.push_back(b);
@@ -2240,40 +2246,58 @@ static void test_persist_prune_restart() {
         CHECK(node.chain().height() == 211);
         CHECK(node.chain().tip_hash() == tip211);
         CHECK(node.chain().utxo().size() == utxo211);
-        // Post-snapshot mining crosses boundary 212 whose anchor (210) is
-        // below the snapshot horizon (211): the miner fallback and the
-        // verifier fallback agree with each other (both parent target).
-        for (uint32_t h = 212; h <= 215; ++h) {
+        // Post-snapshot mining to h300 at the same 2x-fast spacing. With
+        // retained headers seeded at reopen, the reopened node's ASERT
+        // anchor chain is exact (genesis anchor), so its targets must
+        // match the full-history reference at every height (F65-01 fix).
+        for (uint32_t h = 212; h <= 300; ++h) {
             Block b;
-            const uint64_t ts = node.chain().tip().header.timestamp + 300;
-            CHECK(mine_block(p, node.chain(), key->locking_script, {}, ts,
+            CHECK(mine_block(p, node.chain(), key->locking_script, {}, ts_at(h),
                              0, 1000000, b, err));
             CHECK(node.accept_block_persist(b, kNow, err));
             post_blocks.push_back(b);
         }
-        CHECK(node.chain().height() == 215);
-        CHECK(node.chain().utxo().size() == 215);
+        CHECK(node.chain().height() == 300);
+        CHECK(node.chain().utxo().size() == 300);
+        // F68 header retention: pre-snapshot headers are indexed (anchor/MTP
+        // walks exact), but rollback/reorg into them is refused.
+        const Block* hdr100 = node.chain().ancestor_at_height(100);
+        CHECK(hdr100 != nullptr);
+        CHECK(!node.chain().rollback_to_hash(hdr100->header.hash()));
+        {
+            ChainState ref199(p);
+            CHECK(ref199.initialize(err));
+            for (uint32_t i = 0; i < 199; ++i) CHECK(accept(ref199, history[i]));
+            Block side = create_block(p, ref199, key2->locking_script, {}, ts_at(200));
+            {
+                bool found = false;
+                for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+                    side.header.nonce = nonce;
+                    found = hash_meets_target(side.header.hash(), side.header.target);
+                }
+                CHECK(found);
+            }
+            std::string serr;
+            CHECK(!node.chain().accept_block(side, kNow, serr));
+            CHECK(serr.find("snapshot horizon") != std::string::npos);
+        }
     }
-    // Full-history reference: accepts the 211 historical blocks, then
-    // rejects the reopened node's boundary block 212 (expected retarget
-    // differs from the pruned-anchor fallback target) — F65-01 pinned at
-    // storage level.
     {
         ChainState reference(p);
         CHECK(reference.initialize(err));
         for (const auto& b : history) CHECK(accept(reference, b));
         CHECK(reference.tip_hash() == tip211);
-        std::string rerr;
-        CHECK(!accept(reference, post_blocks[0], &rerr));
-        CHECK(rerr.find("target") != std::string::npos);
+        for (const auto& b : post_blocks) CHECK(accept(reference, b));
+        CHECK(reference.height() == 300);
+        CHECK(reference.tip_hash() == post_blocks.back().header.hash());
+        // F65-01 RESOLVED at storage level: retained headers give the
+        // reopened node the exact genesis anchor, so its ASERT targets
+        // match the full-history reference at every height.
     }
     cleanup();
 }
 
 // F68: randomized differential testing fast-vs-manual validation.
-// Deterministic PRNG generates spend/mutation combinations on the same
-// parent state; ChainState fast path and manual validate_block must agree
-// on verdict for every case and on the resulting UTXO set when accepted.
 static void test_differential_randomized() {
     struct Rng {
         uint64_t s;
@@ -2333,7 +2357,6 @@ static void test_differential_randomized() {
         return true;
     };
     const Bytes scripts[3] = {alice->locking_script, bob->locking_script, carol->locking_script};
-    const KeyPair keys[3] = {alice->keypair, bob->keypair, carol->keypair};
     Rng rng{0xF66001ULL};
     int accepted = 0, rejected = 0;
     for (int iter = 0; iter < 200; ++iter) {
@@ -2343,21 +2366,16 @@ static void test_differential_randomized() {
         const uint64_t amt = 1 + rng.below(coin.value + 1000);
         Transaction tx = make_transfer(params(), coin, prev, scripts[rng.below(3)], amt, alice->keypair);
         std::vector<Transaction> txs{tx};
-        if (rng.chance(25)) {  // chained spend of tx's first output
-            Coin c2{amt, tx.outputs[0].locking_script, H + 1, false};
-            // signer must own the output script: find matching key by trying
-            // make_transfer per candidate is wasteful; instead only chain
-            // when recipient was bob (key known above is ambiguous), so
-            // rebuild tx1 deterministically to bob for chained cases:
+        if (rng.chance(25)) {
             tx = make_transfer(params(), coin, prev, bob->locking_script, amt, alice->keypair);
             txs[0] = tx;
+            Coin c2{amt, bob->locking_script, H + 1, false};
             Transaction tx2 = make_transfer(params(), c2, OutPoint{tx.txid(), 0},
                                             alice->locking_script, amt > 1 ? amt - 1 : 1, bob->keypair);
             txs.push_back(tx2);
         }
-        // Random mutations (each preserves serializability).
         switch (rng.below(8)) {
-            case 0: break; // clean
+            case 0: break;
             case 1: txs[0].inputs[0].signature[3] ^= 0xFF; break;
             case 2: txs[0].inputs.push_back(txs[0].inputs[0]); break;
             case 3: txs[0].chain_id = 999; CHECK(sign_transaction_input(params(), txs[0], 0, coin, alice->keypair)); break;
@@ -2395,46 +2413,39 @@ static void test_differential_randomized() {
         }
     }
     std::cerr << "differential randomized: accepted=" << accepted << " rejected=" << rejected << "\n";
-    CHECK(accepted > 20);   // generator must produce a meaningful valid share
-    CHECK(rejected > 50);   // and a meaningful invalid share
-    (void)scripts; (void)keys;
+    CHECK(accepted > 20);
+    CHECK(rejected > 50);
 }
 
 // F68: ASERT-style prototype (not wired into consensus). Exact-power cases
 // must be bit-exact; fractional case bounds-checked.
 static void test_asert_prototype() {
     ConsensusParams p = regtest_params();
+    const uint64_t SP = p.block_interval_seconds;
     const BigUInt anchor_big = target_to_biguint(max_target()) / BigUInt(4);
     const Target anchor = biguint_to_target(anchor_big);
     const uint64_t t0 = 1000000;
-    // On-time: unchanged.
-    CHECK(asert_next_target(p, anchor, t0, 0, t0 + 96 * 600, 96, 96) == anchor);
-    // Exactly one halflife slow: easier by exactly 2x.
+    CHECK(asert_next_target(p, anchor, t0, 0, t0 + 96 * SP, 96, 96) == anchor);
     {
-        Target half = biguint_to_target(anchor_big / BigUInt(2));
-        Target slow = asert_next_target(p, anchor, t0, 0, t0 + 96 * 600 + 96 * 600, 96, 96);
+        Target slow = asert_next_target(p, anchor, t0, 0, t0 + 96 * SP + 96 * SP, 96, 96);
         CHECK(slow == biguint_to_target(anchor_big.mul_small(2)));
-        (void)half;
     }
-    // Half a halflife fast: target ~ anchor/sqrt(2).
     {
-        Target fast = asert_next_target(p, anchor, t0, 0, t0 + 48 * 600, 96, 96);
+        Target fast = asert_next_target(p, anchor, t0, 0, t0 + 48 * SP, 96, 96);
         const BigUInt f = target_to_biguint(fast);
         CHECK(f < anchor_big);
         CHECK(f.mul_small(2) > anchor_big);
         const BigUInt lhs = f.mul(f).mul_small(2);
         const BigUInt rhs = anchor_big.mul(anchor_big);
-        CHECK(lhs.mul_small(10) > rhs.mul_small(9));   // within +10%
-        CHECK(lhs.mul_small(10) < rhs.mul_small(11));  // within -10%
+        CHECK(lhs.mul_small(10) > rhs.mul_small(9));
+        CHECK(lhs.mul_small(10) < rhs.mul_small(11));
     }
-    // Extreme fast: clamped exponent, still positive and <= anchor/16.
     {
         Target extreme = asert_next_target(p, anchor, t0, 0, t0, 9600, 96);
         const BigUInt e = target_to_biguint(extreme);
         CHECK(!target_is_zero(extreme));
         CHECK(e.mul_small(16) <= anchor_big);
     }
-    // Degenerate params fall back to clamped anchor.
     {
         ConsensusParams pz = p;
         pz.block_interval_seconds = 0;
@@ -2464,7 +2475,6 @@ static void test_mempool_fee_stats() {
                                     coins[1].second.value - 777, alice->keypair);
     CHECK(pool.add(tx1, err));
     CHECK(pool.add(tx2, err));
-    // A tx whose input is absent from the view is skipped, not priced.
     Coin ghost{5000, alice->locking_script, 1, false};
     OutPoint ghost_prev;
     ghost_prev.txid.fill(0xAB);
@@ -2481,13 +2491,9 @@ static void test_mempool_fee_stats() {
     const uint64_t r1 = rate(tx1, 1000), r2 = rate(tx2, 777);
     CHECK(stats.min_fee_per_kb == std::min(r1, r2));
     CHECK(stats.max_fee_per_kb == std::max(r1, r2));
-    CHECK(stats.median_fee_per_kb == std::max(r1, r2)); // upper median of 2
+    CHECK(stats.median_fee_per_kb == std::max(r1, r2));
 }
 
-// F67-01: snapshot manifest is verified at startup seeding time. A
-// checksum-valid but field-tampered manifest (or an unparseable one) must
-// refuse startup; removing the sidecar restores the pre-F67 behavior of
-// trusting the LevelDB snapshot alone (documented remedy).
 static void test_snapshot_manifest_startup_gate() {
     const char* path = "build/test_f67_snapgate.aub";
     const std::string mpath = std::string(path) + ".snapshot";

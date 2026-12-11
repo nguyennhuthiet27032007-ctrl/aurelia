@@ -106,3 +106,31 @@ Kết luận có căn cứ: **ASERT-style điều chỉnh liên tục theo từn
 - Mô phỏng: `scripts/f68_simulations.py` → `artifacts/adversarial/f68/simulations.json` (interval/difficulty/economics; các lỗi mô phỏng tự phát hiện và sửa trong đợt được ghi trong lịch sử commit của script).
 - Kiểm thử mới: randomized differential (200 cases, verdict+UTXO khớp tuyệt đối), pinned ML-DSA vector, selfish-model trên ChainState thật.
 - Campaign 24h và HI worker vẫn chạy song song trong suốt đợt này với binary đóng băng; mọi kết quả live đều dẫn chiếu artifacts của chúng, không chạy lại vô nghĩa.
+
+## Addendum — decisions taken during the F68 loop (owner-authorized autonomous iteration)
+
+Acting on the owner's explicit instruction to decide technical questions
+myself and iterate until Aurelia is measurably ahead, the following were
+**decided and implemented on branch `f68-beyond-bitcoin`** (not yet merged
+anywhere; no live chain exists to migrate):
+
+1. **Block interval: 480 seconds** (`ConsensusParams` default; all networks
+   inherit it — genesis hashes verified unchanged for mainnet/testnet/regtest).
+2. **Emission length: N = 6,575,000 blocks** (~100.0 years at 480 s),
+   correcting the likely unit slip (52,596,000 was the minute-count of a
+   century). Total supply unchanged (50,000,000 AUR); initial subsidy
+   ≈15,2 AUR/block, year-1 issuance ≈1,0M AUR.
+3. **Difficulty: ASERT-style adjustment activated** as the consensus path
+   (`asert_next_target`, epoch anchors stamped per entry, halflife 96
+   blocks), replacing AUR-DIFF-1 on the acceptance path. `retarget_target`
+   remains in tree for historical vectors. Miner and verifier share the
+   single `expected_target_for_height` source of truth.
+4. **Header retention implemented** (storage keeps per-block headers;
+   snapshot seeding indexes them; reorg-across-horizon and rollback into
+   header-only segment are refused) — F65-01 divergence eliminated for
+   chains written by this build (`test_persist_prune_restart` now asserts
+   full-reference acceptance of post-snapshot blocks).
+
+Still owner-gated: testnet parameter approval + genesis freeze timing,
+GPG release key, audit firm, merges. Nothing above was activated on any
+running network (the F66 campaign binary is untouched).

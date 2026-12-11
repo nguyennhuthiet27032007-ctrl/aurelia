@@ -9,7 +9,7 @@ Status: **Draft**
 
 ## Emission
 
-Continuous quadratic schedule over `N = 52,596,000` blocks:
+Continuous quadratic schedule over `N = 6,575,000` blocks (~100 years at the F68-decided 480-second interval; changed pre-genesis from 52,596,000 — see `docs/F68_BEYOND_BITCOIN_REPORT.md` §4):
 
 ```
 C(h) = floor(S * h * (2N - h + 1) / (N * (N + 1)))   for 0 <= h <= N

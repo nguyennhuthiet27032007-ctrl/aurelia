@@ -40,6 +40,16 @@ public:
     const CoinsView& utxo() const { return tip_utxo_; }
     const Block* find_block(const Hash512& hash) const;
     const Block* ancestor_at_height(uint32_t height) const;
+    // F68: the target the next block on the current tip must carry
+    // (single source of truth shared by miner and verifier).
+    Target expected_target_for_height(uint32_t height) const;
+    // F68 header retention: seed header-only entries (below snapshot) so
+    // anchor/MTP walks remain exact on snapshot-seeded chains. Entries
+    // carry headers only (no transactions/undo) and are guarded against
+    // disconnect/reorg-through. Heights are taken from the entries as
+    // given; callers pass the canonical header chain below the tip.
+    void seed_headers(const std::map<Hash512, BlockHeader>& headers_by_hash,
+                      const std::map<Hash512, uint32_t>& height_by_hash);
     size_t block_count() const { return index_.size(); }
 
     // Disconnects the active tip back to `target`, which must be an ancestor
@@ -61,6 +71,17 @@ private:
         // view. Disconnecting restores exactly these and drops the block's
         // own outputs — no per-entry UTXO view is kept in memory.
         std::vector<std::pair<OutPoint, Coin>> spent;
+        // F68 ASERT anchor (epoch-start block of this entry's branch):
+        // stamped at acceptance so expected-target computation is O(1)
+        // instead of an O(epoch) parent walk per block.
+        Target anchor_target{};
+        uint64_t anchor_time = 0;
+        uint32_t anchor_height = 0;
+        bool anchor_valid = false;
+        // F68 header-retention: entry seeded from a retained header only
+        // (no body/UTXO history). Such entries may serve anchor/MTP walks
+        // but must never be disconnected through (no undo data).
+        bool header_only = false;
     };
 
     static void disconnect_entry(const Entry& entry, CoinsView& view);
@@ -72,6 +93,7 @@ private:
     // the parent target when the retarget anchor is not indexed (pruned /
     // snapshot-seeded chain), exactly like the miner's fallback.
     Target expected_target_for(const Entry& parent, uint32_t height) const;
+    void stamp_anchor(Entry& e, const Block& b, uint32_t h, const Entry* parent) const;
 
     ConsensusParams params_;
     std::map<Hash512, Entry> index_;

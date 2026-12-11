@@ -82,6 +82,14 @@ std::string hash_key(const Hash512& hash) {
     return k;
 }
 
+// F68: retained block headers ("h" || hash512, 65-byte keys — height keys
+// share the 'h' prefix but are 9 bytes, so the two never collide).
+std::string header_key(const Hash512& hash) {
+    std::string k = "h";
+    k.append(reinterpret_cast<const char*>(hash.data()), hash.size());
+    return k;
+}
+
 std::string tx_key(const Hash256& txid) {
     std::string k = "t";
     k.append(reinterpret_cast<const char*>(txid.data()), txid.size());
@@ -434,6 +442,11 @@ bool BlockStorage::append_block_with_undo(const Block& block,
     batch.Put(height_key(index),
               std::string(reinterpret_cast<const char*>(payload.data()), payload.size()));
     batch.Put(hash_key(block.header.hash()), encode_u64be(index));
+    {
+        const Bytes hdr = block.header.serialize();
+        batch.Put(header_key(block.header.hash()),
+                  std::string(reinterpret_cast<const char*>(hdr.data()), hdr.size()));
+    }
     for (const auto& tx : block.transactions) {
         batch.Put(tx_key(tx.txid()), encode_u64be(index));
     }
@@ -682,6 +695,42 @@ uint64_t BlockStorage::prune_through() const {
     if (!db_) return 0;
     uint64_t v = 0;
     return read_meta_u64(db_, kPruneKey, v) ? v : 0;
+}
+
+bool BlockStorage::store_header_if_absent(const BlockHeader& header) {
+    if (!db_ || read_only_) return false;
+    const std::string key = header_key(header.hash());
+    std::string existing;
+    if (db_->Get(leveldb::ReadOptions(), key, &existing).ok()) return true;
+    const Bytes hdr = header.serialize();
+    leveldb::WriteOptions wo;
+    wo.sync = true;
+    return db_->Put(wo, key,
+                    std::string(reinterpret_cast<const char*>(hdr.data()), hdr.size()))
+        .ok();
+}
+
+bool BlockStorage::load_all_headers(std::map<Hash512, BlockHeader>& out) const {
+    out.clear();
+    if (!db_) return false;
+    leveldb::ReadOptions ro;
+    leveldb::Iterator* it = db_->NewIterator(ro);
+    it->Seek("h");
+    for (; it->Valid(); it->Next()) {
+        const std::string k = it->key().ToString();
+        if (k.empty() || k[0] != 'h') break;
+        if (k.size() != 65) continue; // height keys share the prefix (9 bytes)
+        BlockHeader hdr;
+        const std::string v = it->value().ToString();
+        if (hdr.deserialize(Bytes(v.begin(), v.end()))) {
+            Hash512 hash;
+            std::memcpy(hash.data(), k.data() + 1, hash.size());
+            out.emplace(hash, hdr);
+        }
+    }
+    const bool ok = it->status().ok();
+    delete it;
+    return ok;
 }
 
 bool BlockStorage::prune_below(uint64_t index, std::string& err) {

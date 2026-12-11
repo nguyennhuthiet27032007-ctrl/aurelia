@@ -41,6 +41,7 @@ bool ChainState::initialize(std::string& err) {
     entry.height = 0;
     entry.chainwork = work_for_target(genesis.header.target);
     entry.parent = zero_hash512();
+    stamp_anchor(entry, genesis, 0, nullptr);
     index_.emplace(genesis.header.hash(), std::move(entry));
     tip_hash_ = genesis.header.hash();
     initialized_ = true;
@@ -92,6 +93,12 @@ void ChainState::disconnect_entry(const Entry& entry, CoinsView& view) {
 
 bool ChainState::rollback_to_hash(const Hash512& target) {
     if (!initialized_) return false;
+    {
+        // F68: header-only entries have no UTXO/undo data; rolling back
+        // into the retained-header segment would corrupt the tip view.
+        auto tit = index_.find(target);
+        if (tit != index_.end() && tit->second.header_only) return false;
+    }
     if (target == tip_hash_) return true;
     // Collect first, mutate only once the target is confirmed on the tip
     // chain, so a failed rollback leaves state untouched.
@@ -115,9 +122,92 @@ bool ChainState::forget_block(const Hash512& hash) {
     return index_.erase(hash) > 0;
 }
 
+void ChainState::stamp_anchor(Entry& e, const Block& b, uint32_t h, const Entry* parent) const {
+    const uint32_t epoch = params_.difficulty_interval_blocks;
+    if (parent == nullptr || epoch == 0 || (epoch != 0 && h % epoch == 0) || !parent->anchor_valid) {
+        e.anchor_target = b.header.target;
+        e.anchor_time = b.header.timestamp;
+        e.anchor_height = h;
+        e.anchor_valid = true;
+    } else {
+        e.anchor_target = parent->anchor_target;
+        e.anchor_time = parent->anchor_time;
+        e.anchor_height = parent->anchor_height;
+        e.anchor_valid = true;
+    }
+}
+
+Target ChainState::expected_target_for_height(uint32_t /*height*/) const {
+    if (!initialized_) return params_.initial_target;
+    const Entry& tip = index_.at(tip_hash_);
+    return expected_target_for(tip, tip.height + 1);
+}
+
+void ChainState::seed_headers(const std::map<Hash512, BlockHeader>& headers_by_hash,
+                              const std::map<Hash512, uint32_t>& height_by_hash) {
+    // Insert header-only entries first (no UTXO/undo semantics), then stamp
+    // ASERT anchors in ascending height order so parent lookups resolve.
+    std::vector<std::pair<uint32_t, Hash512>> ordered;
+    ordered.reserve(headers_by_hash.size());
+    for (const auto& [hash, hdr] : headers_by_hash) {
+        if (index_.find(hash) != index_.end()) continue;
+        auto hit = height_by_hash.find(hash);
+        if (hit == height_by_hash.end()) continue;
+        Entry e;
+        e.block.header = hdr;
+        e.block.transactions.clear();
+        e.height = hit->second;
+        e.parent = hdr.previous_hash;
+        e.header_only = true;
+        index_.emplace(hash, std::move(e));
+        ordered.push_back({hit->second, hash});
+    }
+    std::sort(ordered.begin(), ordered.end());
+    for (const auto& [h, hash] : ordered) {
+        Entry& e = index_.at(hash);
+        const Entry* parent = nullptr;
+        auto pit = index_.find(e.parent);
+        if (pit != index_.end()) parent = &pit->second;
+        stamp_anchor(e, e.block, h, parent);
+    }
+    // Restamp real entries sitting directly above the seeded segment
+    // (typically the snapshot tip, self-stamped at seeding time) so their
+    // ASERT anchor becomes the true epoch anchor from the header chain
+    // instead of the snapshot block itself.
+    {
+        std::vector<Entry*> reals;
+        for (auto& [hash, e] : index_) {
+            (void)hash;
+            if (!e.header_only) reals.push_back(&e);
+        }
+        std::sort(reals.begin(), reals.end(),
+                  [](const Entry* a, const Entry* b) { return a->height < b->height; });
+        const uint32_t epoch = params_.difficulty_interval_blocks;
+        for (Entry* e : reals) {
+            if (epoch != 0 && e->height % epoch == 0) continue; // epoch start: self anchor is correct
+            if (!(e->anchor_valid && e->anchor_height == e->height)) continue; // only self-stamped
+            auto pit = index_.find(e->parent);
+            if (pit == index_.end() || !pit->second.header_only) continue;
+            stamp_anchor(*e, e->block, e->height, &pit->second);
+        }
+    }
+}
+
 Target ChainState::expected_target_for(const Entry& parent, uint32_t height) const {
     const uint32_t interval = params_.difficulty_interval_blocks;
-    if (interval == 0 || height < interval || height % interval != 0) {
+    if (interval == 0) {
+        return parent.block.header.target;
+    }
+    // F68: ASERT-style continuous adjustment from the branch epoch anchor
+    // (stamped at acceptance; O(1)). Falls through to the legacy
+    // AUR-DIFF-1 walk for unstamped entries (e.g. header-only seeds whose
+    // anchor chain is incomplete).
+    if (parent.anchor_valid) {
+        return asert_next_target(params_, parent.anchor_target, parent.anchor_time,
+                                 parent.anchor_height, parent.block.header.timestamp,
+                                 parent.height, 96);
+    }
+    if (height < interval || height % interval != 0) {
         return parent.block.header.target;
     }
     // Anchor is `interval` blocks below this height; parent sits at
@@ -176,6 +266,7 @@ bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_bloc
     entry.height = height;
     entry.chainwork = chainwork;
     entry.parent = tip_block.header.previous_hash;
+    stamp_anchor(entry, tip_block, height, nullptr);
     tip_utxo_ = std::move(utxo);
     tip_hash_ = tip_block.header.hash();
     index_.emplace(tip_hash_, std::move(entry));
@@ -281,6 +372,7 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
         entry.chainwork = new_chainwork;
         entry.parent = block.header.previous_hash;
         entry.spent = spent;
+        stamp_anchor(entry, block, height, &parent_it->second);
         index_.emplace(block_hash, std::move(entry));
         apply_block_unchecked(block, height, tip_utxo_);
         tip_hash_ = block_hash;
@@ -313,6 +405,13 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     }
     if (!common) {
         err = "no common ancestor with active tip";
+        return false;
+    }
+    if (common->header_only) {
+        // F68: the fork point is in the retained-header segment below the
+        // snapshot horizon; its UTXO state is not available, so the
+        // parent view cannot be reconstructed. Reject rather than guess.
+        err = "reorg across snapshot horizon unsupported";
         return false;
     }
 
@@ -378,6 +477,7 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     entry.chainwork = new_chainwork;
     entry.parent = block.header.previous_hash;
     entry.spent = spent;
+    stamp_anchor(entry, block, height, &parent_it->second);
     index_.emplace(block_hash, std::move(entry));
 
     if (new_chainwork > old_tip_work) {

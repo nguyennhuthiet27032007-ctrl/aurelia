@@ -130,6 +130,28 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
         }
         if (!chain_.initialize(err)) return false;
     }
+    // F68 header retention: ensure the genesis header is stored, then seed
+    // header-only entries below the snapshot so anchor/MTP walks remain
+    // exact on snapshot-seeded chains (fixes the F65-01 divergence class
+    // for chains whose storage was written by this build).
+    storage_.store_header_if_absent(make_genesis(chain_.params()).header);
+    if (have_snapshot) {
+        std::map<Hash512, BlockHeader> hdrs;
+        if (storage_.load_all_headers(hdrs)) {
+            std::map<Hash512, uint32_t> heights;
+            Hash512 cur = snap_header.previous_hash;
+            uint64_t hgt = snap_index; // snapshot height is snap_index+1; parent is snap_index
+            while (true) {
+                auto it = hdrs.find(cur);
+                if (it == hdrs.end()) break;
+                heights[cur] = static_cast<uint32_t>(hgt);
+                if (hgt == 0) break;
+                cur = it->second.previous_hash;
+                --hgt;
+            }
+            chain_.seed_headers(hdrs, heights);
+        }
+    }
     std::string read_err;
     std::vector<Block> blocks = storage_.read_all(read_err);
     uint64_t append_index = prune_through;

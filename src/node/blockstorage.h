@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <utility>
 #include <string>
 #include <vector>
@@ -72,6 +73,12 @@ public:
     // body reads for pruned heights fail cleanly). Callers must snapshot at
     // or after `index` first, or restart cannot replay the pruned prefix.
     bool prune_below(uint64_t index, std::string& err);
+    // F68 header retention: every appended block also stores its header
+    // under "h"||hash (65-byte keys; distinct from 9-byte height keys).
+    // Pruning keeps headers, so snapshot-seeded chains can still walk
+    // anchors/MTP exactly (fixes the F65-01 divergence class).
+    bool store_header_if_absent(const BlockHeader& header);
+    bool load_all_headers(std::map<Hash512, BlockHeader>& out) const;
     uint64_t prune_through() const;
     std::vector<Block> read_all(std::string& err) const;
     bool read_block_at(uint64_t offset, Block& out, std::string& err) const;

@@ -11,7 +11,7 @@
 Aurelia (mã tiền tệ AUR) là một blockchain **Proof-of-Work Layer-1 độc lập**, viết bằng **C++20**, với ba lựa chọn thiết kế khác biệt so với Bitcoin thế hệ đầu:
 
 1. **Chữ ký hậu lượng tử (post-quantum) ngay từ đầu:** ML-DSA-65 (FIPS 204) là thuật toán ký chính cho giao dịch và danh tính node; SLH-DSA (FIPS 205) qua OpenSSL EVP là phương án dự phòng. Ed25519-legacy chỉ còn ở regtest để phát triển.
-2. **Phát hành bậc hai liên tục (quadratic emission)** thay vì halving rời rạc: tổng cung cố định 50.000.000 AUR phân phối dần theo một đường cong toán học liền mạch trên 52.596.000 block (~1000 năm ở nhịp 600 giây/block — xem ghi chú hiệu chỉnh F68 ở §4), **100% phần thưởng thuộc về miner** — không premine, không treasury, không founder allocation.
+2. **Phát hành bậc hai liên tục (quadratic emission)** thay vì halving rời rạc: tổng cung cố định 50.000.000 AUR phân phối dần theo một đường cong toán học liền mạch trên 52.596.000 block (~100 năm ở nhịp 480 giây/block theo quyết định F68 (xem §4)), **100% phần thưởng thuộc về miner** — không premine, không treasury, không founder allocation.
 3. **Difficulty là consensus rule thực thi đầy đủ:** từ F64-01, node chỉ chấp nhận block khi `header.target` đúng bằng giá trị retarget kỳ vọng theo nhánh — miner không thể tự ý bỏ qua cơ chế điều chỉnh độ khó.
 
 Trạng thái tính đến thời điểm viết: phần mềm ở mức **pre-release / sẵn sàng cho kiểm toán độc lập và Public Testnet (chờ phê duyệt tham số)**; có 3 mạng được định nghĩa trong code (mainnet, testnet đề xuất, regtest) nhưng **chưa mạng công khai nào được mở, chưa có genesis testnet chính thức được đóng băng**.
@@ -108,7 +108,7 @@ Toàn bộ số học dùng `BigUInt` nguyên tự triển khai (nhân/chia đa 
 - **Tổng cung cứng: 5.000.000.000.000.000 đơn vị nguyên tử = 50.000.000 AUR.**
 - Đường cong bậc hai liên tục trên N = 52.596.000 block:
   `C(h) = ⌊S·h·(2N−h+1) / (N·(N+1))⌋` (với C(0)=0, C(N)=S đúng tuyệt đối), phần thưởng block `R(h) = C(h) − C(h−1)` tính bằng hiệu hai tổng tích lũy liên tiếp nên không bao giờ âm và tổng luôn khớp lịch đã công bố. Số học `__int128` (tích lớn nhất ≈2,8×10³¹, xa dưới 2¹²⁷).
-- Đặc tính đường cong: phần thưởng khởi điểm cao rồi giảm dần liền mạch (không có sự kiện halving đột ngột theo chu kỳ) — tổng số block và nhịp 600s cho ra lịch phát hành ~1000 năm; sau N, phần thưởng bằng 0 và miner chỉ sống bằng phí.
+- Đặc tính đường cong: phần thưởng khởi điểm cao rồi giảm dần liền mạch (không có sự kiện halving đột ngột theo chu kỳ) — tổng số block (6.575.000) và nhịp 480s cho ra lịch phát hành ~100 năm theo quyết định F68; sau N, phần thưởng bằng 0 và miner chỉ sống bằng phí.
 
 > **Hiệu chỉnh F68 (quan trọng):** các bản trước của báo cáo này ghi "~100 năm" — sai hệ số 10. 52.596.000 chính là **số phút trong 100 năm**, trong khi block cách nhau 600 giây (10 phút), nên lịch phát hành thực tế kéo dài ~1000 năm. Đây có thể là lỗi đơn vị không chủ ý ở thời điểm chọn N. Việc giữ nguyên N (đuôi phát hành 1000 năm, subsidy/block giảm cực chậm) hay sửa N tại genesis (ví dụ ~5,26 triệu block cho ~100 năm ở 600s) là **quyết định chính sách tiền tệ của chủ sở hữu** — phân tích đầy đủ ở `docs/F68_BEYOND_BITCOIN_REPORT.md` §4. Chưa thay đổi gì trong code.
 - **Không premine, không phân bổ sáng lập, không cắt treasury** — 100% subsidy+phí về miner của block. Đây là lựa chọn phân phối đã chốt từ lịch sử dự án (`993fe0a`) và không thay đổi.
@@ -219,3 +219,5 @@ aurelia utxodigest [storage]               # đối chiếu trạng thái UTXO
 ```
 
 *Môi trường biến quan trọng:* `AURELIA_NETWORK`, `AURELIA_NODE_IDENTITY_FILE`, `AURELIA_SEED_PEERS`, `AURELIA_PEER_AUTH_MODE=tofu|strict`, `AURELIA_RPC_TLS_CERT/KEY`, `AURELIA_RPC_TOKEN`, `AURELIA_VERIFY_SNAPSHOT=1`, `AURELIA_DISABLE_AUTO_PRUNE=1`.
+
+> **Cập nhật quyết định F68 (sau khi viết lần đầu):** chủ sở hữu đã ủy quyền tự quyết cho đợt cải tiến. Đã chốt **interval 480 giây**, **N = 6.575.000 block** (~100 năm phát hành, sửa lỗi lệch đơn vị ×10 đã nêu ở ghi chú hiệu chỉnh) và **kích hoạt ASERT**. Cả ba đều là tham số tiền genesis: genesis hash của cả ba mạng không thay đổi (đã xác minh), chưa có chain công khai nào bị ảnh hưởng. Chi tiết: `docs/F68_BEYOND_BITCOIN_REPORT.md` §8.
