@@ -54,6 +54,17 @@ bool iblt_decode(const IbltSketch& sketch, std::vector<Hash256>& recovered_posit
 // Result is a power of two clamped to [512, 262144].
 size_t iblt_cells_for(size_t responder_count, size_t requester_count);
 
+// F76 escalation policy: after a failed decode, retry once with 8x cells
+// (peeling headroom is hungry: measured ~4 cells per differing element
+// at 3 hashes) — but only while the retry sketch stays cheaper than
+// ~2x a full inventory of a comparable-size mempool (32 B/txid);
+// beyond that the inventory fallback is the right answer. Returns 0
+// to give up.
+size_t iblt_next_cells(size_t cells_tried, size_t local_count);
+
+// Smallest power of two >= n, clamped to [512, 262144].
+size_t iblt_pow2_ceil(size_t n);
+
 // Wire payload: u64 cell_count || cells(count i16 LE, key_sum 32B,
 // hash_sum u64 LE). Decode rejects truncation and oversized counts.
 Bytes encode_iblt_sketch(const IbltSketch& sketch);

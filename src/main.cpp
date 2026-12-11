@@ -862,11 +862,14 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
             // sizing is our choice. Small mempools answer with the plain
             // inventory (<1024 txs: inventory is cheaper than a sketch).
             uint64_t req_count = 0;
-            bool ok_req = msg.payload.size() == sizeof(uint64_t);
+            uint64_t hint_cells = 0; // F76 escalation hint (0 = peer heuristic)
+            bool ok_req = msg.payload.size() == sizeof(uint64_t) ||
+                          msg.payload.size() == 2 * sizeof(uint64_t);
             if (ok_req) {
                 try {
                     Reader r(msg.payload);
                     req_count = r.u64();
+                    if (msg.payload.size() == 2 * sizeof(uint64_t)) hint_cells = r.u64();
                 } catch (const SerializeError&) {
                     ok_req = false;
                 }
@@ -885,12 +888,18 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
                 std::lock_guard<std::recursive_mutex> lock(node.mutex());
                 mine = node.mempool().txids();
             }
-            if (mine.size() < 1024) {
+            size_t cells = iblt_cells_for(mine.size(), static_cast<size_t>(req_count));
+            if (hint_cells > 0) {
+                cells = std::max(cells, iblt_pow2_ceil(static_cast<size_t>(hint_cells)));
+            }
+            // Inventory wins when the mempool is small, or when the
+            // sketch would cost more than a full inventory (32 B/txid) —
+            // e.g. extreme size asymmetry between the two mempools.
+            if (mine.size() < 1024 || cells * 42 >= 32 * mine.size()) {
                 if (mine.size() > 2000) mine.resize(2000);
                 (void)send_net_message(conn, NetMessageType::kInv, encode_inventory(mine), err);
             } else {
-                IbltSketch sk = iblt_build(
-                    mine, iblt_cells_for(mine.size(), static_cast<size_t>(req_count)));
+                IbltSketch sk = iblt_build(mine, cells);
                 (void)send_net_message(conn, NetMessageType::kSketch, encode_iblt_sketch(sk),
                                        err);
             }
@@ -1224,29 +1233,42 @@ static bool try_iblt_pull(TcpConnection& conn, NodeContext& node,
         std::lock_guard<std::recursive_mutex> lock(node.mutex());
         mine = node.mempool().txids();
     }
-    Writer w;
-    w.u64(mine.size());
-    if (!send_net_message(conn, NetMessageType::kSketchReq, w.take(), err)) return false;
-    NetMessage msg;
-    if (!recv_fn(msg, err)) return false;
-    if (msg.type == NetMessageType::kInv) {
-        std::vector<Hash256> inv;
-        if (!decode_inventory(msg.payload, inv, err)) return false;
-        for (const auto& id : inv) {
-            if (!node.mempool().get(id)) want_out.push_back(id);
+    // F76: up to two sketch attempts — the first at the peer's heuristic
+    // sizing, one escalated retry (4x cells, budget-guarded by
+    // iblt_next_cells) if peeling stalls. Every reply is consumed
+    // exactly once; final failure returns false -> inventory fallback.
+    uint64_t hint_cells = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Writer w;
+        w.u64(mine.size());
+        w.u64(hint_cells);
+        if (!send_net_message(conn, NetMessageType::kSketchReq, w.take(), err)) return false;
+        NetMessage msg;
+        if (!recv_fn(msg, err)) return false;
+        if (msg.type == NetMessageType::kInv) {
+            std::vector<Hash256> inv;
+            if (!decode_inventory(msg.payload, inv, err)) return false;
+            for (const auto& id : inv) {
+                if (!node.mempool().get(id)) want_out.push_back(id);
+            }
+            return true;
         }
-        return true;
+        if (msg.type != NetMessageType::kSketch) return false;
+        IbltSketch sk;
+        if (!decode_iblt_sketch(msg.payload, sk, err)) return false;
+        iblt_subtract(sk, mine);
+        std::vector<Hash256> recovered;
+        if (iblt_decode(sk, recovered)) {
+            for (const auto& id : recovered) {
+                if (!node.mempool().get(id)) want_out.push_back(id);
+            }
+            return true;
+        }
+        const size_t next = iblt_next_cells(sk.cells.size(), mine.size());
+        if (next == 0) return false;
+        hint_cells = next;
     }
-    if (msg.type != NetMessageType::kSketch) return false;
-    IbltSketch sk;
-    if (!decode_iblt_sketch(msg.payload, sk, err)) return false;
-    iblt_subtract(sk, mine);
-    std::vector<Hash256> recovered;
-    if (!iblt_decode(sk, recovered)) return false;
-    for (const auto& id : recovered) {
-        if (!node.mempool().get(id)) want_out.push_back(id);
-    }
-    return true;
+    return false;
 }
 
 static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
@@ -2237,88 +2259,136 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
             for (const auto& s : slots) {
                 if (s.payload.size() > 8u * 1024u * 1024u) pipeline = 1;
             }
+            // Phase 3a: decode/reconstruct per slot (no wire I/O).
+            // Compact missing-tx sets are collected here and fetched
+            // pipelined in 3b (F76): previously each such block cost a
+            // serial getblocktxns round trip even inside a pipeline
+            // window, dominating cold-mempool bulk sync.
+            struct SlotWork {
+                bool have_block = false;
+                bool needs_subround = false;
+                Block block;
+                CompactBlock cb;
+                std::vector<std::optional<Transaction>> filled;
+                std::vector<uint32_t> missing;
+            };
+            std::vector<SlotWork> work(window);
+            std::vector<Transaction> available;
+            {
+                std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                available = node.mempool().transactions();
+            }
             for (size_t j = 0; j < window; ++j) {
                 const uint64_t h = base + j;
                 const Hash512 expected_hash = headers[h - start].hash();
                 const NetMessage& slot = slots[j];
-                Block block;
-                bool have_block = false;
+                SlotWork& wk = work[j];
+                (void)h;
                 if (slot.type == NetMessageType::kBlockNotFound) {
                     err = "missing block at height " + std::to_string(h);
                     return false;
                 }
-                // Compact-block attempt (F53) on the prefetched reply:
-                // any failure (bad short ids, missing-tx failure, hash
-                // mismatch) falls through to the full-block fallback.
-                // Compact data is transport, never trust: full validation
-                // happens at accept below either way.
-                if (remote.version >= 6) {
-                    node.count_compact_attempt();
-                    bool compact_ok = false;
-                    if (slot.type == NetMessageType::kBlock) {
-                        compact_ok = decode_block_payload(slot.payload, block) &&
-                                     block.header.hash() == expected_hash;
-                    } else if (slot.type == NetMessageType::kCompactBlock) {
-                        CompactBlock cb;
+                if (remote.version >= 6) node.count_compact_attempt();
+                if (slot.type == NetMessageType::kBlock) {
+                    wk.have_block = decode_block_payload(slot.payload, wk.block) &&
+                                    wk.block.header.hash() == expected_hash;
+                    if (remote.version >= 6) {
+                        if (wk.have_block) {
+                            node.count_compact_success();
+                        } else {
+                            node.count_compact_fallback();
+                            err.clear();
+                        }
+                    }
+                } else if (remote.version >= 6 && slot.type == NetMessageType::kCompactBlock) {
+                    std::string cerr;
+                    if (decode_compact_block_payload(slot.payload, wk.cb, cerr) &&
+                        wk.cb.header.hash() == expected_hash) {
+                        reconstruct_compact_block(wk.cb, available, wk.filled, wk.missing);
+                        node.count_compact_missing(wk.missing.size());
+                        if (wk.missing.empty()) {
+                            std::vector<Transaction> all;
+                            all.reserve(wk.filled.size());
+                            bool complete = true;
+                            for (auto& f : wk.filled) {
+                                if (!f) { complete = false; break; }
+                                all.push_back(*f);
+                            }
+                            if (complete && assemble_compact_block(wk.cb, all, wk.block) &&
+                                wk.block.header.hash() == expected_hash) {
+                                wk.have_block = true;
+                                node.count_compact_success();
+                            }
+                        } else {
+                            wk.needs_subround = true;
+                        }
+                    }
+                    if (!wk.have_block && !wk.needs_subround) {
+                        node.count_compact_fallback();
+                        err.clear();
+                    }
+                } else if (remote.version >= 6) {
+                    // Unexpected reply type for this slot: full-fetch fallback.
+                    node.count_compact_fallback();
+                    err.clear();
+                }
+            }
+            // Phase 3b: pipelined getblocktxns subrounds for every slot
+            // that needs them � one RTT per window instead of per block.
+            {
+                std::vector<size_t> sub_slots;
+                for (size_t j = 0; j < window; ++j) {
+                    if (work[j].needs_subround) sub_slots.push_back(j);
+                }
+                for (size_t j : sub_slots) {
+                    if (!send_net_message(conn, NetMessageType::kGetBlockTx,
+                                          encode_blocktx_request(base + j, work[j].missing),
+                                          err)) {
+                        return false;
+                    }
+                }
+                for (size_t j : sub_slots) {
+                    NetMessage rm;
+                    if (!recv_skip_gossip(conn, rm, err, book)) return false;
+                    SlotWork& wk = work[j];
+                    wk.needs_subround = false;
+                    bool assembled_ok = false;
+                    if (rm.type == NetMessageType::kBlockTx) {
+                        std::vector<Transaction> got;
                         std::string cerr;
-                        if (decode_compact_block_payload(slot.payload, cb, cerr) &&
-                            cb.header.hash() == expected_hash) {
-                            std::vector<Transaction> available;
-                            {
-                                std::lock_guard<std::recursive_mutex> lock(node.mutex());
-                                available = node.mempool().transactions();
+                        if (decode_blocktx_response(rm.payload, got, cerr) &&
+                            got.size() == wk.missing.size()) {
+                            for (size_t k = 0; k < wk.missing.size(); ++k) {
+                                wk.filled[wk.missing[k]] = got[k];
                             }
-                            std::vector<std::optional<Transaction>> filled;
-                            std::vector<uint32_t> missing;
-                            reconstruct_compact_block(cb, available, filled, missing);
-                            node.count_compact_missing(missing.size());
-                            bool assembled_ok = true;
-                            if (!missing.empty()) {
-                                NetMessage rm;
-                                if (send_net_message(conn, NetMessageType::kGetBlockTx,
-                                                     encode_blocktx_request(h, missing), err) &&
-                                    recv_skip_gossip(conn, rm, err, book) &&
-                                    rm.type == NetMessageType::kBlockTx) {
-                                    std::vector<Transaction> got;
-                                    if (decode_blocktx_response(rm.payload, got, cerr) &&
-                                        got.size() == missing.size()) {
-                                        for (size_t k = 0; k < missing.size(); ++k) {
-                                            filled[missing[k]] = got[k];
-                                        }
-                                    } else {
-                                        assembled_ok = false;
-                                    }
-                                } else {
-                                    assembled_ok = false;
-                                }
+                            std::vector<Transaction> all;
+                            all.reserve(wk.filled.size());
+                            bool complete = true;
+                            for (auto& f : wk.filled) {
+                                if (!f) { complete = false; break; }
+                                all.push_back(*f);
                             }
-                            if (assembled_ok) {
-                                std::vector<Transaction> all;
-                                all.reserve(filled.size());
-                                for (auto& f : filled) {
-                                    if (!f) { assembled_ok = false; break; }
-                                    all.push_back(*f);
-                                }
-                                if (assembled_ok &&
-                                    assemble_compact_block(cb, all, block) &&
-                                    block.header.hash() == expected_hash) {
-                                    compact_ok = true;
-                                }
+                            if (complete && assemble_compact_block(wk.cb, all, wk.block) &&
+                                wk.block.header.hash() == headers[base + j - start].hash()) {
+                                wk.have_block = true;
+                                assembled_ok = true;
                             }
                         }
                     }
-                    if (compact_ok) {
-                        have_block = true;
+                    if (assembled_ok) {
                         node.count_compact_success();
                     } else {
                         node.count_compact_fallback();
-                        err.clear(); // fall back to the full-block fetch below (bounded: one fallback)
+                        err.clear();
                     }
-                } else if (slot.type == NetMessageType::kBlock) {
-                    have_block = decode_block_payload(slot.payload, block) &&
-                                 block.header.hash() == expected_hash;
                 }
-                if (!have_block) {
+            }
+            // Phase 3c: full-fetch fallback for any slot still missing a
+            // block, then persist-accept strictly in height order.
+            for (size_t j = 0; j < window; ++j) {
+                const uint64_t h = base + j;
+                SlotWork& wk = work[j];
+                if (!wk.have_block) {
                     Writer bw;
                     bw.u64(h);
                     if (!send_net_message(conn, NetMessageType::kGetBlock, bw.take(), err)) return false;
@@ -2332,13 +2402,13 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                         err = "unexpected message type";
                         return false;
                     }
-                    if (!decode_block_payload(bmsg.payload, block)) {
+                    if (!decode_block_payload(bmsg.payload, wk.block)) {
                         err = "bad block payload";
                         return false;
                     }
                 }
                 // 0 = ChainState uses the current system time for the future check.
-                if (!node.accept_block_persist(block, 0, err)) {
+                if (!node.accept_block_persist(wk.block, 0, err)) {
                     // Already have this block (e.g. received earlier via a
                     // direct push onto a then-side branch): not fatal.
                     if (err.find("duplicate") != std::string::npos) continue;

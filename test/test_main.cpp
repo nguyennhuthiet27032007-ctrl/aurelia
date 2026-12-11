@@ -3174,6 +3174,35 @@ static void test_f73_iblt() {
     }
     CHECK(iblt_cells_for(0, 0) >= 512);
     CHECK(iblt_cells_for(1000000, 0) <= 262144);
+    // F76 escalation policy + retry scenario at scale: a 10% difference
+    // defeats the heuristic sizing, one 4x retry recovers it exactly.
+    CHECK(iblt_next_cells(1024, 10000) == 8192);
+    CHECK(iblt_next_cells(4096, 10000) == 0);      // budget guard
+    CHECK(iblt_next_cells(262144, 10000000) == 0); // hard cap
+    CHECK(iblt_next_cells(512, 1000) == 0);        // sketch not worth it at this scale
+    CHECK(iblt_pow2_ceil(1) == 512);
+    CHECK(iblt_pow2_ceil(4096) == 4096);
+    CHECK(iblt_pow2_ceil(4097) == 8192);
+    {
+        std::vector<Hash256> big_resp;
+        for (uint64_t i = 0; i < 10000; ++i) big_resp.push_back(mkid(i));
+        std::vector<Hash256> big_req;
+        for (uint64_t i = 0; i < 9000; ++i) big_req.push_back(mkid(i));
+        for (uint64_t i = 0; i < 1000; ++i) big_req.push_back(mkid(900000 + i));
+        size_t cells = iblt_cells_for(big_resp.size(), big_req.size());
+        IbltSketch sk = iblt_build(big_resp, cells);
+        iblt_subtract(sk, big_req);
+        std::vector<Hash256> rec;
+        CHECK(!iblt_decode(sk, rec)); // 10% diff defeats heuristic sizing
+        const size_t next = iblt_next_cells(cells, big_req.size());
+        CHECK(next == cells * 8);
+        IbltSketch sk2 = iblt_build(big_resp, next);
+        iblt_subtract(sk2, big_req);
+        CHECK(iblt_decode(sk2, rec));
+        std::set<Hash256> expected;
+        for (uint64_t i = 9000; i < 10000; ++i) expected.insert(mkid(i));
+        CHECK(std::set<Hash256>(rec.begin(), rec.end()) == expected);
+    }
 }
 
 // F68: chained spends whose parent is mempool-only are parked as orphans

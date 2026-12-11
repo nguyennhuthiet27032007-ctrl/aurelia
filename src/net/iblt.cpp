@@ -122,6 +122,24 @@ size_t iblt_cells_for(size_t responder_count, size_t requester_count) {
     return cells;
 }
 
+size_t iblt_pow2_ceil(size_t n) {
+    size_t c = 512;
+    while (c < n && c < 262144) c <<= 1;
+    return c;
+}
+
+size_t iblt_next_cells(size_t cells_tried, size_t local_count) {
+    // Peeling needs substantial headroom over the symmetric difference
+    // (measured: ~4 cells/element at 3 hashes), so escalate by 8x. The
+    // budget guard keeps the retry sketch under ~2x a full inventory of
+    // a comparable-size mempool (64 B/txid): beyond that, fallback wins.
+    if (cells_tried == 0) return 0;
+    const size_t next = cells_tried * 8;
+    if (next > 262144) return 0;
+    if (local_count > 0 && next * 42 >= 64 * local_count) return 0;
+    return next;
+}
+
 Bytes encode_iblt_sketch(const IbltSketch& sketch) {
     Writer w;
     w.u64(sketch.cells.size());

@@ -123,19 +123,34 @@ int main() {
             std::vector<Hash256> req;
             for (uint64_t i = 0; i + diff < n_resp; ++i) req.push_back(mkid(i));
             for (uint64_t i = 0; i < diff; ++i) req.push_back(mkid(900000 + i));
-            const size_t cells = iblt_cells_for(n_resp, req.size());
+            // F76: simulate the wire policy — first attempt at heuristic
+            // sizing, one escalated retry (iblt_next_cells) on failure.
+            size_t cells = iblt_cells_for(n_resp, req.size());
+            size_t sketch_bytes = 0;
+            size_t recovered = 0;
+            bool ok = false;
+            int attempts = 0;
             auto t0 = std::chrono::steady_clock::now();
-            IbltSketch sk = iblt_build(resp, cells);
-            iblt_subtract(sk, req);
-            std::vector<Hash256> rec;
-            const bool ok = iblt_decode(sk, rec);
+            for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+                IbltSketch sk = iblt_build(resp, cells);
+                sketch_bytes += cells * 42 + 8;
+                ++attempts;
+                iblt_subtract(sk, req);
+                std::vector<Hash256> rec;
+                ok = iblt_decode(sk, rec);
+                recovered = rec.size();
+                if (!ok) {
+                    const size_t nx = iblt_next_cells(cells, req.size());
+                    if (!nx) break;
+                    cells = nx;
+                }
+            }
             const double ms = seconds_since(t0) * 1e3;
-            const size_t sketch_bytes = cells * 42 + 8;
             const size_t inv_capped = 32 * std::min(n_resp, size_t{2000}); // current wire cap
             const size_t inv_full = 32 * n_resp;
-            std::printf("iblt N=%zu diff=%zu (%.1f%%): cells=%zu sketch=%zuB decode=%d recovered=%zu inv_capped=%zuB inv_full=%zuB (%.2f ms)\n",
-                        n_resp, diff, frac * 100.0, cells, sketch_bytes, ok ? 1 : 0,
-                        rec.size(), inv_capped, inv_full, ms);
+            std::printf("iblt N=%zu diff=%zu (%.1f%%): cells=%zu sketch=%zuB attempts=%d decode=%d recovered=%zu inv_capped=%zuB inv_full=%zuB (%.2f ms)\n",
+                        n_resp, diff, frac * 100.0, cells, sketch_bytes, attempts, ok ? 1 : 0,
+                        recovered, inv_capped, inv_full, ms);
         }
     }
     const Bytes msg = {'a', 'u', 'r', 'e', 'l', 'i', 'a', '-', 'b', 'e', 'n', 'c', 'h'};
