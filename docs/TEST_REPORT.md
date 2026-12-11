@@ -700,8 +700,8 @@ thời gian sau kiểm tra độ dài; deny-list/trust-file phân tách rõ; cá
 
 **Release Candidate (unsigned — chưa có khóa GPG của chủ sở hữu):**
 Windows `aurelia.exe` SHA256 `9ca1df9d…` (kèm `libsodium.dll`), Linux
-`aurelia` (artifact CI) SHA256 `727c9bea…` — chi tiết + dependency manifest
+`aurelia` (artifact CI) SHA256 `6bd9d9b0…` — chi tiết + dependency manifest
 + cách build lại ở `docs/RELEASE_CANDIDATE_F61.md`. Thêm
 `scripts/make_release_linux.sh`, `ops/seed-node.env.example`,
-`ops/monitoring.md`. Unit sau F61: **3508 checks PASS**. Linux CI đợt này:
-xem run mới nhất của commit F61.
+`ops/monitoring.md`. Unit sau F61: **3508 checks PASS**. Linux CI đợt F61: **run 48679105196 SUCCESS
+cả hai job** — https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48679105196
