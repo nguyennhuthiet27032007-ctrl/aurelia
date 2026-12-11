@@ -204,11 +204,11 @@ class Campaign:
             env["AURELIA_SEED_PEERS"] = f"127.0.0.1:{seed_port}"
         return env
 
-    def start_node(self, name):
+    def start_node(self, name, seed_port=None):
         port = self.node_ports[name]
         storage = os.path.join(self.nodes_dir, name)
         log = open(os.path.join(self.logs_dir, f"{name}.log"), "ab")
-        seed = self.node_ports["A"] if name != "A" else None
+        seed = seed_port if seed_port is not None else (self.node_ports["A"] if name != "A" else None)
         proc = subprocess.Popen([self.binary, "serve", str(port), storage],
                                 env=self.env_for(name, seed), stdout=log, stderr=subprocess.STDOUT)
         self.procs[name] = proc
@@ -321,6 +321,72 @@ class Campaign:
         if rc != 0:
             self.log(f"honest push {tag} rc={rc} (may be race/partition moment)")
         return rc == 0
+
+    def _utxo_height(self, storage):
+        rc, out = self.run_cli(["utxodigest", storage], timeout=60)
+        for line in out.splitlines():
+            if line.startswith("height="):
+                try:
+                    return int(line.split("=", 1)[1])
+                except ValueError:
+                    return None
+        return None
+
+    def honest_grow(self, blocks=5):
+        """F66-A001 workaround (campaign binary frozen): grow the chain via
+        local `mine` (tip+interval timestamps — valid even on the
+        poisoned-tip storage), then let A adopt the new blocks by restarting
+        A seeded from a temporary serve of the pusher storage. B/C/D catch
+        up via the normal convergence-heal restarts. Verified on storage
+        copies before deployment (growtest: 451 -> 452 exact tip)."""
+        pusher = os.path.join(self.nodes_dir, "pusher-main")
+        wallet = os.path.join(self.nodes_dir, "grow-wallet.dat")
+        if not os.path.exists(wallet):
+            rc, _ = self.run_cli(["wallet", "new", wallet], timeout=60)
+            if rc != 0:
+                self.log("honest_grow: grow wallet creation failed")
+                return False
+        before = self._utxo_height(pusher)
+        rc, out = self.run_cli(["mine", str(blocks), wallet, pusher], timeout=300)
+        if rc != 0:
+            self.log(f"honest_grow mine rc={rc}")
+            return False
+        after = self._utxo_height(pusher)
+        if before is None or after is None or after <= before:
+            self.log(f"honest_grow: height did not advance before={before} after={after}")
+            return False
+        self.counters["blocks_grown"] = self.counters.get("blocks_grown", 0) + (after - before)
+        self.counters["honest_pushes"] += (after - before)
+        tmp_port = 18728
+        log = open(os.path.join(self.logs_dir, "growtmp.log"), "ab")
+        tmp = subprocess.Popen([self.binary, "serve", str(tmp_port), pusher],
+                               env=self.env_for("growtmp"), stdout=log,
+                               stderr=subprocess.STDOUT)
+        try:
+            time.sleep(2)
+            self.stop_node("A")
+            time.sleep(1)
+            self.start_node("A", seed_port=tmp_port)
+            ok = False
+            for _ in range(12):
+                time.sleep(5)
+                d = self.sync_digest(self.node_ports["A"], "growcheck")
+                if d is not None and d[0] is not None and int(d[0]) >= after:
+                    ok = True
+                    break
+            self.counters["grow_cycles"] = self.counters.get("grow_cycles", 0) + 1
+            self.log(f"honest_grow cycle: {before} -> {after}, A adopted={ok}")
+            if not ok:
+                self.finding("A did not adopt grown blocks within 60s",
+                             f"pusher at {after}, A sync digest lagging (see growtmp/A logs)")
+            return ok
+        finally:
+            if tmp.poll() is None:
+                tmp.terminate()
+                try:
+                    tmp.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    tmp.kill()
 
     # ---------- raw-socket attackers ----------
     def raw_attack_once(self, mode, port):
@@ -708,6 +774,7 @@ class Campaign:
                         ("txmempool", 0.70), ("storage", 0.85), ("rpc", 0.93),
                         ("resource", 0.98), ("final", 1.00)]
         last_push = 0.0
+        last_grow = 0.0
         last_crafted = 0.0
         last_replay = 0.0
         last_checkpoint = 0.0
@@ -730,11 +797,16 @@ class Campaign:
                     self.phase = pname
                     break
             now = time.time()
-            # honest mining cadence
+            # honest mining cadence (F66-A001 workaround: grow via local
+            # mine + seeded A restart; push is broken on the frozen
+            # campaign binary by the timestamp-compounding bug)
             interval = 25 if self.phase == "baseline" else 15
             if now - last_push >= interval:
                 last_push = now
                 self.honest_push("main" if self.counters["honest_pushes"] % 2 == 0 else "second")
+            if now - last_grow >= 90:
+                last_grow = now
+                self.honest_grow(blocks=5)
             # crafted consensus attacks from consensus phase onward
             if self.phase in ("consensus", "p2p", "txmempool") and now - last_crafted >= 90:
                 last_crafted = now

@@ -244,10 +244,13 @@ static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
         std::cerr << "wallet key generation unavailable for selected params\n";
         return 1;
     }
-    const uint64_t genesis_time = node.chain().tip().header.timestamp;
+    // F66-A001: timestamp must be tip+interval per block (as in mine/send
+    // below). The previous form (tip_at_start + interval*height) compounds
+    // quadratically across separate invocations and eventually puts every
+    // mined block beyond now+max_future — bricking honest chain growth.
     for (uint64_t i = 0; i < blocks; ++i) {
         uint64_t height = node.chain().height() + 1;
-        uint64_t timestamp = genesis_time + params.block_interval_seconds * height;
+        uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
         Block block;
         if (!mine_block(params, node.chain(), wallet->locking_script, {}, timestamp, 0, 1000000,
                         block, err)) {
@@ -1122,10 +1125,12 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
         return 1;
     }
     std::cout << "connected peer height=" << remote.height << "\n";
-    const uint64_t genesis_time = node.chain().tip().header.timestamp;
+    // F66-A001: per-block tip+interval timestamps (see cmd_demo). The old
+    // tip_at_start + interval*height form compounds across invocations
+    // and eventually exceeds now+max_future_block_time forever.
     for (uint64_t i = 0; i < blocks; ++i) {
         uint64_t height = node.chain().height() + 1;
-        uint64_t timestamp = genesis_time + params.block_interval_seconds * height;
+        uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
         Block block;
         if (!mine_block(params, node.chain(), wallet->locking_script, {}, timestamp, 0, 1000000,
                         block, err)) {
