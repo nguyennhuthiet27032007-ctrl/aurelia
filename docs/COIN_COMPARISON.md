@@ -218,3 +218,20 @@ green; live smoke PASS (book-endpoint workers exercised).
   headers (fallback path now hash-checked too). Measured with a
   slowed primary + fast secondary: 2,34 s → **1,71 s** (190-block
   tx chain, identical tip). Bitcoin Core parity on this axis.
+
+## F79 update (complete-the-queue round, branch f79-complete-all)
+
+Full report: `docs/F79_COMPLETE_ALL_REPORT.md`. Suite 12.037 checks
+green; live smoke PASS; pool relay live-tested.
+
+- **Adaptive sync sizing:** pipeline window + worker count derived
+  from measured RTT (50 ms-class link -> window 20-24, workers 5-6;
+  loopback -> sequential). Env overrides retained.
+- **Peer scoring:** book endpoints ordered by existing quality
+  scores; per-chunk success +0.05 / failure −0.25 updates.
+- **IBLT bidirectional:** back-sketch in the same round converges
+  both mempool directions per round trip (was alternating rounds).
+- **Pool relay v1:** `poolserve`/`poolmine` job distribution +
+  solution submit over a separate framing magic; GPU/CPU search;
+  742 accepted blocks in 20 s live on regtest. No share accounting
+  yet; base-fee burn remains an owner decision (not taken).

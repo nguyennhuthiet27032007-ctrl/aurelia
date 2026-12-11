@@ -157,3 +157,9 @@ F66 campaign — lower bounds):
 
 - Sync (proxy on primary only, 190-block tx chain): all-slow workers
   2,34 s; extras to fast secondary 1,71 s. Suite: 12.025 checks.
+
+## F79 addendum (branch f79-complete-all)
+
+- Adaptive sync (proxy 50ms RTT): measured rtt~55ms -> pipeline=24
+  workers=6; 190-block sync 2,05 s. Pool relay live: 742 blocks
+  accepted in 20 s (regtest, GPU poolmine). Suite: 12.037 checks.
