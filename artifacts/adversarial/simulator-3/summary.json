@@ -1,0 +1,34 @@
+{
+  "start_ts": 1796987139.1431003,
+  "end_ts": 1796987179.8077364,
+  "duration_seconds": 40.66463613510132,
+  "scenarios": [
+    {
+      "id": "SIM-B03",
+      "name": "peer persistence: restart without seeds recovers via peer book",
+      "start_ts": 1796987139.1440835,
+      "end_ts": 1796987176.042119,
+      "elapsed_s": 36.898035526275635,
+      "expected": "victim reconnects honest peer from persisted book and catches up",
+      "actual": "first_sync=('696', '67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5', '8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344') after_no_seed_restart=('696', '67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5', '8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344') canonical=('696', '67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5', '8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344') recovered=True",
+      "status": "PASS",
+      "severity": "n/a"
+    },
+    {
+      "id": "SIM-B04",
+      "name": "long eclipse (8-block attacker fork) then honest reseed heal",
+      "start_ts": 1796987176.0431223,
+      "end_ts": 1796987179.805938,
+      "elapsed_s": 3.7628157138824463,
+      "expected": "eclipse demonstrable; recovery to canonical after honest reseed",
+      "actual": "branch mine failed",
+      "status": "INCONCLUSIVE",
+      "severity": "n/a"
+    }
+  ],
+  "counts": {
+    "PASS": 1,
+    "FAIL": 0,
+    "INCONCLUSIVE": 1
+  }
+}

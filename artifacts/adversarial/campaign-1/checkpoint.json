@@ -1,0 +1,54 @@
+{
+  "start_ts": 1796957921.3435192,
+  "accumulated_active": 28200.40080332756,
+  "segment_start_ts": 1796980811.239464,
+  "duration": 86400,
+  "phase": "p2p",
+  "elapsed": 28200.40080332756,
+  "binary": "D:\\Aurelia\\build\\cmake-release\\src\\aurelia.exe",
+  "binary_sha256": "2514c03820c44b744342618381c943d9ca8b3fedd60e99d7900db2ae62002e73",
+  "git_commit": "0a058cd86c8051ed00e19ac942e2ea4c85ba972e",
+  "counters": {
+    "raw_attacks": 2020,
+    "crafted_blocks": 259,
+    "honest_pushes": 1921,
+    "restarts": 91,
+    "kill9_events": 1,
+    "convergence_checks": 48,
+    "blocks_grown": 245,
+    "grow_cycles": 49
+  },
+  "node_restarts": {},
+  "did_partition": true,
+  "did_storage": false,
+  "did_rpc": false,
+  "pids": {
+    "A": 31356,
+    "B": 136428,
+    "C": 116592,
+    "D": 8052
+  },
+  "last_digests": {
+    "A": [
+      "696",
+      "67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5",
+      "8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344"
+    ],
+    "B": [
+      "696",
+      "67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5",
+      "8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344"
+    ],
+    "C": [
+      "696",
+      "67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5",
+      "8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344"
+    ],
+    "D": [
+      "696",
+      "67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5",
+      "8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344"
+    ]
+  },
+  "findings": 1
+}

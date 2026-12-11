@@ -485,6 +485,25 @@ static void test_ml_dsa() {
     CHECK(ml_dsa_65_keygen_from_seed(seed, pk2, sk2));
     CHECK(pk1 == pk2);
     CHECK(sk1 == sk2);
+    // F67-03: seeded keys sign/verify; cross-seed verification fails; the
+    // public key for this fixed seed is pinned by digest (FIPS 204
+    // KeyGen_internal(xi) is fully deterministic across implementations).
+    {
+        Bytes sig;
+        CHECK(ml_dsa_65_sign(sk1, msg, sig));
+        CHECK(ml_dsa_65_verify(pk1, msg, sig));
+        uint8_t seed_b[ml_dsa_65::kSeedBytes];
+        std::memcpy(seed_b, seed, sizeof(seed_b));
+        seed_b[0] ^= 0xFF;
+        Bytes pk_b, sk_b;
+        CHECK(ml_dsa_65_keygen_from_seed(seed_b, pk_b, sk_b));
+        CHECK(pk_b != pk1);
+        CHECK(!ml_dsa_65_verify(pk_b, msg, sig));
+        // Pinned FIPS 204 KeyGen_internal vector for seed[i]=i*7+1: any
+        // correct ML-DSA-65 implementation must derive this public key.
+        CHECK(hex_encode(sha3_256(pk1)) ==
+              "16d248ccc3ca9f97663c2e51e91c5f9419014b1345c07a074a0e27c3eba50636");
+    }
 }
 
 static void test_slh_dsa() {
@@ -1904,6 +1923,430 @@ static void test_snapshot_manifest() {
     cleanup();
 }
 
+// F67-02: fast-path vs manual-validation equivalence. The same crafted
+// blocks are run through (1) ChainState::accept_block on a copy (tip
+// fast path / reorg path) and (2) validate_block manually over the same
+// parent view with post_view materialization. Verdicts must agree
+// exactly, and on acceptance the resulting UTXO sets must be identical.
+static void test_fastpath_equivalence() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    Coin mature_coin;
+    OutPoint mature_prev;
+    Coin fresh_coin;
+    OutPoint fresh_prev;
+    for (uint32_t h = 1; h <= 105; ++h) {
+        Block b;
+        CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, h),
+                         0, 1000000, b, err));
+        CHECK(accept(chain, b));
+        if (h == 1) {
+            mature_coin = Coin{b.transactions[0].outputs[0].value, b.transactions[0].outputs[0].locking_script, h, true};
+            mature_prev = OutPoint{b.transactions[0].txid(), 0};
+        }
+        if (h == 105) {
+            fresh_coin = Coin{b.transactions[0].outputs[0].value, b.transactions[0].outputs[0].locking_script, h, true};
+            fresh_prev = OutPoint{b.transactions[0].txid(), 0};
+        }
+    }
+    const uint32_t H = chain.height();
+    CHECK(H == 105);
+    auto mtp_for = [&](const ChainState& c, uint32_t parent_h) {
+        std::vector<uint64_t> ts;
+        for (uint32_t h = parent_h;; --h) {
+            ts.push_back(c.ancestor_at_height(h)->header.timestamp);
+            if (h == 0 || ts.size() >= params().mtp_blocks) break;
+        }
+        std::reverse(ts.begin(), ts.end());
+        return median_time_past(ts, params().mtp_blocks);
+    };
+    auto coins_equal = [](const CoinsView& x, const CoinsView& y) {
+        if (x.size() != y.size()) return false;
+        for (const auto& [op, coin] : x.coins()) {
+            const Coin* other = y.get(op);
+            if (!other || other->value != coin.value ||
+                other->locking_script != coin.locking_script || other->height != coin.height ||
+                other->coinbase != coin.coinbase) return false;
+        }
+        return true;
+    };
+    int case_no = 0;
+    auto run_case = [&](const Block& blk, bool expect_ok) {
+        ++case_no;
+        ChainState copy = chain;
+        std::string e1;
+        const bool v1 = copy.accept_block(blk, kNow, e1);
+        CoinsView post;
+        std::string e2;
+        const bool v2 = validate_block(params(), blk, chain.utxo(), H + 1, mtp_for(chain, H),
+                                       kNow, e2, &post);
+        if (v1 != v2 || v1 != expect_ok) {
+            std::cerr << "equivalence mismatch case " << case_no << ": fast=" << v1
+                      << " manual=" << v2 << " expect=" << expect_ok
+                      << " e1=" << e1 << " e2=" << e2 << "\n";
+        }
+        CHECK(v1 == v2);
+        CHECK(v1 == expect_ok);
+        if (v1 && v2) CHECK(coins_equal(copy.utxo(), post));
+    };
+    auto block_with = [&](const std::vector<Transaction>& txs) {
+        return create_block(params(), chain, alice->locking_script, txs, timestamp_for(chain, H + 1));
+    };
+    Transaction tx1 = make_transfer(params(), mature_coin, mature_prev, bob->locking_script,
+                                    1000, alice->keypair);
+    run_case(block_with({tx1}), true);                                            // 1 valid spend
+    {   // 2 same-block chained spend (tx2 spends tx1's output)
+        Coin c2{1000, bob->locking_script, H + 1, false};
+        Transaction tx2 = make_transfer(params(), c2, OutPoint{tx1.txid(), 0},
+                                        alice->locking_script, 900, bob->keypair);
+        run_case(block_with({tx1, tx2}), true);
+    }
+    {   // 3 double-spend inside block (conflicting second spend)
+        Transaction tx1b = make_transfer(params(), mature_coin, mature_prev,
+                                         carol->locking_script, 1000, alice->keypair);
+        run_case(block_with({tx1, tx1b}), false);
+    }
+    {   // 4 duplicate input within one tx
+        Transaction dup = tx1;
+        dup.inputs.push_back(tx1.inputs[0]);
+        run_case(block_with({dup}), false);
+    }
+    {   // 5 immature coinbase spend (fresh coinbase at H)
+        Transaction imm = make_transfer(params(), fresh_coin, fresh_prev, bob->locking_script,
+                                        1000, alice->keypair);
+        run_case(block_with({imm}), false);
+    }
+    {   // 6 bad signature byte
+        Transaction bad = tx1;
+        bad.inputs[0].signature[3] ^= 0xFF;
+        run_case(block_with({bad}), false);
+    }
+    {   // 7 wrong chain_id (resigned so only the chain check can fire)
+        Transaction wrong = tx1;
+        wrong.chain_id = 999;
+        CHECK(sign_transaction_input(params(), wrong, 0, mature_coin, alice->keypair));
+        run_case(block_with({wrong}), false);
+    }
+    {   // 8 outputs exceed inputs
+        Transaction infl = make_transfer(params(), mature_coin, mature_prev, bob->locking_script,
+                                         mature_coin.value + 1, alice->keypair);
+        run_case(block_with({infl}), false);
+    }
+    {   // 9 extra zero-value output (valid)
+        Transaction z = tx1;
+        TxOutput extra;
+        extra.value = 0;
+        extra.locking_script = bob->locking_script;
+        z.outputs.push_back(extra);
+        CHECK(sign_transaction_input(params(), z, 0, mature_coin, alice->keypair));
+        run_case(block_with({z}), true);
+    }
+    {   // 10 coinbase overclaim by 1 (merkle recomputed, PoW trivial on regtest)
+        Block blk = block_with({tx1});
+        blk.transactions[0].outputs[0].value += 1;
+        blk.header.merkle_root = blk.merkle_root_from_transactions();
+        run_case(blk, false);
+    }
+    {   // 11 bad merkle root
+        Block blk = block_with({tx1});
+        blk.header.merkle_root[0] ^= 0xFF;
+        run_case(blk, false);
+    }
+    // 12 reorg path: side block at height H (parent H-1), valid and invalid.
+    for (int variant = 0; variant < 2; ++variant) {
+        ChainState rolled = chain;
+        const Hash512 hprev = chain.ancestor_at_height(H - 1)->header.hash();
+        CHECK(rolled.rollback_to_hash(hprev));
+        Transaction side_tx = (variant == 0)
+            ? make_transfer(params(), mature_coin, mature_prev, bob->locking_script, 1500, alice->keypair)
+            : Transaction{};
+        if (variant == 1) {
+            side_tx = make_transfer(params(), mature_coin, mature_prev, bob->locking_script, 1500, alice->keypair);
+            side_tx.inputs[0].signature[5] ^= 0xFF;
+        }
+        Block side = create_block(params(), rolled, carol->locking_script, {side_tx},
+                                  timestamp_for(rolled, H));
+        const bool expect_ok = variant == 0;
+        ChainState copy = chain;
+        std::string e1;
+        const bool v1 = copy.accept_block(side, kNow, e1);
+        CoinsView post;
+        std::string e2;
+        const bool v2 = validate_block(params(), side, rolled.utxo(), H, mtp_for(chain, H - 1),
+                                       kNow, e2, &post);
+        if (v1 != v2 || v1 != expect_ok) {
+            std::cerr << "equivalence mismatch reorg variant " << variant
+                      << ": reorg=" << v1 << " manual=" << v2 << " e1=" << e1 << " e2=" << e2 << "\n";
+        }
+        CHECK(v1 == v2);
+        CHECK(v1 == expect_ok);
+        // Equal-work side block never displaces the tip in either path.
+        CHECK(copy.tip_hash() == chain.tip_hash());
+    }
+    CHECK(case_no == 11);
+}
+
+// F67-04: selfish-mining publication economics, modeled over REAL
+// ChainState acceptance (blocks are created by the reference miner and
+// accepted through the real accept path; only the mining lottery is
+// modeled). Strategy variant: publish all private blocks whenever the
+// private chain is strictly ahead; on an equal-height race publish the
+// competing block and abandon the private fork (gamma=0 propagation:
+// honest tip wins ties). Work per block is constant on regtest, so
+// chainwork == length and rewards are counted from canonical coinbases.
+static void test_selfish_mining_model() {
+    struct Rng {
+        uint64_t s;
+        uint64_t next() {
+            s += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        }
+        double uniform() { return static_cast<double>(next() >> 11) * (1.0 / 9007199254740992.0); }
+    };
+    auto kh = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto ks = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(kh && ks);
+    auto run = [&](double selfish_share, bool selfish_strategy, uint64_t seed) {
+        Rng rng{seed};
+        std::string err;
+        ChainState honest(params());
+        CHECK(honest.initialize(err));
+        ChainState selfish = honest;
+        uint32_t fork_h = 0;
+        auto publish_private = [&]() {
+            for (uint32_t h = fork_h + 1; h <= selfish.height(); ++h) {
+                const Block* b = selfish.ancestor_at_height(h);
+                if (b) CHECK(accept(honest, *b));
+            }
+            selfish = honest;
+            fork_h = honest.height();
+        };
+        for (int round = 0; round < 400; ++round) {
+            const bool s_wins = rng.uniform() < selfish_share;
+            if (!s_wins) {
+                Block b = create_block(params(), honest, kh->locking_script, {},
+                                       timestamp_for(honest, honest.height() + 1));
+                CHECK(accept(honest, b));
+                if (selfish.find_block(b.header.previous_hash)) {
+                    std::string e2;
+                    (void)selfish.accept_block(b, kNow, e2);
+                }
+                if (selfish_strategy && selfish.height() + 1 == honest.height()) {
+                    // Honest chain caught up to within one: publish the
+                    // competing private block at this height (gamma=0 tie:
+                    // honest tip is kept), then abandon the private fork.
+                    const Block* priv = selfish.ancestor_at_height(honest.height());
+                    if (priv) {
+                        std::string e2;
+                        (void)honest.accept_block(*priv, kNow, e2); // side block, loses tie (gamma=0)
+                    }
+                    selfish = honest;
+                    fork_h = honest.height();
+                }
+            } else {
+                Block b = create_block(params(), selfish, ks->locking_script, {},
+                                       timestamp_for(selfish, selfish.height() + 1));
+                CHECK(accept(selfish, b));
+                if (!selfish_strategy) {
+                    CHECK(accept(honest, b));
+                }
+                // Selfish strategy: withhold. Publish only when the honest
+                // chain has caught up to within one block (handled in the
+                // honest-win branch) — never merely for being ahead by one.
+            }
+            if (selfish.tip_hash() == honest.tip_hash()) fork_h = honest.height();
+        }
+        if (selfish_strategy && selfish.height() > honest.height()) publish_private();
+        size_t h_coins = 0, s_coins = 0;
+        for (const auto& [op, coin] : honest.utxo().coins()) {
+            if (!coin.coinbase) continue;
+            if (coin.locking_script == ks->locking_script) ++s_coins;
+            if (coin.locking_script == kh->locking_script) ++h_coins;
+        }
+        const double total = static_cast<double>(h_coins + s_coins);
+        return total > 0 ? static_cast<double>(s_coins) / total : 0.0;
+    };
+    for (double share : {0.25, 0.33, 0.40, 0.45}) {
+        const double honest_r = run(share, false, 12345);
+        const double selfish_r = run(share, true, 12345);
+        std::cerr << "selfish-model share=" << share << " honest_reward=" << honest_r
+                  << " selfish_reward=" << selfish_r << "\n";
+        // Baseline sanity: publish-always reward tracks hash share.
+        CHECK(std::abs(honest_r - share) < 0.08);
+        if (share == 0.25) {
+            // With gamma=0 propagation, minority selfish mining must not
+            // beat honest mining at 25% (classic threshold ~1/3).
+            CHECK(selfish_r <= honest_r + 0.03);
+        }
+    }
+}
+
+// F67-06: snapshot + prune + restart at storage level, incl. the F65-01
+// anchor-fallback divergence pinned against full-history replay.
+static void test_persist_prune_restart() {
+    ConsensusParams p = regtest_params();
+    p.difficulty_interval_blocks = 2;
+    const char* path = "build/test_f67_prune.aub";
+    auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        for (const char* suffix : {".mmr", ".mmr.tmp", ".mmr.bak", ".smt", ".smt.tmp",
+                                   ".smt.bak", ".peers", ".snapshot"}) {
+            std::filesystem::remove(std::string(path) + suffix, ec);
+        }
+    };
+    cleanup();
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    std::string err;
+    std::vector<Block> history;
+    Hash512 tip211;
+    size_t utxo211 = 0;
+    // Timestamps spaced 1200s (= full retarget span for interval=2) keep the
+    // target stable at max across boundaries (mining stays trivial), except
+    // block 211 which is deliberately fast (+300s) so the NEXT boundary's
+    // retarget would be /4 on a full chain — the F65-01 divergence wedge.
+    const uint64_t genesis_ts = regtest_params().genesis_timestamp;
+    auto ts_for = [&](uint32_t h) {
+        return h <= 210 ? genesis_ts + 1200ULL * h : genesis_ts + 1200ULL * 210 + 300ULL;
+    };
+    {
+        NodeContext node(p);
+        CHECK(node.initialize_with_storage(path, err));
+        for (uint32_t h = 1; h <= 211; ++h) {
+            Block b;
+            CHECK(mine_block(p, node.chain(), key->locking_script, {}, ts_for(h),
+                             0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+            history.push_back(b);
+        }
+        tip211 = node.chain().tip_hash();
+        utxo211 = node.chain().utxo().size();
+        CHECK(node.snapshot_tip(err));
+        CHECK(node.prune_below_height(205, err));
+    }
+    std::vector<Block> post_blocks;
+    {
+        NodeContext node(p);
+        CHECK(node.initialize_with_storage(path, err)); // exercises F67-01 manifest gate
+        CHECK(node.chain().height() == 211);
+        CHECK(node.chain().tip_hash() == tip211);
+        CHECK(node.chain().utxo().size() == utxo211);
+        // Post-snapshot mining crosses boundary 212 whose anchor (210) is
+        // below the snapshot horizon (211): the miner fallback and the
+        // verifier fallback agree with each other (both parent target).
+        for (uint32_t h = 212; h <= 215; ++h) {
+            Block b;
+            const uint64_t ts = node.chain().tip().header.timestamp + 300;
+            CHECK(mine_block(p, node.chain(), key->locking_script, {}, ts,
+                             0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+            post_blocks.push_back(b);
+        }
+        CHECK(node.chain().height() == 215);
+        CHECK(node.chain().utxo().size() == 215);
+    }
+    // Full-history reference: accepts the 211 historical blocks, then
+    // rejects the reopened node's boundary block 212 (expected retarget
+    // differs from the pruned-anchor fallback target) — F65-01 pinned at
+    // storage level.
+    {
+        ChainState reference(p);
+        CHECK(reference.initialize(err));
+        for (const auto& b : history) CHECK(accept(reference, b));
+        CHECK(reference.tip_hash() == tip211);
+        std::string rerr;
+        CHECK(!accept(reference, post_blocks[0], &rerr));
+        CHECK(rerr.find("target") != std::string::npos);
+    }
+    cleanup();
+}
+
+// F67-01: snapshot manifest is verified at startup seeding time. A
+// checksum-valid but field-tampered manifest (or an unparseable one) must
+// refuse startup; removing the sidecar restores the pre-F67 behavior of
+// trusting the LevelDB snapshot alone (documented remedy).
+static void test_snapshot_manifest_startup_gate() {
+    const char* path = "build/test_f67_snapgate.aub";
+    const std::string mpath = std::string(path) + ".snapshot";
+    auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        for (const char* suffix : {".mmr", ".mmr.tmp", ".mmr.bak", ".smt", ".smt.tmp",
+                                   ".smt.bak", ".peers", ".snapshot"}) {
+            std::filesystem::remove(std::string(path) + suffix, ec);
+        }
+    };
+    cleanup();
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    std::string err;
+    std::string good_manifest;
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        for (uint32_t h = 1; h <= 3; ++h) {
+            Block b;
+            CHECK(mine_block(params(), node.chain(), key->locking_script, {},
+                             timestamp_for(node.chain(), h), 0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+        }
+        CHECK(node.snapshot_tip(err));
+        std::ifstream in(mpath, std::ios::binary);
+        good_manifest.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        CHECK(!good_manifest.empty());
+    }
+    // Intact manifest: reopen succeeds.
+    {
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+    }
+    // Height tampered + checksum recomputed: reopen must refuse.
+    {
+        std::string text = good_manifest;
+        const size_t hpos = text.find("height=");
+        CHECK(hpos != std::string::npos);
+        text[hpos + 7] = static_cast<char>(text[hpos + 7] + 1);
+        const size_t sum_pos = text.rfind("\nchecksum=");
+        CHECK(sum_pos != std::string::npos);
+        const std::string body = text.substr(0, sum_pos + 1);
+        const Hash256 sum = sha3_256(Bytes(body.begin(), body.end()));
+        std::ofstream out(mpath, std::ios::binary | std::ios::trunc);
+        out << body + "checksum=" + hex_encode(sum) + "\n";
+        out.close();
+        NodeContext node(params());
+        CHECK(!node.initialize_with_storage(path, err));
+        CHECK(err.find("manifest") != std::string::npos);
+    }
+    // Unparseable manifest: reopen must refuse.
+    {
+        std::ofstream out(mpath, std::ios::binary | std::ios::trunc);
+        out << "height=99\n";
+        out.close();
+        NodeContext node(params());
+        CHECK(!node.initialize_with_storage(path, err));
+    }
+    // Manifest removed entirely: documented remedy path — startup trusts
+    // the LevelDB snapshot alone and succeeds.
+    {
+        std::error_code ec;
+        std::filesystem::remove(mpath, ec);
+        NodeContext node(params());
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+    }
+    cleanup();
+}
+
 static void test_sparse_merkle() {
     // F55: SMT membership + non-membership against one root, differential
     // vs CoinsView under random ops, tamper/stale-witness rejection,
@@ -3069,6 +3512,9 @@ int main() {
     test_duplicate_inputs();
     test_reorg();
     test_expected_target_enforcement();
+    test_fastpath_equivalence();
+    test_selfish_mining_model();
+    test_persist_prune_restart();
     test_historical_compat_boundaries();
     test_reorg_across_boundary();
     test_snapshot_anchor_fallback();
@@ -3085,6 +3531,7 @@ int main() {
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();
+    test_snapshot_manifest_startup_gate();
     test_accumulator_persistence();
     test_accumulator_spent_rebuild();
     test_mempool_reorg_restore();

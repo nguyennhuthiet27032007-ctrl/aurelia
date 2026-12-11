@@ -81,3 +81,33 @@ F66, corpus seeded; long coverage-guided runs are CI's 120s default).
 No genesis, emission, chain-id, or consensus-parameter changes were made.
 No PR was merged. Aurelia is **not** claimed safe against all attacks and
 has **not** been independently audited.
+
+## F67 addendum (deep validation wave)
+
+- **F67 manifest startup gate (FIXED, verified):** snapshot manifest was
+  written but never verified at seeding time. `initialize_with_storage`
+  now verifies network/chain/height/block_hash/utxo_count + MMR root
+  (persisted .mmr) + SMT root (bounded rebuild) against snapshot-time
+  state when a manifest exists; corrupt/tampered manifests refuse
+  startup. Regression `test_snapshot_manifest_startup_gate`. No consensus
+  change; campaign binary predates the gate (by design, frozen).
+- **Fast-path equivalence (VERIFIED for structured cases):**
+  `test_fastpath_equivalence` — 13 cases, verdicts + UTXO sets identical
+  between ChainState fast/reorg paths and manual validation. Randomized
+  differential fuzzing remains PARTIALLY VERIFIED (auditor item).
+- **Seeded keygen (TESTED-PASS + pinned vector):** patch audited
+  line-by-line (faithful FIPS 204 factorization, no production callers);
+  pinned SHA3-256(pk@xi[i]=7i+1) = 16d248cc…50636 for cross-implementation
+  reproduction. See `docs/CRYPTO_REVIEW_F67.md`.
+- **Selfish mining model (PARTIALLY VERIFIED):** simplified γ=0
+  publish/abandon strategy over real ChainState acceptance measured
+  rewards 0.007/0.012/0.201/0.225 at shares 25/33/40/45% vs honest
+  0.295/0.365/0.420/0.473 — unprofitable for this variant; optimal
+  strategy/threshold NOT VERIFIED.
+- **Simulator-3/4:** SIM-B03 peer-persistence recovery PASS; SIM-B04 long
+  eclipse PARTIALLY TESTED (victim behavior correct; canonical outgrow
+  precondition unmet within window because F66-A001 throttles honest
+  growth — recorded, not hidden).
+- **F65-01** remains OWNER DECISION REQUIRED (options A–E in
+  `docs/CONSENSUS_SECURITY_F67.md`); no activation chosen, no consensus
+  parameters changed in F67.

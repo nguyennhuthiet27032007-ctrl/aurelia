@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string_view>
 
 #include "consensus/validation.h"
@@ -57,6 +58,61 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
         Block tip_block;
         tip_block.header = snap_header;
         tip_block.transactions.clear();
+        // F67-01: verify the sidecar manifest against the snapshot being
+        // seeded when a manifest file exists. The LevelDB snapshot itself
+        // is checksum-protected, but a snapshot swapped under a valid
+        // manifest (or a manifest left stale by a crash between snapshot
+        // store and manifest write) was previously trusted silently.
+        // Checks are against SNAPSHOT-time state (before replay): network,
+        // chain, height, block hash, UTXO count, MMR root (bulk-rebuild is
+        // O(n)), and SMT root for bounded UTXO sizes (rebuild is
+        // O(n*depth); skipped with the snapshot fast-startup purpose in
+        // mind for very large sets). spent_count is not compared: it
+        // reflects accumulator history a UTXO-only rebuild cannot
+        // reproduce on pruned chains. Remedy for a stale manifest: delete
+        // the .snapshot sidecar (startup then trusts the LevelDB snapshot
+        // alone, as before).
+        {
+            const std::string mpath = path + ".snapshot";
+            std::error_code mec;
+            if (std::filesystem::exists(mpath, mec)) {
+                SnapshotManifest mf;
+                if (!read_snapshot_manifest_file(mpath, mf, err)) return false;
+                auto mmismatch = [&](const char* field) {
+                    err = std::string("snapshot manifest mismatch on field: ") + field;
+                    return false;
+                };
+                if (mf.network_name != chain_.params().network_name)
+                    return mmismatch("network");
+                if (mf.chain_id != chain_.params().chain_id) return mmismatch("chain_id");
+                if (mf.height != snap_index + 1) return mmismatch("height");
+                if (mf.block_hash != tip_block.header.hash()) return mmismatch("block_hash");
+                if (mf.utxo_count != snap_utxo.size()) return mmismatch("utxo_count");
+                // MMR root is append-order dependent (incremental maintenance
+                // vs map-order rebuild differ), so compare against the
+                // persisted .mmr accumulator written alongside the snapshot
+                // (same source as the manifest), when present and loadable.
+                // SMT roots are order-independent (canonical key tree), so a
+                // rebuild from the snapshot UTXO set is a sound comparison.
+                {
+                    const std::string mmr_path = path + ".mmr";
+                    std::error_code mec2;
+                    if (std::filesystem::exists(mmr_path, mec2)) {
+                        UtxoAccumulator persisted;
+                        std::string merr;
+                        if (persisted.load_from_file(mmr_path, merr) &&
+                            persisted.utxo_root() != mf.mmr_utxo_root) {
+                            return mmismatch("mmr_utxo_root");
+                        }
+                    }
+                }
+                if (snap_utxo.size() <= 100000) {
+                    SparseMerkleTree tmp_smt;
+                    tmp_smt.rebuild(snap_utxo);
+                    if (tmp_smt.root() != mf.smt_root) return mmismatch("smt_root");
+                }
+            }
+        }
         if (!chain_.initialize_from_snapshot(static_cast<uint32_t>(snap_index + 1), tip_block,
                                               snap_work, std::move(snap_utxo), err)) {
             return false;

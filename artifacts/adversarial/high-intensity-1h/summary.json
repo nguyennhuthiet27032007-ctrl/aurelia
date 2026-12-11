@@ -1,0 +1,99 @@
+{
+  "start_ts": 1796982927.611841,
+  "end_ts": 1796986788.7556398,
+  "active_duration_seconds": 3861.143798828125,
+  "duration_target": 3600,
+  "complete": true,
+  "counters": {
+    "raw": 346,
+    "crafted": 69,
+    "temp_serves": 1
+  },
+  "scenarios": [
+    {
+      "id": "HI-C01",
+      "name": "consensus fork/block injection race",
+      "start_ts": 1796982927.741744,
+      "end_ts": 1796982974.1209145,
+      "elapsed_s": 46.379170417785645,
+      "expected": "bad blocks rejected; valid blocks extend; all nodes converge",
+      "actual": "sent=[('validblock', 0), ('badtarget', 0), ('validblock', 0), ('badmerkle', 0), ('validblock', 0), ('badpow', 0), ('validblock', 0), ('badts_future', 0)] before=('566', '01d5183102e3b0f7ced9766f6801f2759b1ecf508dc3936a8b91ef29d99279247ae4981aa1a1642050b82b05508b7d27c5f2cb73826e97dcfa387bddd006bd40', 'b33491def049a76684d2b1ae57c4e122bd8e076357f68710d7112a41c1fb0722') after=('566', '01d5183102e3b0f7ced9766f6801f2759b1ecf508dc3936a8b91ef29d99279247ae4981aa1a1642050b82b05508b7d27c5f2cb73826e97dcfa387bddd006bd40', 'b33491def049a76684d2b1ae57c4e122bd8e076357f68710d7112a41c1fb0722') converged=True di",
+      "status": "PASS"
+    },
+    {
+      "id": "HI-P01",
+      "name": "P2P storm (raw attackers, all modes)",
+      "start_ts": 1796983649.2217977,
+      "end_ts": 1796984078.3514385,
+      "elapsed_s": 429.1296408176422,
+      "expected": "nodes stay alive and converge after storm",
+      "actual": "cycles=112 converged=False digests={'A': ('626', '38809e212ea49d4435e581dc81da5854cd65c07714d2d015ef1c7e50a65a1e01bf904100d08969c538adca4de6baa6eecedbdf23dd948390e810ad11ed463026', '5cdef369b29488f3c562e32d61e18c1eab03340241a5aa5c660ad6f5f6d0c0b3'), 'B': ('626', '38809e212ea49d4435e581dc81da5854cd65c07714d2d015ef1c7e50a65a1e01bf904100d08969c538adca4de6baa6eecedbdf23dd948390e810ad11ed463026', '5cdef369b29488f3c562e32d61e18c1eab03340241a5aa5c660ad6f5f6d0c0b3'), 'C': None, 'D': ('626', '38809e212ea49d4435e581dc81da5854cd65c07714d2d015ef1c7e50a65a1e01bf904100d08969c538adca4de6baa6eecedbdf23dd94839",
+      "status": "FAIL"
+    },
+    {
+      "id": "HI-P02",
+      "name": "AUTH2 replay attempts x3",
+      "start_ts": 1796984368.393143,
+      "end_ts": 1796984383.7398586,
+      "elapsed_s": 15.346715688705444,
+      "expected": "every replayed signature rejected",
+      "actual": "replay_rejected_each=['True', 'True', 'True']",
+      "status": "PASS"
+    },
+    {
+      "id": "HI-T01",
+      "name": "tx conflicts/duplicates via txbroadcast",
+      "start_ts": 1796984728.788316,
+      "end_ts": 1796984732.408417,
+      "elapsed_s": 3.620100975036621,
+      "expected": "no invalid tx in canonical chain; nodes converge",
+      "actual": "mine failed rc=1 accept failed at height 696: block timestamp is too far in the future\n",
+      "status": "INCONCLUSIVE"
+    },
+    {
+      "id": "HI-S01",
+      "name": "storage corrupt-copy + kill-9 temp serve",
+      "start_ts": 1796985272.4865203,
+      "end_ts": 1796985308.8861604,
+      "elapsed_s": 36.39964008331299,
+      "expected": "copy nodes recover or refuse cleanly; main nodes converge",
+      "actual": "results=[('mmr-truncate', 'alive=True'), ('smt-truncate', 'alive=True'), ('manifest-flip', 'alive=True')]  converged=True",
+      "status": "PASS"
+    },
+    {
+      "id": "HI-R01",
+      "name": "RPC malformed/auth/flood on copy",
+      "start_ts": 1796985808.9657476,
+      "end_ts": 1796985839.8542073,
+      "elapsed_s": 30.8884596824646,
+      "expected": "401s exact, oversized rejected, heavy flood rate-limited, convergence",
+      "actual": "results=[('open /info', '200'), ('garbage raw', \"raw:b'HTTP/1.0 405 Method Not Allowed\\\\r\\\\nContent'\"), ('oversized header', 'ConnectionResetError'), ('heavy flood 150', \"{'404': 115, '429': 35}\"), ('token missing', '401'), ('token wrong', '401'), ('token correct', '200')] converged=True",
+      "status": "PASS"
+    },
+    {
+      "id": "HI-X01",
+      "name": "combined layered finale + quiet convergence",
+      "start_ts": 1796986169.9052677,
+      "end_ts": 1796986781.4237237,
+      "elapsed_s": 611.5184559822083,
+      "expected": "nodes converge to identical tip/digest after quiet period",
+      "actual": "combined_cycles=61 converged_after_quiet=False digests={'A': ('696', '67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5', '8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344'), 'B': ('696', '67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5', '8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344'), 'C': None, 'D': None}",
+      "status": "FAIL"
+    }
+  ],
+  "main_campaign_converged_at_end": false,
+  "final_digests": {
+    "A": [
+      "696",
+      "67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5",
+      "8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344"
+    ],
+    "B": [
+      "696",
+      "67ecd3640e148939c379b7ae8e316dcb48f8627c45da68aa2b72a3be178d773066bde296528bf687116ef710f3f73c968f8c0abd0280d0b35ffc6293eb47bbf5",
+      "8332d8ccf0dc1bd20b14a48cd4bd02b9f1ae58236d4bc9255c5ce53769526344"
+    ],
+    "C": null,
+    "D": null
+  }
+}

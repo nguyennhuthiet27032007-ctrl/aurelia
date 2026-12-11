@@ -17,7 +17,7 @@ retroactively change campaign-binary results.
 | Honest timestamp compounding (tooling) | F66-A001 stall at h451, reproduced on copies | campaign (real failure) | TESTED-FAIL → fixed on branch, verified separately (`0a058cd`, build/f66-fix), campaign binary still affected by design |
 | Retarget boundary exploitation | unit fixtures interval=2/3 (F65), boundary reorg test | unit tests | TESTED-PASS |
 | Fork / reorg (small) | racing validblocks, grow-cycle reorgs, deep-reorg unit test | campaign + unit | TESTED-PASS |
-| Fork warfare via branch delivery | SIM-A01 observer adopts branch then reorgs back | simulator (this research) | see simulator summary |
+| Fork warfare via branch delivery | SIM-A01 observer adopts branch (h632) then reorgs back to canonical (h636), digests exact both ways | simulator-1 live | TESTED-PASS |
 | Selfish withholding | SIM-A02 withheld branch vs dual-seeded observer (sees both branches, stays canonical); seed-only adoption = eclipse semantics (SIM-B01) | simulator-2 live | TESTED-PASS for capture-resistance with honest seed present; seed-only view is design limitation (see eclipse row); sustained selfish mining at scale NEEDS INDEPENDENT AUDIT |
 | 51% / majority reorg | economics + small-scale mechanics only | research + SIM-A01 | PARTIALLY TESTED (mechanics; majority economics NOT TESTED and not testable ethically at scale) |
 | Double-spend (branch) | conflicting spends from identical copies (HI-T01) | HI worker live | TESTED-PASS |

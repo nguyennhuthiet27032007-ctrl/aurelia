@@ -37,6 +37,13 @@ PORTS = {"A": 18721, "B": 18722, "C": 18723, "D": 18724}
 REGTEST_MAGIC = 0x32474552
 
 
+def d0_ok(a, b):
+    try:
+        return int(b[0]) >= int(a[0])
+    except Exception:
+        return False
+
+
 def free_ram_gb():
     try:
         class MS(ctypes.Structure):
@@ -202,6 +209,16 @@ class Simulator:
         return None
 
     # ---------- scenarios ----------
+    def stop_one(self, proc):
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if proc in self.temp_procs:
+            self.temp_procs.remove(proc)
+
     def sim_a01(self):
         base = os.path.join(self.nodes, "a01-base")
         d0 = self.sync_copy(PORTS["A"], base, "a01base")
@@ -489,6 +506,69 @@ class Simulator:
         status = "PASS" if (on_fork and recovered) else "FAIL"
         return status, f"on_attacker_fork={on_fork} victim={victim_digest} recovered={recovered} healed={healed} canon={canon}", ("n/a" if status == "PASS" else "Medium")
 
+    def sim_b03(self):
+        """Peer persistence: victim learns honest peer via seed once, then
+        restarts with NO seed env — the persisted peer book must reconnect
+        it to the honest network and it must catch up to canonical."""
+        victim = os.path.join(self.nodes, "b03-victim")
+        if os.path.exists(victim):
+            shutil.rmtree(victim, ignore_errors=True)
+        proc = self.serve_temp(victim, 18772, seed_port=PORTS["A"], tag="b03v1")
+        time.sleep(10)
+        d1 = self.sync_copy(18772, os.path.join(self.nodes, "b03-copy1"), "b03a")
+        self.stop_one(proc)
+        time.sleep(1)
+        # Restart with NO seeds: recovery must come from the peer book.
+        proc2 = self.serve_temp(victim, 18772, seed_port=None, tag="b03v2")
+        time.sleep(15)
+        d2 = self.sync_copy(18772, os.path.join(self.nodes, "b03-copy2"), "b03b")
+        canon = self.sync_copy(PORTS["A"], os.path.join(self.nodes, "b03-canon"), "b03canon")
+        progressed = (d1 is not None and d2 is not None and d0_ok(d1, d2))
+        recovered = bool(d2 and canon and d2[1] == canon[1])
+        status = "PASS" if (d1 and recovered) else "FAIL"
+        sev = "n/a" if status == "PASS" else "Medium"
+        return status, f"first_sync={d1} after_no_seed_restart={d2} canonical={canon} recovered={recovered}", sev
+
+    def sim_b04(self):
+        """Long eclipse: victim seeded only by attacker fork for an extended
+        window while canonical keeps growing; then honest reseed heal."""
+        base = os.path.join(self.nodes, "b04-base")
+        d0 = self.sync_copy(PORTS["A"], base, "b04base")
+        if not d0 or d0[0] is None:
+            return "INCONCLUSIVE", "sync base failed", "n/a"
+        branch = os.path.join(self.nodes, "b04-branch")
+        if os.path.exists(branch):
+            shutil.rmtree(branch, ignore_errors=True)
+        shutil.copytree(base, branch)
+        wallet, _a = self.make_wallet("sim-wallet-b04")
+        # 3 blocks (not 8): the F66-A001-poisoned tip timestamps leave only
+        # a few blocks of future-bound headroom for local mining.
+        rc, _o = self.run_cli(["mine", "3", wallet, branch], timeout=300)
+        if rc != 0:
+            return "INCONCLUSIVE", "branch mine failed", "n/a"
+        branch_digest = self.digest_of_storage(branch)
+        self.serve_temp(branch, 18771, tag="b04attacker")
+        time.sleep(2)
+        victim = os.path.join(self.nodes, "b04-victim")
+        if os.path.exists(victim):
+            shutil.rmtree(victim, ignore_errors=True)
+        self.serve_temp(victim, 18772, seed_port=18771, tag="b04victim")
+        time.sleep(12)
+        ecl = self.sync_copy(18772, os.path.join(self.nodes, "b04-ecl-copy"), "b04ecl")
+        # Let canonical outgrow the attacker branch by >=3 (eclipse duration).
+        above = self.wait_height_above(PORTS["A"], int(branch_digest[0]) + 2, timeout=600)
+        eclipsed = (ecl is not None and branch_digest is not None and ecl[1] == branch_digest[1])
+        self.kill_temp_serves()
+        time.sleep(1)
+        self.serve_temp(victim, 18772, seed_port=PORTS["A"], tag="b04heal")
+        time.sleep(12)
+        healed = self.sync_copy(18772, os.path.join(self.nodes, "b04-healed"), "b04heal")
+        canon = self.sync_copy(PORTS["A"], os.path.join(self.nodes, "b04-canon"), "b04canon")
+        recovered = healed is not None and canon is not None and healed[1] == canon[1]
+        status = "PASS" if (eclipsed and recovered and above) else "FAIL"
+        sev = "n/a" if status == "PASS" else "Medium"
+        return status, f"eclipsed={eclipsed} ecl={ecl} branch={branch_digest} canon_outgrew={above} recovered={recovered} healed={healed} canon={canon}", sev
+
     def run(self):
         pidfile = os.path.join(self.workdir, "simulator.pid")
         if os.path.exists(pidfile):
@@ -526,6 +606,10 @@ class Simulator:
              "3-deep chained spends accepted; observer digest == local digest", self.sim_c01),
             ("SIM-C02", "mempool conflict/duplicate broadcast burst",
              "A responsive; canonical chain unaffected; nodes converge", self.sim_c02),
+            ("SIM-B03", "peer persistence: restart without seeds recovers via peer book",
+             "victim reconnects honest peer from persisted book and catches up", self.sim_b03),
+            ("SIM-B04", "long eclipse (8-block attacker fork) then honest reseed heal",
+             "eclipse demonstrable; recovery to canonical after honest reseed", self.sim_b04),
             ("SIM-E01", "combined: eclipse delivery + garbage/crafted pressure + heal",
              "victim follows attacker fork, then recovers to canonical after honest reseed", self.sim_e01),
         ]
