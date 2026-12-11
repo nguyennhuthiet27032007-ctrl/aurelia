@@ -37,7 +37,9 @@ bash scripts/restore_node.sh <workdir>/backups/<date-tag> <storage_dir_moi>
 ```
 Backup gồm LevelDB + `.peers/.mmr/.smt/.snapshot` và identity/trust (khi
 được truyền), kèm `MANIFEST.sha256`. Restore từ chối thư mục đích khác
-rỗng và kiểm tra manifest trước khi chép. Kiểm chứng phục hồi định kỳ:
+rỗng, từ chối khi bất kỳ sibling `.peers/.mmr/.smt/.snapshot` nào đã tồn
+tại (F63), và kiểm tra manifest trước khi chép. Backup/restore đều từ
+chối symlink trong cây dữ liệu. Kiểm chứng phục hồi định kỳ:
 mở bản chép trên node thử, so `utxodigest`/manifest.
 
 ## 4. Restart sau crash

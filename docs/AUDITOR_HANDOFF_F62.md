@@ -135,6 +135,19 @@ token constant-time, rate-limit theo lớp endpoint, trần 64 handler đồng t
   height 459/tip/digest sau epilogue tự động).
 - Reproducibility: Windows rebuild độc lập tại F62 cho SHA256 trùng khớp
   `9ca1df9d…` (xem `docs/RELEASE_CANDIDATE_F62.md`).
+- **F63 pre-merge review (2026-12-11):** rà soát đối kháng toàn bộ diff
+  F62 (`c1b471c..03fb2d7`) tập trung vào scripts; các lỗi sau đã sửa trong
+  nhánh và có regression chạy trong CI job `linux-release`: genesis tool
+  thiếu kiểm tra range/kiểu (port >65535, tràn uint32/64, JSON không phải
+  object, approvals không phải object), freeze ghi đè manifest cũ và
+  thiếu launch-gate seed/checkpoint; backup/restore ghi đè sibling file
+  đã tồn tại, thiếu chặn symlink/containment sau resolve; faucet không mở
+  được ví mã hóa như tài liệu tuyên bố (đã thêm `--password-stdin` khớp
+  layout CLI thật); ký GPG chấp nhận key ID ngắn (nay bắt buộc full
+  fingerprint); `verify_release` không cảnh báo file executable ngoài
+  SHA256SUMS; systemd template dùng cú pháp biến shell `${VAR:-default}`
+  mà systemd không hỗ trợ (nay là literal theo node). Chi tiết quyết
+  định chờ chủ sở hữu: `docs/OWNER_DECISIONS_F63.md`.
 
 ## 7. Khu vực ưu tiên (ngoài checklist bắt buộc)
 

@@ -65,6 +65,8 @@ def parse_target(value):
 def validate(p):
     """Return (errors, warnings) lists for parameter dict p."""
     errors, warnings = [], []
+    if not isinstance(p, dict):
+        return [f"params: top-level JSON must be an object, got {type(p).__name__}"], []
 
     for f in INT_FIELDS:
         v = p.get(f)
@@ -74,6 +76,27 @@ def validate(p):
             errors.append(f"{f}: zero/placeholder value is not a real parameter")
         elif v < 0:
             errors.append(f"{f}: negative value {v}")
+
+    # Width/range checks matching the C++ types in ConsensusParams
+    # (params.h): values outside these ranges would silently truncate when
+    # transcribed into code, producing a different network than validated.
+    UINT32_FIELDS = ["chain_id", "difficulty_interval_blocks", "mtp_blocks",
+                     "coinbase_maturity_blocks"]
+    UINT64_FIELDS = ["genesis_timestamp", "total_supply_units", "emission_blocks",
+                     "block_interval_seconds", "max_future_block_time_seconds",
+                     "max_block_weight", "max_tx_size"]
+    for f in UINT32_FIELDS:
+        v = p.get(f)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0xFFFFFFFF:
+            errors.append(f"{f}: exceeds uint32 range ({v})")
+    for f in UINT64_FIELDS:
+        v = p.get(f)
+        if isinstance(v, int) and not isinstance(v, bool) and v > 0xFFFFFFFFFFFFFFFF:
+            errors.append(f"{f}: exceeds uint64 range ({v})")
+    for f in ("default_p2p_port", "default_rpc_port"):
+        v = p.get(f)
+        if isinstance(v, int) and not isinstance(v, bool) and not (1 <= v <= 65535):
+            errors.append(f"{f}: port out of range 1..65535 ({v})")
 
     # Identity separation from existing networks.
     if p.get("chain_id") in (MAINNET_CHAIN_ID, REGTEST_CHAIN_ID):
@@ -166,17 +189,29 @@ def validate(p):
                         "early coinbase rewards cannot be spent within the first epoch")
 
     # Approvals are warnings for validate, hard gate for freeze.
-    approvals = p.get("approvals") or {}
+    approvals = p.get("approvals")
+    if approvals is None:
+        approvals = {}
+    elif not isinstance(approvals, dict):
+        errors.append(f"approvals: must be an object mapping decision keys to "
+                      f"PROPOSED/APPROVED, got {type(approvals).__name__}")
+        approvals = {}
     for key in REQUIRED_APPROVALS:
         if approvals.get(key) != "APPROVED":
             warnings.append(f"approval '{key}' is {approvals.get(key, 'MISSING')} (not APPROVED)")
     if p.get("approval_status") != "APPROVED":
         warnings.append(f"approval_status is {p.get('approval_status')!r} (not APPROVED)")
 
-    for node in p.get("seed_nodes") or []:
+    for field in ("seed_nodes", "checkpoint_hashes"):
+        v = p.get(field)
+        if v is not None and not isinstance(v, list):
+            errors.append(f"{field}: must be a list, got {type(v).__name__}")
+    seeds = p.get("seed_nodes") if isinstance(p.get("seed_nodes"), list) else []
+    for node in seeds:
         if not isinstance(node, str) or ":" not in node:
             errors.append(f"seed_nodes: bad entry {node!r} (expected host:port)")
-    for cp in p.get("checkpoint_hashes") or []:
+    checkpoints = p.get("checkpoint_hashes") if isinstance(p.get("checkpoint_hashes"), list) else []
+    for cp in checkpoints:
         if not (isinstance(cp, str) and len(cp) == 64 and all(c in "0123456789abcdef" for c in cp.lower())):
             errors.append(f"checkpoint_hashes: bad entry {cp!r} (expected 64-char hex)")
 
@@ -235,8 +270,25 @@ def cmd_show(args):
 
 
 def pending_approvals(p):
+    if not isinstance(p, dict):
+        return list(REQUIRED_APPROVALS)
     approvals = p.get("approvals") or {}
+    if not isinstance(approvals, dict):
+        return list(REQUIRED_APPROVALS)
     return [k for k in REQUIRED_APPROVALS if approvals.get(k) != "APPROVED"]
+
+
+def launch_gate_missing(p):
+    """Items a public launch needs beyond approvals (docs/TESTNET_LAUNCH_PREP_F62.md §8):
+    at least one seed node and at least one checkpoint hash."""
+    if not isinstance(p, dict):
+        return ["seed_nodes", "checkpoint_hashes"]
+    missing = []
+    if not p.get("seed_nodes"):
+        missing.append("seed_nodes (non-empty list required to freeze)")
+    if not p.get("checkpoint_hashes"):
+        missing.append("checkpoint_hashes (non-empty list required to freeze)")
+    return missing
 
 
 def cmd_freeze(args):
@@ -263,6 +315,16 @@ def cmd_freeze(args):
               "owner decision recorded in docs/PUBLIC_TESTNET_PARAMETERS.md.",
               file=sys.stderr)
         return 3
+    missing_launch = launch_gate_missing(p)
+    if missing_launch:
+        print("freeze: REFUSED - launch prerequisites missing:", file=sys.stderr)
+        for item in missing_launch:
+            print(f"  {item}", file=sys.stderr)
+        return 2
+    if Path(args.output).exists():
+        print(f"freeze: REFUSED - output {args.output} already exists; "
+              "refusing to overwrite an existing freeze manifest.", file=sys.stderr)
+        return 2
     canonical = json.dumps(p, sort_keys=True, separators=(",", ":")).encode()
     manifest = {
         "kind": "aurelia-genesis-freeze-manifest",
@@ -299,21 +361,39 @@ def cmd_self_test(_args):
         ("bad min_target", mutated(min_target="00" * 64)),
         ("oversized tx", mutated(max_tx_size=8 * 1024 * 1024)),
         ("same ports", mutated(default_rpc_port=19331)),
+        # F63 regression cases:
+        ("port out of range", mutated(default_rpc_port=70000)),
+        ("chain_id uint32 overflow", mutated(chain_id=0x100000000)),
+        ("supply uint64 overflow", mutated(total_supply_units=1 << 64)),
+        ("approvals not a dict", mutated(approvals="APPROVED")),
     ]
     for name, q in cases:
         errs, _ww = validate(q)
         assert errs, f"self-test case '{name}' unexpectedly passes"
+    # F63 regression: non-object JSON and missing approvals dict must be
+    # errors / pending, never a pass.
+    errs, _ww = validate(["not", "an", "object"])
+    assert errs, "self-test case 'non-dict params' unexpectedly passes"
+    assert pending_approvals(["not", "an", "object"]) == REQUIRED_APPROVALS
+    assert pending_approvals(mutated(approvals="APPROVED")) == REQUIRED_APPROVALS
+    assert launch_gate_missing(proposed), "proposed set must fail the launch gate"
 
-    # Freeze gate: fully-approved copy must pass the gate (in-memory path).
+    # Freeze gate: fully-approved copy (with launch items) must pass.
     approved = copy.deepcopy(proposed)
     approved["approval_status"] = "APPROVED"
     approved["approvals"] = {k: "APPROVED" for k in REQUIRED_APPROVALS}
+    approved["seed_nodes"] = ["seed1.example:19331"]
+    approved["checkpoint_hashes"] = ["00" * 32]
     assert not pending_approvals(approved)
+    assert not launch_gate_missing(approved)
+    no_seeds = copy.deepcopy(approved)
+    no_seeds["seed_nodes"] = []
+    assert launch_gate_missing(no_seeds), "empty seed list must fail the launch gate"
     errs, _ww = validate(approved)
     assert not errs, f"approved copy should validate, got {errs}"
 
-    print("self-test: PASS (proposed validates; 8 mutations rejected; "
-          "freeze gate logic ok)")
+    print("self-test: PASS (proposed validates; mutations rejected; "
+          "freeze + launch gate logic ok)")
     return 0
 
 
@@ -337,7 +417,11 @@ def main(argv=None):
     pst = sub.add_parser("self-test")
     pst.set_defaults(fn=cmd_self_test)
     args = ap.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

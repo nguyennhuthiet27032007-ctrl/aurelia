@@ -11,6 +11,17 @@ STRICT="${2:-}"
 SUMS="$DIR/SHA256SUMS.txt"
 [ -f "$SUMS" ] || { echo "ERROR: $SUMS not found" >&2; exit 2; }
 (cd "$DIR" && sha256sum -c SHA256SUMS.txt)
+# Flag shipped-looking executables that SHA256SUMS does not cover: a swapped
+# or extra binary must not pass silently just because the listed files match.
+# (find, not shell globs/[ -e ]: MSYS2 would resolve a bare name like
+# "aurelia" to aurelia.exe and report a phantom file.)
+find "$DIR" -maxdepth 1 -type f \
+  \( -name '*.exe' -o -name '*.dll' -o -name 'aurelia' \) -print |
+while IFS= read -r f; do
+  base=$(basename "$f")
+  grep -Eq "^[0-9a-f]{64} [ *].*${base}$" "$SUMS" \
+    || echo "WARNING: $base is present but NOT covered by SHA256SUMS.txt" >&2
+done
 if [ -f "$SUMS.asc" ]; then
   command -v gpg >/dev/null || { echo "ERROR: signature present but gpg missing" >&2; exit 1; }
   gpg --verify "$SUMS.asc" "$SUMS"

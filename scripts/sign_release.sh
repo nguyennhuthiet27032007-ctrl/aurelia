@@ -18,8 +18,21 @@ if [ -z "$KEY" ]; then
   exit 2
 fi
 command -v gpg >/dev/null || { echo "ERROR: gpg not found" >&2; exit 1; }
-if ! gpg --list-secret-keys --with-colons "$KEY" 2>/dev/null | grep -q '^sec:'; then
-  echo "ERROR: secret key '$KEY' not in local keyring - refusing to sign." >&2
+# Require a full 40-hex fingerprint: a short/ambiguous key ID could match a
+# different secret key in the keyring than the official release key.
+case "$KEY" in
+  *[!0-9A-Fa-f]*|'')
+    echo "ERROR: AURELIA_RELEASE_GPG_KEY must be a full 40-hex fingerprint" >&2
+    exit 2 ;;
+esac
+[ "${#KEY}" -eq 40 ] || {
+  echo "ERROR: AURELIA_RELEASE_GPG_KEY must be a full 40-hex fingerprint (got ${#KEY} chars)" >&2
+  exit 2
+}
+# The fingerprint in the keyring must match exactly, not merely exist.
+if ! gpg --list-secret-keys --with-colons --with-fingerprint "$KEY" 2>/dev/null \
+     | awk -F: -v k="$KEY" '$1=="fpr" && toupper($10)==toupper(k) {found=1} END {exit !found}'; then
+  echo "ERROR: secret key with fingerprint '$KEY' not in local keyring - refusing to sign." >&2
   exit 2
 fi
 gpg --batch --yes --armor --detach-sign -u "$KEY" -o "$SUMS.asc" "$SUMS"

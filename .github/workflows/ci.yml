@@ -17,7 +17,7 @@ jobs:
       SOURCE_DATE_EPOCH: "1735689600"
     steps:
       - uses: actions/checkout@v4
-      - name: F62 genesis-tool + script syntax checks
+      - name: F63 genesis-tool + ops script regression checks
         run: |
           bash -n scripts/make_release.sh scripts/make_release_linux.sh \
             scripts/sign_release.sh scripts/verify_release.sh \
@@ -29,6 +29,46 @@ jobs:
           if python3 scripts/genesis_tool.py freeze --params scripts/genesis-parameters.proposed.json --output /tmp/genesis-freeze.json; then
             echo "ERROR: genesis freeze accepted PROPOSED params" >&2
             exit 1
+          fi
+          # --- F63 ops-script regressions (real execution, no mocks) ---
+          WORK="$(mktemp -d)"
+          bash scripts/bootstrap_node.sh "$WORK/node" >/dev/null
+          if bash scripts/bootstrap_node.sh "$WORK/node" >/dev/null 2>&1; then
+            echo "ERROR: bootstrap must refuse a second run" >&2; exit 1
+          fi
+          mkdir -p "$WORK/node/data/db"
+          echo x > "$WORK/node/data/db/b"
+          echo p > "$WORK/node/data.peers"
+          bash scripts/backup_node.sh "$WORK/node/data" "$WORK/bk" >/dev/null
+          echo sentinel > "$WORK/restored.peers"
+          if bash scripts/restore_node.sh "$WORK/bk" "$WORK/restored" >/dev/null 2>&1; then
+            echo "ERROR: restore must refuse a pre-existing sibling file" >&2; exit 1
+          fi
+          rm "$WORK/restored.peers"
+          bash scripts/restore_node.sh "$WORK/bk" "$WORK/restored" >/dev/null
+          # Real symlink inside the storage tree must be refused (Linux).
+          ln -s "$WORK/node/data/db" "$WORK/node/data/db/link"
+          if bash scripts/backup_node.sh "$WORK/node/data" "$WORK/bk2" >/dev/null 2>&1; then
+            echo "ERROR: backup must refuse a symlink inside the storage tree" >&2; exit 1
+          fi
+          rm "$WORK/node/data/db/link"
+          # Signing must refuse: no key configured, and non-fingerprint key ids.
+          mkdir -p "$WORK/dist" && echo x > "$WORK/dist/SHA256SUMS.txt"
+          if bash scripts/sign_release.sh "$WORK/dist" >/dev/null 2>&1; then
+            echo "ERROR: sign must refuse when no key is configured" >&2; exit 1
+          fi
+          if AURELIA_RELEASE_GPG_KEY=ABC123 bash scripts/sign_release.sh "$WORK/dist" >/dev/null 2>&1; then
+            echo "ERROR: sign must refuse a non-fingerprint key id" >&2; exit 1
+          fi
+          # Faucet: dry-run with --password-stdin must render the CLI '-'
+          # password marker after the storage argument, send nothing.
+          OUT="$(python3 scripts/faucet.py --wallet w.dat --to aut1x --amount 1 \
+                --storage "$WORK/node/data" --password-stdin --state-file "$WORK/fs.json")"
+          echo "$OUT" | grep -Fq "wallet send w.dat aut1x 1 $WORK/node/data -" \
+            || { echo "ERROR: faucet dry-run command mismatch" >&2; exit 1; }
+          if python3 scripts/faucet.py --wallet w.dat --to aut1x --amount 1 \
+               --password-stdin --state-file "$WORK/fs.json" >/dev/null 2>&1; then
+            echo "ERROR: faucet --password-stdin without --storage must refuse" >&2; exit 1
           fi
       - name: Install toolchain
         run: |

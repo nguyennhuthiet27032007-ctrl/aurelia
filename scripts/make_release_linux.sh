@@ -29,8 +29,9 @@ cp "$BUILD_DIR/src/aurelia" "$OUT/"
 echo "wrote $OUT/SHA256SUMS.txt"
 cat "$OUT/SHA256SUMS.txt"
 if [ -n "${AURELIA_RELEASE_GPG_KEY:-}" ]; then
-  gpg --detach-sign --armor -u "$AURELIA_RELEASE_GPG_KEY" -o "$OUT/SHA256SUMS.txt.asc" "$OUT/SHA256SUMS.txt"
-  echo "signed with $AURELIA_RELEASE_GPG_KEY"
+  # Delegate to sign_release.sh so fingerprint/keyring policy lives in one
+  # place (full-fingerprint + secret-key checks; see that script).
+  bash scripts/sign_release.sh "$OUT"
 else
   echo "NOTE: no signing key configured (AURELIA_RELEASE_GPG_KEY unset) — release is unsigned"
 fi

@@ -17,11 +17,12 @@ F62 chỉ hoàn thiện công cụ kiểm tra và vận hành độc lập đư�
   (testnet hiện tại: `577c9a2e…bc16`, khớp `PUBLIC_TESTNET_PARAMETERS.md`).
   Đây là đầu ra kiểm thử cơ chế, **không phải genesis chính thức**.
 - `freeze` — cổng thi hành bằng mã: từ chối (exit 3) khi bất kỳ approval
-  nào còn PROPOSED; chỉ khi toàn bộ `APPROVED` + `--owner-approved` mới
-  ghi một *freeze manifest* JSON (params_sha256) — vẫn không tạo genesis
-  block. CI kiểm tra tính từ chối này mỗi lần chạy.
-- Tự kiểm: `genesis_tool.py self-test` (8 mutation bị từ chối) — chạy
-  trong CI job `linux-release`.
+  nào còn PROPOSED; chỉ khi toàn bộ `APPROVED` + `--owner-approved` +
+  có sẵn seed/checkpoint (launch gate, F63) mới ghi một *freeze manifest*
+  JSON (params_sha256) — vẫn không tạo genesis block, và không bao giờ
+  ghi đè manifest đã tồn tại. CI kiểm tra tính từ chối này mỗi lần chạy.
+- Tự kiểm: `genesis_tool.py self-test` (12 mutation + ca JSON không phải
+  object bị từ chối) — chạy trong CI job `linux-release`.
 
 Việc tạo genesis chính thức sau khi đóng băng: build từ commit đã duyệt,
 chạy `info` để lấy genesis hash, công bố kèm cách tái lập và nhiều
@@ -64,16 +65,17 @@ hash trong HELLO + AUTH2 transcript. Giá trị được owner chốt là điể
   (read-only, TLS+token+rate-limit). Phơi ra công khai cần reverse-proxy
   + allowlist/rate-limit tầng ngoài — ghi nhận là việc triển khai, không
   phải viết lại node.
-- Faucet: `scripts/faucet.py` (F62) — mặc định **dry-run**, live mode
-  khóa ba lớp (`--live` + env + confirm-address khớp tuyệt đối), trần
+- Faucet: `scripts/faucet.py` (F62, sửa F63) — mặc định **dry-run**, live
+  mode khóa ba lớp (`--live` + env + confirm-address khớp tuyệt đối), trần
   tiền/địa chỉ + cooldown lưu trong state file, gọi CLI `wallet send`
-  không qua shell. Chưa deploy; ví faucet và chính sách phát là blocker
-  của chủ sở hữu (§7).
+  không qua shell. Ví mã hóa chỉ mở được qua `--password-stdin` (bắt buộc
+  kèm `--storage`; mật khẩu đọc từ prompt ẩn `-` của CLI, không qua argv).
+  Chưa deploy; ví faucet và chính sách phát là blocker của chủ sở hữu (§7).
 
 ## 6. Backup, incident response (tóm tắt; chi tiết ở runbook F62)
 
 Sao lưu: `scripts/backup_node.sh` (dừng sạch trước khi chép; gồm
-peers/ttrust/identity khi truyền đường dẫn). Phục hồi:
+peers/trust/identity khi truyền đường dẫn). Phục hồi:
 `scripts/restore_node.sh` (từ chối ghi đè thư mục đích khác rỗng; xác
 minh manifest trước khi chép). Sự cố khóa/ví, peer độc hại, node lệch
 chain: `docs/OPERATIONS_RUNBOOK_F62.md`.

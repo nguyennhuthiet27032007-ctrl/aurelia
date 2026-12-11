@@ -52,9 +52,11 @@ manifest là bằng chứng, không phải khẳng định suông.
 
 ## 5. GPG detached-signature workflow
 
-- Ký: `AURELIA_RELEASE_GPG_KEY=<fingerprint> bash scripts/sign_release.sh <dir>`
-  (script `scripts/sign_release.sh`). Script kiểm tra khóa **secret** có
-  trong keyring cục bộ; thiếu khóa → exit 2, không tạo khóa, không ký.
+- Ký: `AURELIA_RELEASE_GPG_KEY=<full-40-hex-fingerprint> bash scripts/sign_release.sh <dir>`
+  (script `scripts/sign_release.sh`). Script bắt buộc fingerprint đầy đủ
+  40 hex và khóa **secret** khớp đúng fingerprint đó trong keyring cục bộ
+  (key ID ngắn/bị trùng không đủ điều kiện — F63); thiếu khóa → exit 2,
+  không tạo khóa, không ký.
 - `scripts/make_release*.sh` cũng tự ký khi biến trên được đặt; không đặt
   thì in rõ "release is unsigned".
 - Xác minh: `bash scripts/verify_release.sh <dir>` (checksum + `gpg --verify`

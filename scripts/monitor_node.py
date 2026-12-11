@@ -48,6 +48,11 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     token = os.environ.get("AURELIA_RPC_TOKEN", "")
+    if token and args.rpc_url.lower().startswith("http://"):
+        host = args.rpc_url.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+        if host not in ("127.0.0.1", "localhost", "::1", "[::1]"):
+            print("WARNING: bearer token will be sent over plaintext http:// "
+                  "to a non-loopback host; use https:// (RPC TLS).", file=sys.stderr)
     try:
         info = fetch_info(args.rpc_url, token)
     except Exception as exc:  # noqa: BLE001 - monitor must report, not crash
@@ -69,6 +74,10 @@ def main(argv=None):
     note = ""
     if args.state_file:
         state_path = Path(args.state_file)
+        if state_path.is_symlink():
+            print(f"ALERT(bad-state): state file {state_path} is a symlink; "
+                  "refusing to follow it")
+            return 2
         prev = {}
         if state_path.exists():
             try:

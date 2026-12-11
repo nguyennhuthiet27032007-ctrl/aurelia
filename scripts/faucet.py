@@ -10,9 +10,12 @@ Sends testnet coins from an operator wallet via the node's own CLI
   * Per-address rate limit persisted in --state-file (default: refuse a
     second payout to the same address within --cooldown-seconds).
   * Amount capped at --max-amount atomic units.
-  * No shell: the binary is invoked via argv list; the wallet password is
-    passed exactly as the CLI expects (prefer stdin form '-' interactively;
-    never commit it to scripts).
+  * No shell: the binary is invoked via argv list. Encrypted wallets are
+    supported only via --password-stdin, which passes '-' as the CLI
+    password argument (the node CLI then reads the password from a hidden
+    prompt / stdin - never from argv). That mode requires --storage,
+    because the CLI's positional layout is send <wallet> <to> <amount>
+    [storage] [password].
 
 This tool exists so the public-testnet faucet can be reviewed and drilled
 against a private testnet before any public deployment. No faucet is
@@ -38,8 +41,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Aurelia testnet faucet (dry-run default)")
     ap.add_argument("--binary", default=os.environ.get("AURELIA_BINARY", "aurelia"))
     ap.add_argument("--network", default="testnet")
-    ap.add_argument("--wallet", required=True, help="operator wallet file (encrypted preferred)")
+    ap.add_argument("--wallet", required=True, help="operator wallet file (encrypted: use --password-stdin)")
     ap.add_argument("--storage", default=None, help="node storage dir for the wallet's chain view")
+    ap.add_argument("--password-stdin", action="store_true",
+                    help="pass '-' as the CLI password arg so the node reads the "
+                         "wallet password from a hidden prompt (requires --storage)")
     ap.add_argument("--to", required=True, help="recipient address (exact string)")
     ap.add_argument("--amount", type=int, required=True, help="amount in atomic units")
     ap.add_argument("--max-amount", type=int, default=100000,
@@ -54,6 +60,13 @@ def main(argv=None):
     if args.amount <= 0 or args.amount > args.max_amount:
         print(f"REFUSED: amount {args.amount} outside (0, {args.max_amount}]")
         return 1
+    if args.password_stdin and not args.storage:
+        print("REFUSED: --password-stdin requires --storage (CLI positional "
+              "layout: send <wallet> <to> <amount> [storage] [password])")
+        return 1
+    if Path(args.state_file).is_symlink():
+        print(f"REFUSED: state file {args.state_file} is a symlink")
+        return 1
 
     state = load_state(args.state_file)
     last = state.get("payouts", {}).get(args.to)
@@ -67,6 +80,8 @@ def main(argv=None):
            args.wallet, args.to, str(args.amount)]
     if args.storage:
         cmd.append(args.storage)
+    if args.password_stdin:
+        cmd.append("-")
     print("command:", " ".join(cmd))
 
     live_ok = (args.live and os.environ.get("AURELIA_FAUCET_LIVE") == "1"
