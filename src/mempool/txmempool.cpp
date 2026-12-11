@@ -224,6 +224,46 @@ bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
     return true;
 }
 
+uint64_t TxMempool::estimate_fee_per_kb(const CoinsView& view, size_t target_blocks,
+                                        size_t block_budget_bytes) const {
+    if (target_blocks == 0 || block_budget_bytes == 0) return 0;
+    std::vector<std::pair<uint64_t, size_t>> priced; // (fee_per_kb, serialized size)
+    priced.reserve(txs_.size());
+    for (const auto& [txid, tx] : txs_) {
+        (void)txid;
+        unsigned __int128 in_sum = 0;
+        bool complete = true;
+        for (const auto& in : tx.inputs) {
+            const Coin* coin = view.get(in.previous);
+            if (!coin) {
+                complete = false;
+                break;
+            }
+            in_sum += coin->value;
+        }
+        if (!complete) continue;
+        unsigned __int128 out_sum = 0;
+        for (const auto& out : tx.outputs) out_sum += out.value;
+        if (out_sum > in_sum) continue;
+        const size_t bytes = tx.serialized_size();
+        if (!bytes) continue;
+        const uint64_t per_kb = static_cast<uint64_t>((in_sum - out_sum) * 1024 / bytes);
+        priced.push_back({per_kb, bytes});
+    }
+    if (priced.empty()) return 0;
+    std::sort(priced.begin(), priced.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    const size_t budget = target_blocks * block_budget_bytes;
+    size_t accumulated = 0;
+    uint64_t estimate = priced.back().first;
+    for (const auto& [rate, bytes] : priced) {
+        accumulated += bytes;
+        estimate = rate;
+        if (accumulated >= budget) break;
+    }
+    return estimate;
+}
+
 TxMempool::FeeStats TxMempool::fee_stats(const CoinsView& view) const {
     FeeStats stats;
     std::vector<uint64_t> rates;

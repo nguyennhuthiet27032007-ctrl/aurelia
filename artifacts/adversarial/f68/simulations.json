@@ -134,6 +134,32 @@
         "shock_start_block": 1003
       }
     },
+    "asert_halflife_sweep_-50pct": {
+      "48": {
+        "blocks_simulated": 17233,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": 175,
+        "shock_start_block": 4320
+      },
+      "96": {
+        "blocks_simulated": 17185,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": 290,
+        "shock_start_block": 4320
+      },
+      "192": {
+        "blocks_simulated": 17089,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": 524,
+        "shock_start_block": 4320
+      },
+      "384": {
+        "blocks_simulated": 16897,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": 995,
+        "shock_start_block": 4320
+      }
+    },
     "timestamp_manipulation_bound": {
       "aur-diff-1": "observed clamped to [span/4, 4*span] => <=4x target shift per 2016-block boundary; MTP+future rules bound forged timestamps",
       "asert": "per-block exponential toward anchor schedule; forged timestamps shift target gradually within MTP/future bounds",

@@ -18,6 +18,7 @@ class NodeContext;
 struct RpcRequestHead {
     std::string method;
     std::string target;
+    std::string query;
     std::string authorization;
 };
 bool parse_rpc_request_head(const std::string& headers, RpcRequestHead& out);

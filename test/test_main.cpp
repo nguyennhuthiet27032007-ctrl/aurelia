@@ -2492,6 +2492,10 @@ static void test_mempool_fee_stats() {
     CHECK(stats.min_fee_per_kb == std::min(r1, r2));
     CHECK(stats.max_fee_per_kb == std::max(r1, r2));
     CHECK(stats.median_fee_per_kb == std::max(r1, r2));
+    // F68 fee estimation: tiny budget -> highest rate; huge target -> lowest.
+    CHECK(pool.estimate_fee_per_kb(chain.utxo(), 1, 1) == std::max(r1, r2));
+    CHECK(pool.estimate_fee_per_kb(chain.utxo(), 10, 100000) == std::min(r1, r2));
+    CHECK(TxMempool().estimate_fee_per_kb(chain.utxo(), 6, 1000000) == 0);
     // F68 anti-flood policy: below the load threshold any fee passes;
     // above it, low fee-rate transactions are rejected, high fee-rate pass.
     {

@@ -49,3 +49,18 @@ Xác nhận kỳ vọng cho k block = k × interval (bảng ở báo cáo chính
 ## Giới hạn của các số trên
 
 Single-host, single-thread (trừ miner đa luồng cục bộ), build Release chưa tối ưu vi kiến trúc, chưa có GPU miner (GPU NOT TESTED — chưa tồn tại implementation), chưa có ASIC. Các so sánh "vượt Bitcoin" trong báo cáo F68 chính chỉ dùng các số cùng điều kiện này và ghi rõ hạng mục nào là định tính (đã triển khai) so với định lượng (đã đo).
+
+## Iteration notes (post-initial measurements)
+
+- **ASERT halflife sweep** (`scripts/f68_simulations.py` →
+  `artifacts/adversarial/f68/simulations.json`): recovery after −50%
+  hashrate shock = 175 blocks @48, **290 @96 (chosen)**, 524 @192, 995 @384.
+  96 blocks (≈12,8 giờ ở 480s) giữ lại vì halflife ngắn hơn nhạy hơn với
+  nhiễu timestamp ngắn hạn trong khi lợi ích hồi phục thêm ~1 ngày không
+  đáng kể so với rủi ro dao động.
+- **Mempool fee estimation** (`/feeestimate`, RPC): ước lượng từ phân phối
+  phí suất thực trong mempool tại thời điểm truy vấn; mempool rỗng → 0.
+  Đã kiểm chứng sống trên bản copy (endpoint + 400 khi tham số sai).
+- Các cải tiến vòng 3–4 (orphan pool, RBF-lite, fee-under-load, /metrics,
+  miner mempool-sync) không làm thay đổi các số đo cốt lõi ở trên (hash/
+  chữ ký không đổi); suite sau vòng 4: 10.725 checks, 0 failures.

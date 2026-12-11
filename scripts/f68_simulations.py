@@ -42,7 +42,7 @@ def interval_model():
 
 
 # ---------------- difficulty algorithms ----------------
-def simulate_difficulty(kind, T, trace):
+def simulate_difficulty(kind, T, trace, halflife_blocks=96):
     """Block-step simulation. Difficulty D = pow_limit/target (>=1).
     Expected interval = T * D / hashrate_factor. Deterministic fluid model
     (no Poisson noise): each block advances time by its expected interval.
@@ -96,7 +96,7 @@ def simulate_difficulty(kind, T, trace):
                 log_target = min(max(log_target, pow_log - 32), pow_log)
                 anchor_t, anchor_h, anchor_log = t, h, log_target
         elif kind == "asert":
-            halflife_s = 96 * T
+            halflife_s = halflife_blocks * T
             expected = (h - anchor_h) * T
             actual = t - anchor_t
             # Exponential anchor controller: one bit easier per halflife of
@@ -143,6 +143,10 @@ def difficulty_model():
     for name, trace in scenarios.items():
         out[name] = {kind: simulate_difficulty(kind, T, trace)
                      for kind in ("aur-diff-1", "asert", "lwma")}
+    out["asert_halflife_sweep_-50pct"] = {
+        str(hl): simulate_difficulty("asert", T, scenarios["hashrate_-50%_from_day30"], halflife_blocks=hl)
+        for hl in (48, 96, 192, 384)
+    }
     out["timestamp_manipulation_bound"] = {
         "aur-diff-1": "observed clamped to [span/4, 4*span] => <=4x target shift per 2016-block boundary; MTP+future rules bound forged timestamps",
         "asert": "per-block exponential toward anchor schedule; forged timestamps shift target gradually within MTP/future bounds",

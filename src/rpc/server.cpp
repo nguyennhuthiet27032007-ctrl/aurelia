@@ -79,7 +79,10 @@ bool parse_rpc_request_head(const std::string& headers, RpcRequestHead& out) {
     std::string version;
     if (!(rl >> out.method >> out.target >> version)) return false;
     const size_t q = out.target.find('?');
-    if (q != std::string::npos) out.target = out.target.substr(0, q);
+    if (q != std::string::npos) {
+        out.query = out.target.substr(q + 1);
+        out.target = out.target.substr(0, q);
+    }
     (void)find_header_value(headers, "authorization", out.authorization);
     return !out.method.empty() && !out.target.empty();
 }
@@ -100,7 +103,7 @@ static void endpoint_limit(const std::string& target, std::string& cls, double& 
         refill = 5.0;
     } else if (target == "/" || target == "/info" || target == "/health" ||
                target == "/blockcount" || target == "/mempool" || target == "/mempoolstats" ||
-               target == "/metrics" || target == "/stats") {
+               target == "/feeestimate" || target == "/metrics" || target == "/stats") {
         cls = "light";
         burst = 300.0;
         refill = 50.0;
@@ -255,7 +258,7 @@ static ChainStats compute_chain_stats(NodeContext& node) {
 }
 
 static std::pair<int, std::string> route(NodeContext& node, const std::string& method,
-                                         const std::string& path) {
+                                         const std::string& path, const std::string& query = "") {
     if (method != "GET") return {405, "{\"error\":\"method not allowed\"}"};
     const ConsensusParams& params = node.chain().params();
     const BlockHeader& tip = node.chain().tip().header;
@@ -296,6 +299,34 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
            << ",\"min_fee_per_kb\":" << stats.min_fee_per_kb
            << ",\"median_fee_per_kb\":" << stats.median_fee_per_kb
            << ",\"max_fee_per_kb\":" << stats.max_fee_per_kb << "}";
+        return {200, os.str()};
+    }
+    if (path == "/feeestimate") {
+        // F68: mempool-based fee-rate estimate for confirmation within
+        // `blocks` blocks (default 6). Observer-only; estimate quality
+        // depends on current mempool depth (0 when empty).
+        size_t target_blocks = 6;
+        const std::string key = "blocks=";
+        const size_t pos = query.find(key);
+        if (pos != std::string::npos) {
+            try {
+                target_blocks = std::stoul(query.substr(pos + key.size()));
+            } catch (...) {
+                return {400, "{\"error\":\"bad blocks parameter\"}"};
+            }
+            if (target_blocks == 0 || target_blocks > 1008) {
+                return {400, "{\"error\":\"blocks out of range 1..1008\"}"};
+            }
+        }
+        const auto stats = node.mempool().fee_stats(node.chain().utxo());
+        const uint64_t estimate =
+            node.mempool().estimate_fee_per_kb(node.chain().utxo(), target_blocks,
+                                                params.max_block_weight);
+        std::ostringstream os;
+        os << "{\"blocks\":" << target_blocks
+           << ",\"fee_per_kb\":" << estimate
+           << ",\"mempool_count\":" << stats.count
+           << ",\"orphans\":" << node.mempool().orphan_count() << "}";
         return {200, os.str()};
     }
     if (path == "/metrics") {
@@ -893,7 +924,7 @@ void RpcServer::handle_client(TcpConnection& conn) {
         std::pair<int, std::string> result;
         {
             std::lock_guard<std::recursive_mutex> lock(node_.mutex());
-            result = route(node_, method, target);
+            result = route(node_, method, target, head.query);
         }
         (void)send_http(conn, result.first, result.second, err);
 }

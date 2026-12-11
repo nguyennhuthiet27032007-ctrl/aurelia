@@ -30,6 +30,12 @@ public:
         uint64_t max_fee_per_kb = 0;
     };
     FeeStats fee_stats(const CoinsView& view) const;
+    // F68 fee estimation: fee-per-KB rate at which `target_blocks` worth
+    // of higher-paying mempool transactions (priced against `view`) would
+    // fill `block_budget_bytes` each. Returns 0 for an empty/unpriceable
+    // mempool. Policy/observability only.
+    uint64_t estimate_fee_per_kb(const CoinsView& view, size_t target_blocks,
+                                 size_t block_budget_bytes) const;
     size_t total_bytes() const { return total_bytes_; }
     // F68 anti-flood policy (NOT consensus): when the mempool is nearly
     // full, only transactions paying at least kMinFeePerKbUnderLoad
