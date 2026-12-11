@@ -32,8 +32,10 @@
 #include "crypto/hash.h"
 #include "init.h"
 #include "kernel/chainstate.h"
+#include "mining/gpu_miner.h"
 #include "mining/miner.h"
 #include "net/iblt.h"
+#include "net/sync_tuning.h"
 #include "net/net.h"
 #include "node/blockstorage.h"
 #include "node/context.h"
@@ -136,6 +138,8 @@ static void print_usage(const char* argv0) {
               << "  " << argv0 << " wallet send <wallet> <to_address> <amount> [storage] [password]\n"
               << " txbroadcast <host> <port> <wallet> <to_address> <amount> [storage] [password]\n"
               << "  " << argv0 << " mine <blocks> <wallet> [storage] [password]\n"
+              << "  " << argv0 << " poolserve <port> <storage> <wallet> [password]\n"
+              << "  " << argv0 << " poolmine <host> <port>\n"
               << "  " << argv0 << " snapshot export <storage> <outdir>\n"
               << "  " << argv0 << " snapshot import <bundle_dir> <storage>\n";
 }
@@ -904,6 +908,42 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
                 (void)send_net_message(conn, NetMessageType::kSketch, encode_iblt_sketch(sk),
                                        err);
             }
+        } else if (msg.type == NetMessageType::kSketchBack) {
+            // F79 bidirectional sketch: recover what the requester holds
+            // that we lack, and back-fetch it via the normal kGetData flow
+            // (answers arrive as ordinary kTx messages in this loop).
+            IbltSketch sk;
+            std::string derr;
+            if (!decode_iblt_sketch(msg.payload, sk, derr)) {
+                if ((peer_score -= 15) <= 0) {
+                    std::cerr << "peer score exhausted (malformed sketch back)\n";
+                    { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                    ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                    break;
+                }
+                continue;
+            }
+            std::vector<Hash256> mine;
+            {
+                std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                mine = node.mempool().txids();
+            }
+            iblt_subtract(sk, mine);
+            std::vector<Hash256> rec;
+            if (iblt_decode(sk, rec)) {
+                std::vector<Hash256> want;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                    for (const auto& id : rec) {
+                        if (!node.mempool().get(id)) want.push_back(id);
+                    }
+                }
+                if (want.size() > 2000) want.resize(2000);
+                if (!want.empty()) {
+                    (void)send_net_message(conn, NetMessageType::kGetData,
+                                           encode_inventory(want), err);
+                }
+            }
         } else if (msg.type == NetMessageType::kGetData) {
             std::vector<Hash256> txids;
             std::string derr;
@@ -1225,6 +1265,32 @@ static std::vector<Transaction> select_mining_txs(NodeContext& node, const Conse
 // transport error — returns false and the caller uses the plain
 // inventory request. The sketch reply is consumed exactly once either
 // way, so connection state stays in sync with the peer.
+// F79: while reading tx answers during a mempool pull, the peer may
+// first send its own kGetData back-request (bidirectional sketch).
+// Serve it from our mempool and let the caller keep reading answers.
+static bool serve_interleaved_getdata(TcpConnection& conn, NodeContext& node,
+                                      const NetMessage& msg, std::string& err) {
+    if (msg.type != NetMessageType::kGetData) return true;
+    std::vector<Hash256> ids;
+    std::string derr;
+    if (!decode_inventory(msg.payload, ids, derr)) return true;
+    for (const auto& id : ids) {
+        std::optional<Transaction> tx;
+        {
+            std::lock_guard<std::recursive_mutex> lock(node.mutex());
+            if (const Transaction* t = node.mempool().get(id)) tx = *t;
+        }
+        if (tx) {
+            if (!send_net_message(conn, NetMessageType::kTx, tx->serialize_full(), err)) {
+                return false;
+            }
+        } else {
+            if (!send_net_message(conn, NetMessageType::kTxNotFound, {}, err)) return false;
+        }
+    }
+    return true;
+}
+
 static bool try_iblt_pull(TcpConnection& conn, NodeContext& node,
                           const std::function<bool(NetMessage&, std::string&)>& recv_fn,
                           std::vector<Hash256>& want_out, std::string& err) {
@@ -1257,11 +1323,23 @@ static bool try_iblt_pull(TcpConnection& conn, NodeContext& node,
         if (msg.type != NetMessageType::kSketch) return false;
         IbltSketch sk;
         if (!decode_iblt_sketch(msg.payload, sk, err)) return false;
+        const size_t sketch_cells = sk.cells.size();
         iblt_subtract(sk, mine);
         std::vector<Hash256> recovered;
         if (iblt_decode(sk, recovered)) {
             for (const auto& id : recovered) {
                 if (!node.mempool().get(id)) want_out.push_back(id);
+            }
+            // F79 bidirectional: sketch our own set at the same cell
+            // count so the peer can recover what we hold that it lacks.
+            // Sent BEFORE the caller's kGetData, so the peer's kGetData
+            // back-request arrives first on the wire and is served
+            // interleaved while reading our tx answers.
+            if (mine.size() >= 1024) {
+                IbltSketch back = iblt_build(mine, sketch_cells);
+                std::string serr;
+                (void)send_net_message(conn, NetMessageType::kSketchBack,
+                                       encode_iblt_sketch(back), serr);
             }
             return true;
         }
@@ -1333,9 +1411,15 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
             if (!want.empty() &&
                 send_net_message(conn, NetMessageType::kGetData, encode_inventory(want), ierr)) {
                 size_t admitted = 0;
-                for (size_t i = 0; i < want.size(); ++i) {
+                size_t answers = 0;
+                while (answers < want.size()) {
                     NetMessage tm;
                     if (!conn.recv_message(tm, ierr)) break;
+                    if (tm.type == NetMessageType::kGetData) {
+                        if (!serve_interleaved_getdata(conn, node, tm, ierr)) break;
+                        continue;
+                    }
+                    ++answers;
                     if (tm.type == NetMessageType::kTxNotFound) continue;
                     if (tm.type != NetMessageType::kTx) break;
                     Transaction tx;
@@ -2086,14 +2170,12 @@ static bool fetch_block_range(TcpConnection& conn, NodeContext& node,
                               const HelloPayload& remote,
                               const std::shared_ptr<PeerBookState>& book,
                               const std::vector<BlockHeader>& headers, uint64_t batch_start,
-                              uint64_t h0, uint64_t h1, std::vector<Block>& out_blocks,
-                              std::string& err) {
+                              uint64_t h0, uint64_t h1, size_t pipeline_in,
+                              std::vector<Block>& out_blocks, std::string& err) {
     out_blocks.clear();
-    size_t pipeline = 8;
-    if (const char* pe = std::getenv("AURELIA_SYNC_PIPELINE")) {
-        const long v = std::strtol(pe, nullptr, 10);
-        pipeline = v < 1 ? 1 : (v > 64 ? 64 : static_cast<size_t>(v));
-    }
+    // Caller computes the effective window (env override > measured-RTT
+    // adaptive > default 8); 0 keeps the legacy default here.
+    size_t pipeline = pipeline_in ? pipeline_in : 8;
     if (remote.version < 6) pipeline = 1;
         for (uint64_t base = h0; base <= h1;) {
             const size_t window =
@@ -2335,6 +2417,8 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         return false;
     }
     std::cout << "peer height=" << remote.height << " local=" << node.chain_height() << "\n";
+    double measured_rtt_ms = -1; // F79: first headers round trip, drives adaptive sizing
+    bool sync_tuning_logged = false;
     while (static_cast<uint64_t>(node.chain_height()) < remote.height) {
         uint64_t start = static_cast<uint64_t>(node.chain_height()) + 1;
         if (node.chain_height() > 0) {
@@ -2405,9 +2489,15 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         }
         Writer w;
         w.u64(start);
+        const auto hdr_t0 = std::chrono::steady_clock::now();
         if (!send_net_message(conn, NetMessageType::kGetHeaders, w.take(), err)) return false;
         NetMessage msg;
         if (!recv_skip_gossip(conn, msg, err, book)) return false;
+        if (measured_rtt_ms < 0) {
+            measured_rtt_ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - hdr_t0)
+                                  .count();
+        }
         if (msg.type != NetMessageType::kHeaders) {
             err = "unexpected message type";
             return false;
@@ -2431,13 +2521,28 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         // inject a fork. Buffering is bounded (<=3 completed chunks);
         // extra-connection failures degrade to fewer workers (min 1).
         // AURELIA_SYNC_PARALLEL=0 restores the single-connection path.
+        // F79: effective pipeline window + worker count — env override
+        // wins, else measured-RTT adaptive sizing, else defaults.
+        size_t pipeline = 8;
+        if (const char* pe = std::getenv("AURELIA_SYNC_PIPELINE")) {
+            const long v = std::strtol(pe, nullptr, 10);
+            pipeline = v < 1 ? 1 : (v > 64 ? 64 : static_cast<size_t>(v));
+        } else if (measured_rtt_ms > 0) {
+            pipeline = adaptive_pipeline_window(measured_rtt_ms);
+        }
         size_t parallel_workers = 1;
         if (remote.version >= 6 && batch_end + 1 - start > 64) {
-            parallel_workers = 4;
+            parallel_workers = adaptive_worker_count(measured_rtt_ms, batch_end + 1 - start);
             if (const char* pe = std::getenv("AURELIA_SYNC_PARALLEL")) {
                 const long v = std::strtol(pe, nullptr, 10);
                 parallel_workers = v < 1 ? 1 : (v > 8 ? 8 : static_cast<size_t>(v));
             }
+            if (parallel_workers == 0) parallel_workers = 1;
+        }
+        if (measured_rtt_ms > 0 && !sync_tuning_logged) {
+            std::cout << "sync: rtt~" << static_cast<long>(measured_rtt_ms)
+                      << "ms pipeline=" << pipeline << " workers=" << parallel_workers << "\n";
+            sync_tuning_logged = true;
         }
         auto accept_one = [&](const Block& b, uint64_t h) -> int {
             // 0 = ChainState uses the current system time for the future check.
@@ -2451,7 +2556,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         if (parallel_workers == 1) {
             std::vector<Block> blocks;
             if (!fetch_block_range(conn, node, remote, book, headers, start, start, batch_end,
-                                   blocks, err)) {
+                                   pipeline, blocks, err)) {
                 return false;
             }
             for (size_t i = 0; i < blocks.size(); ++i) {
@@ -2469,7 +2574,8 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
             std::atomic<uint64_t> next_h{start};
             std::atomic<bool> failed{false};
             std::string first_err;
-            auto fetch_worker = [&](TcpConnection& wconn, const HelloPayload& wremote) {
+            auto fetch_worker = [&](TcpConnection& wconn, const HelloPayload& wremote,
+                                    const std::string& book_key) {
                 while (!failed.load(std::memory_order_relaxed)) {
                     uint64_t h0 = 0;
                     {
@@ -2490,7 +2596,14 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                     std::vector<Block> blocks;
                     std::string werr;
                     const bool ok = fetch_block_range(wconn, node, wremote, nullptr, headers,
-                                                      start, h0, h1, blocks, werr);
+                                                      start, h0, h1, pipeline, blocks, werr);
+                    // F79: score this endpoint in the book (success/failure).
+                    if (book && !book_key.empty()) {
+                        std::lock_guard<std::mutex> lk(book->mutex);
+                        double& q = book->quality[book_key];
+                        if (q == 0.0) q = 0.5;
+                        q = ok ? std::min(1.0, q + 0.05) : std::max(0.0, q - 0.25);
+                    }
                     {
                         std::lock_guard<std::mutex> lk(mtx);
                         if (!ok && !failed.load(std::memory_order_relaxed)) {
@@ -2509,6 +2622,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
             struct WorkerConn {
                 TcpConnection conn;
                 HelloPayload remote;
+                std::string book_key; // endpoint_key for quality scoring (F79)
             };
             std::vector<std::unique_ptr<WorkerConn>> extra_conns;
             // F78: candidate extra endpoints — AURELIA_SYNC_EXTRA_PEERS
@@ -2537,8 +2651,22 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                     }
                 }
                 if (book) {
-                    std::lock_guard<std::mutex> lk(book->mutex);
-                    for (const auto& entry : book->known) {
+                    // F79: best-quality book peers first (existing quality
+                    // scores, default 0.5); ties break by endpoint string.
+                    std::vector<std::pair<double, std::string>> scored;
+                    {
+                        std::lock_guard<std::mutex> lk(book->mutex);
+                        for (const auto& entry : book->known) {
+                            auto it = book->quality.find(entry);
+                            scored.emplace_back(it != book->quality.end() ? it->second : 0.5,
+                                                entry);
+                        }
+                    }
+                    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+                        return a.first != b.first ? a.first > b.first : a.second < b.second;
+                    });
+                    for (const auto& [q, entry] : scored) {
+                        (void)q;
                         if (extra_endpoints.size() >= 8) break;
                         std::string ehost;
                         uint16_t eport = 0;
@@ -2564,12 +2692,14 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                 if (book) hello.version = 7;
                 if (!perform_hello(wc->conn, hello, wc->remote, herr)) break;
                 if (wc->remote.chain_id != params.chain_id) break;
+                wc->book_key = endpoint_key(ehost, eport);
                 extra_conns.push_back(std::move(wc));
             }
             std::vector<std::thread> workers;
-            workers.emplace_back([&] { fetch_worker(conn, remote); });
+            workers.emplace_back([&] { fetch_worker(conn, remote, ""); });
             for (auto& wc : extra_conns) {
-                workers.emplace_back([&, wc = wc.get()] { fetch_worker(wc->conn, wc->remote); });
+                workers.emplace_back(
+                    [&, wc = wc.get()] { fetch_worker(wc->conn, wc->remote, wc->book_key); });
             }
             bool sync_failed = false;
             uint64_t accept_h = start;
@@ -2666,9 +2796,19 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                         if (!send_net_message(conn, NetMessageType::kGetData, encode_inventory(batch), err)) break;
                         bool batch_ok = true;
                         bool& desync = pull_desync;
-                        for (size_t k = 0; k < batch.size(); ++k) {
+                        size_t batch_answers = 0;
+                        while (batch_answers < batch.size()) {
                             NetMessage tm;
                             if (!recv_skip_gossip(conn, tm, err, book)) { batch_ok = false; desync = true; break; }
+                            if (tm.type == NetMessageType::kGetData) {
+                                if (!serve_interleaved_getdata(conn, node, tm, err)) {
+                                    batch_ok = false;
+                                    desync = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            ++batch_answers;
                             if (tm.type == NetMessageType::kTxNotFound) continue;
                             if (tm.type != NetMessageType::kTx) { batch_ok = false; desync = true; break; }
                             Transaction tx;
@@ -2708,6 +2848,243 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         }
     }
     return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// F79 mining-pool relay (v1: job distribution + full-solution submit, no
+// share accounting). poolserve holds a node + wallet, builds templates
+// from its mempool, and broadcasts them to connected poolmine workers
+// under a dedicated framing magic. Workers search (GPU when available,
+// CPU PowSearcher otherwise) and submit winning nonces; the pool
+// re-verifies PoW and accepts through the normal persist path, so a
+// worker can waste work but never inject an invalid block. The pool
+// channel is unauthenticated in v1 — run it on a trusted network; the
+// PoW check is the security boundary for block validity.
+// ---------------------------------------------------------------------------
+constexpr uint32_t kPoolMagic = 0x4C4F4F50u; // "POOL" framing domain
+
+struct PoolMinerConn {
+    std::unique_ptr<TcpConnection> conn;
+    std::mutex send_mtx;
+};
+
+struct PoolServeState {
+    explicit PoolServeState(const ConsensusParams& p) : params(p), node(p) {}
+    const ConsensusParams& params;
+    NodeContext node;
+    WalletKey wallet;
+    std::mutex miners_mtx;
+    std::vector<std::shared_ptr<PoolMinerConn>> miners;
+    std::mutex job_mtx;
+    Block last_job;
+    Bytes last_job_payload; // u64 height || encode_block_payload(last_job)
+    uint64_t last_job_height = 0;
+};
+
+static bool pool_make_job(PoolServeState& st) {
+    Block job;
+    uint64_t height = 0;
+    {
+        std::lock_guard<std::recursive_mutex> lk(st.node.mutex());
+        std::vector<Transaction> txs = select_mining_txs(st.node, st.params);
+        const uint64_t ts =
+            st.node.chain().tip().header.timestamp + st.params.block_interval_seconds;
+        job = create_block(st.params, st.node.chain(), st.wallet.locking_script, txs, ts);
+        height = st.node.chain_height() + 1;
+    }
+    Bytes payload;
+    {
+        Writer w;
+        w.u64(height);
+        w.bytes(encode_block_payload(job));
+        payload = w.take();
+    }
+    {
+        std::lock_guard<std::mutex> lk(st.job_mtx);
+        st.last_job = job;
+        st.last_job_payload = payload;
+        st.last_job_height = height;
+    }
+    std::vector<std::shared_ptr<PoolMinerConn>> snapshot;
+    {
+        std::lock_guard<std::mutex> lk(st.miners_mtx);
+        snapshot = st.miners;
+    }
+    for (auto& m : snapshot) {
+        std::lock_guard<std::mutex> slk(m->send_mtx);
+        std::string serr;
+        (void)send_net_message(*m->conn, NetMessageType::kPoolJob, payload, serr);
+    }
+    return true;
+}
+
+static int cmd_poolserve(uint16_t port, const std::string& storage_path,
+                         const std::string& wallet_path, const std::string& password) {
+    const ConsensusParams& params = active_params();
+    auto st = std::make_shared<PoolServeState>(params);
+    std::string err;
+    if (!load_wallet_auto(wallet_path, password, st->wallet, err)) {
+        std::cerr << "poolserve: wallet load failed: " << err << "\n";
+        return 1;
+    }
+    const bool ok = storage_path.empty() ? st->node.initialize(err)
+                                         : st->node.initialize_with_storage(storage_path, err);
+    if (!ok) {
+        std::cerr << "poolserve: init failed: " << err << "\n";
+        return 1;
+    }
+    TcpListener listener;
+    if (!listener.listen(port, err)) {
+        std::cerr << "poolserve: listen failed: " << err << "\n";
+        return 1;
+    }
+    pool_make_job(*st);
+    std::cout << "poolserve: listening port=" << port << " height=" << st->node.chain_height()
+              << " (pool relay v1, unauthenticated — trusted network only)\n";
+    while (!g_shutdown) {
+        auto miner = std::make_shared<PoolMinerConn>();
+        miner->conn = std::make_unique<TcpConnection>();
+        if (!listener.accept(*miner->conn, err)) {
+            if (!listener.is_open()) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        std::thread([st, miner]() {
+            miner->conn->set_network_magic(kPoolMagic);
+            {
+                std::lock_guard<std::mutex> lk(st->miners_mtx);
+                st->miners.push_back(miner);
+            }
+            {
+                Bytes payload;
+                {
+                    std::lock_guard<std::mutex> lk(st->job_mtx);
+                    payload = st->last_job_payload;
+                }
+                if (!payload.empty()) {
+                    std::lock_guard<std::mutex> slk(miner->send_mtx);
+                    std::string serr;
+                    (void)send_net_message(*miner->conn, NetMessageType::kPoolJob, payload, serr);
+                }
+            }
+            while (!g_shutdown) {
+                NetMessage msg;
+                std::string rerr;
+                if (!miner->conn->recv_message(msg, rerr)) break;
+                if (msg.type != NetMessageType::kPoolSubmit) continue;
+                uint64_t height = 0;
+                uint64_t nonce = 0;
+                bool okp = msg.payload.size() == 16;
+                if (okp) {
+                    try {
+                        Reader r(msg.payload);
+                        height = r.u64();
+                        nonce = r.u64();
+                    } catch (const SerializeError&) {
+                        okp = false;
+                    }
+                }
+                bool accepted = false;
+                if (okp) {
+                    Block job;
+                    uint64_t job_h = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(st->job_mtx);
+                        job = st->last_job;
+                        job_h = st->last_job_height;
+                    }
+                    if (height == job_h) {
+                        job.header.nonce = nonce;
+                        if (hash_meets_target(job.header.hash(), job.header.target)) {
+                            std::string aerr;
+                            accepted = st->node.accept_block_persist(job, 0, aerr);
+                            if (accepted) {
+                                std::cout << "poolserve: accepted block height=" << height
+                                          << " nonce=" << nonce << "\n";
+                            }
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> slk(miner->send_mtx);
+                    std::string serr;
+                    Bytes ack{static_cast<uint8_t>(accepted ? 1 : 0)};
+                    (void)send_net_message(*miner->conn, NetMessageType::kPoolAck, ack, serr);
+                }
+                if (accepted) pool_make_job(*st);
+            }
+            {
+                std::lock_guard<std::mutex> lk(st->miners_mtx);
+                auto& v = st->miners;
+                v.erase(std::remove(v.begin(), v.end(), miner), v.end());
+            }
+        }).detach();
+    }
+    return 0;
+}
+
+static int cmd_poolmine(const std::string& host, uint16_t port) {
+    TcpConnection conn;
+    std::string err;
+    if (!conn.connect_to(host, port, err)) {
+        std::cerr << "poolmine: connect failed: " << err << "\n";
+        return 1;
+    }
+    conn.set_network_magic(kPoolMagic);
+    std::cout << "poolmine: connected " << host << ":" << port
+              << (gpu_miner_available() ? " (GPU search)" : " (CPU search)") << "\n";
+    while (!g_shutdown) {
+        NetMessage msg;
+        if (!conn.recv_message(msg, err)) {
+            std::cerr << "poolmine: connection lost: " << err << "\n";
+            return 1;
+        }
+        if (msg.type != NetMessageType::kPoolJob) continue;
+        uint64_t height = 0;
+        Block job;
+        bool okp = false;
+        try {
+            Reader r(msg.payload);
+            height = r.u64();
+            Bytes rest = r.bytes(r.remaining());
+            okp = decode_block_payload(rest, job);
+        } catch (const SerializeError&) {
+            okp = false;
+        }
+        if (!okp || job.transactions.empty()) continue;
+        uint64_t nonce = 0;
+        bool found = false;
+        if (gpu_miner_available()) {
+            for (uint64_t off = 0;; off += (1ull << 24)) {
+                if (gpu_search_range(job.header, off, 1ull << 24, nullptr, &nonce)) {
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            PowSearcher ps(job.header);
+            for (uint64_t n = 0;; ++n) {
+                if (ps.try_nonce(n)) {
+                    nonce = n;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) continue;
+        Writer w;
+        w.u64(height);
+        w.u64(nonce);
+        if (!send_net_message(conn, NetMessageType::kPoolSubmit, w.take(), err)) return 1;
+        NetMessage ack;
+        if (!conn.recv_message(ack, err)) return 1;
+        const bool accepted = ack.type == NetMessageType::kPoolAck && !ack.payload.empty() &&
+                              ack.payload[0] == 1;
+        std::cout << "poolmine: submitted height=" << height << " nonce=" << nonce
+                  << " result=" << (accepted ? "accepted" : "rejected") << "\n";
+    }
+    return 0;
 }
 
 static int cmd_witness(const std::string& host, uint16_t port, const std::string& txid_hex,
@@ -3052,6 +3429,23 @@ int main(int argc, char** argv) {
         if (sub == "import") return cmd_snapshot_import(argv[3], argv[4]);
         print_usage(argv[0]);
         return 1;
+    }
+    if (cmd == "poolserve") {
+        if (argc < 5) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[2]));
+        std::string password = wallet_password_arg(argc >= 6 ? argv[5] : "");
+        return cmd_poolserve(port, argv[3], argv[4], password);
+    }
+    if (cmd == "poolmine") {
+        if (argc < 4) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        uint16_t port = static_cast<uint16_t>(std::stoul(argv[3]));
+        return cmd_poolmine(argv[2], port);
     }
     if (cmd == "mine") {
         if (argc < 4) {

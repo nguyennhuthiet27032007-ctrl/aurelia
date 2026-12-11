@@ -24,6 +24,7 @@
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
 #include "net/iblt.h"
+#include "net/sync_tuning.h"
 #include "net/protocol.h"
 #include "node/blockstorage.h"
 #include "rpc/server.h"
@@ -3171,6 +3172,32 @@ static void test_f73_iblt() {
         iblt_subtract(tam, resp);
         std::vector<Hash256> rec;
         CHECK(!iblt_decode(tam, rec)); // residue remains → fallback
+    }
+    // F79 adaptive sync sizing (pure functions).
+    CHECK(adaptive_pipeline_window(-1) == 8);
+    CHECK(adaptive_pipeline_window(0.1) == 2);
+    CHECK(adaptive_pipeline_window(10) == 4);
+    CHECK(adaptive_pipeline_window(50) == 20);
+    CHECK(adaptive_pipeline_window(500) == 32);
+    CHECK(adaptive_worker_count(50, 100) == 5);
+    CHECK(adaptive_worker_count(0.1, 10000) == 1);
+    CHECK(adaptive_worker_count(500, 10000) == 8);
+    CHECK(adaptive_worker_count(50, 64) == 1); // small batches stay sequential
+    // F79 bidirectional codec: each side recovers exactly the ids the
+    // other side holds that it lacks, from sketches at the same size.
+    {
+        const size_t cells = iblt_cells_for(resp.size(), req.size());
+        IbltSketch from_resp = iblt_build(resp, cells);
+        iblt_subtract(from_resp, req);
+        std::vector<Hash256> resp_only;
+        CHECK(iblt_decode(from_resp, resp_only));
+        IbltSketch from_req = iblt_build(req, cells);
+        iblt_subtract(from_req, resp);
+        std::vector<Hash256> req_only;
+        CHECK(iblt_decode(from_req, req_only));
+        std::set<Hash256> exp_req;
+        for (uint64_t i = 0; i < 37; ++i) exp_req.insert(mkid(5000 + i));
+        CHECK(std::set<Hash256>(req_only.begin(), req_only.end()) == exp_req);
     }
     CHECK(iblt_cells_for(0, 0) >= 512);
     CHECK(iblt_cells_for(1000000, 0) <= 262144);

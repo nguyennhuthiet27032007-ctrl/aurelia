@@ -67,13 +67,27 @@ enum class NetMessageType : uint16_t {
     // anchor is the caller's snapshot/manifest knowledge, never the peer.
     kWitnessReq = 24,
     kWitness = 25,
-    // IBLT sketch mempool reconciliation (F73, Erlay-style one-way pull).
-    // kSketchReq carries our mempool tx count (u64le); the peer answers
-    // either kSketch (IBLT sketch of its mempool, see net/iblt.h) or kInv
-    // (small mempools, where a sketch would cost more than inventory).
-    // Decode failure on the requester falls back to the kInv exchange.
+    // IBLT sketch mempool reconciliation (F73 one-way pull; F76 retry
+    // hint; F79 bidirectional). kSketchReq carries (our mempool tx count,
+    // min-cells hint) as u64le pair (legacy 8-byte form = hint 0); the
+    // peer answers either kSketch (IBLT sketch of its mempool, see
+    // net/iblt.h) or kInv (small/expensive mempools). On successful
+    // decode the requester returns the favor with kSketchBack (its own
+    // sketch at the same cell count) before fetching, and the peer
+    // back-fetches what it lacks via ordinary kGetData. Decode failure
+    // falls back to the kInv exchange.
     kSketchReq = 26,
     kSketch = 27,
+    kSketchBack = 28,
+    // Mining-pool relay (F79): poolserve/poolmine framing lives under a
+    // DIFFERENT network magic (see main.cpp kPoolMagic), so these types
+    // never collide with peer traffic. Job payload: u64 height ||
+    // encode_block_payload(template). Submit payload: u64 height ||
+    // u64 nonce. Ack payload: u8 (1 accepted / 0 rejected). v1 has no
+    // share accounting — full solutions only.
+    kPoolJob = 40,
+    kPoolSubmit = 41,
+    kPoolAck = 42,
 };
 
 struct NetMessage {
