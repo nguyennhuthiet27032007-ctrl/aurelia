@@ -196,6 +196,56 @@ int main() {
                             one.serialized_size(), one.weight(),
                             (4u * 1024 * 1024) / one.serialized_size(),
                             (16u * 1024 * 1024) / one.weight());
+                // F70 end-to-end on a fresh regtest chain: first spend
+                // reveals wk's key, second spend omits the pubkey.
+                {
+                    ChainState rc(rp);
+                    std::string rerr;
+                    if (rc.initialize(rerr)) {
+                        for (int i = 0; i < 205; ++i) {
+                            Block b = create_block(
+                                rp, rc, wk->locking_script, {},
+                                rc.tip().header.timestamp + rp.block_interval_seconds);
+                            rc.accept_block(b, 0, rerr);
+                        }
+                        auto coin_at = [&](uint32_t h) {
+                            const Block* cb = rc.ancestor_at_height(h);
+                            return Coin{cb->transactions[0].outputs[0].value,
+                                        cb->transactions[0].outputs[0].locking_script, h, true};
+                        };
+                        auto spend_at = [&](uint32_t h) {
+                            const Block* cb = rc.ancestor_at_height(h);
+                            Transaction tx;
+                            tx.version = 1;
+                            tx.chain_id = rp.chain_id;
+                            TxInput in;
+                            in.previous = OutPoint{cb->transactions[0].txid(), 0};
+                            tx.inputs.push_back(in);
+                            TxOutput o;
+                            o.value = coin_at(h).value - 1000;
+                            o.locking_script = wk2->locking_script;
+                            tx.outputs.push_back(o);
+                            return tx;
+                        };
+                        Transaction s1 = spend_at(1);
+                        sign_transaction_input(rp, s1, 0, coin_at(1), wk->keypair);
+                        Block b1 = create_block(rp, rc, wk->locking_script, {s1},
+                                                rc.tip().header.timestamp +
+                                                    rp.block_interval_seconds);
+                        const bool ok1 = rc.accept_block(b1, 0, rerr);
+                        Transaction s2 = spend_at(2);
+                        sign_transaction_input(rp, s2, 0, coin_at(2), wk->keypair,
+                                               &rc.revealed_keys());
+                        const bool v2 = validate_transaction(rp, s2, rc.utxo(), rc.height() + 1,
+                                                             rerr, &rc.revealed_keys());
+                        std::printf("revealed-key (F70): first_accept=%d omit_validate=%d pubkey_empty=%d | omit ser=%zu weight=%zu txs/block@16MiWU=%zu | normal ser=%zu weight=%zu\n",
+                                    ok1 ? 1 : 0, v2 ? 1 : 0,
+                                    s2.inputs[0].public_key.empty() ? 1 : 0,
+                                    s2.serialized_size(), s2.weight(),
+                                    (16u * 1024 * 1024) / s2.weight(), s1.serialized_size(),
+                                    s1.weight());
+                    }
+                }
             }
             auto make_spend = [&](uint32_t h) {
                 const Block* cb = chain.ancestor_at_height(h);

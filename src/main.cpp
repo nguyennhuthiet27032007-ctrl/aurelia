@@ -1447,9 +1447,12 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
             (void)op;
             coins.push_back(c);
         }
-        signed_ok = sign_transaction_aggregate(params, tx, coins, wallet.keypair);
+        signed_ok = sign_transaction_aggregate(params, tx, coins, wallet.keypair,
+                                               &node.chain().revealed_keys());
     } else {
-        signed_ok = sign_transaction_input(params, tx, 0, selected[0].second, wallet.keypair);
+        // F70: omit the pubkey when this key was revealed by an earlier spend.
+        signed_ok = sign_transaction_input(params, tx, 0, selected[0].second, wallet.keypair,
+                                           &node.chain().revealed_keys());
     }
     if (!signed_ok) {
         err = "sign failed";

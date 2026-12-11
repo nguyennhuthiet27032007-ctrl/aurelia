@@ -8,6 +8,7 @@
 
 #include "coins/coins.h"
 #include "consensus/biguint.h"
+#include "consensus/validation.h" // RevealedKeys (F70 snapshot v3)
 #include "primitives/block.h"
 
 namespace leveldb {
@@ -65,9 +66,10 @@ public:
     // keyed by append index. load returns false with err cleared when no
     // snapshot exists; err is set when a snapshot exists but is corrupt.
     bool store_utxo_snapshot(uint64_t height_index, const BlockHeader& tip_header,
-                             const BigUInt& chainwork, const CoinsView& utxo, std::string& err);
+                             const BigUInt& chainwork, const CoinsView& utxo,
+                             const RevealedKeys& revealed, std::string& err);
     bool load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_header, BigUInt& chainwork,
-                            CoinsView& utxo, std::string& err) const;
+                            CoinsView& utxo, RevealedKeys& revealed, std::string& err) const;
     // Deletes block bodies and undo records with append index < `index`
     // (hash index entries are kept: hash->height lookups keep working while
     // body reads for pruned heights fail cleanly). Callers must snapshot at

@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "crypto/hash.h"
+#include "script/script.h"
 #include "util/serialize.h"
 
 #include <leveldb/db.h>
@@ -42,6 +43,13 @@ constexpr uint64_t kSnapshotFormatVersion = 1;
 // Absence of the magic means legacy v1 format (migration path in load).
 constexpr uint64_t kSnapshotFormatVersion2 = 2;
 const char kSnapshotMagicV2[] = "AURSNAP2";
+// Snapshot format v3 (F70): like v2, plus a trailing revealed-key index
+// section (commitment -> pubkey) after the coin entries, so a
+// snapshot-seeded node validates omitted-pubkey spends exactly like a
+// full-history node. v2 snapshots load with an empty index (documented
+// limitation: their nodes then require pubkeys for pre-snapshot keys).
+constexpr uint64_t kSnapshotFormatVersion3 = 3;
+const char kSnapshotMagicV3[] = "AURSNAP3";
 const std::string kSnapshotKey = "s";
 const std::string kSnapshotPrevKey = "s_prev";
 const std::string kPruneKey = "meta/prune_through";
@@ -507,7 +515,7 @@ bool BlockStorage::read_undo_at(uint64_t offset,
 
 bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader& tip_header,
                                        const BigUInt& chainwork, const CoinsView& utxo,
-                                       std::string& err) {
+                                       const RevealedKeys& revealed, std::string& err) {
     if (!db_) {
         err = "block storage is not open";
         return false;
@@ -528,11 +536,20 @@ bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader&
     w.compact_size(work_bytes.size());
     w.bytes(work_bytes);
     write_coin_entries(w, entries);
+    // F70 v3 trailing section: revealed-key index (std::map order is
+    // deterministic, so identical states snapshot byte-identically).
+    w.compact_size(revealed.size());
+    for (const auto& [commitment, pubkey] : revealed) {
+        w.compact_size(commitment.size());
+        w.bytes(commitment);
+        w.compact_size(pubkey.size());
+        w.bytes(pubkey);
+    }
     Bytes inner_payload = w.take();
     Bytes compressed = lzss_compress(inner_payload);
     Writer vw;
-    vw.bytes(kSnapshotMagicV2, 8);
-    vw.u64(kSnapshotFormatVersion2);
+    vw.bytes(kSnapshotMagicV3, 8);
+    vw.u64(kSnapshotFormatVersion3);
     vw.bytes(compressed);
     Bytes payload = vw.take();
     const Hash256 sum = sha3_256(payload);
@@ -590,7 +607,8 @@ bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader&
 }
 
 bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_header,
-                                      BigUInt& chainwork, CoinsView& utxo, std::string& err) const {
+                                      BigUInt& chainwork, CoinsView& utxo,
+                                      RevealedKeys& revealed, std::string& err) const {
     err.clear();
     if (!db_) {
         err = "block storage is not open";
@@ -618,12 +636,15 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
             return false;
         }
         Bytes payload;
-        const bool is_v2 = body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV2, 8) == 0;
-        if (is_v2) {
+        const bool is_v3 = body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV3, 8) == 0;
+        const bool is_v2 =
+            !is_v3 && body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV2, 8) == 0;
+        if (is_v2 || is_v3) {
             Reader vr(body);
             vr.bytes(8);
             const uint64_t snap_version = vr.u64();
-            if (snap_version != kSnapshotFormatVersion2) {
+            const uint64_t expected = is_v3 ? kSnapshotFormatVersion3 : kSnapshotFormatVersion2;
+            if (snap_version != expected) {
                 err = "unsupported snapshot format version " + std::to_string(snap_version);
                 return false;
             }
@@ -636,7 +657,7 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
             payload = body;
         }
         Reader r(payload);
-        if (!is_v2) {
+        if (!is_v2 && !is_v3) {
             // Legacy v1 layout starts with its own version u64.
             const uint64_t snap_version = r.u64();
             if (snap_version != kSnapshotFormatVersion) {
@@ -655,7 +676,34 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
         Bytes work_bytes = r.bytes(wlen);
         chainwork = BigUInt::from_bytes_be(work_bytes);
         std::vector<std::pair<OutPoint, Coin>> entries;
-        if (!read_coin_entries(r, entries) || !r.empty()) {
+        if (!read_coin_entries(r, entries)) {
+            err = "snapshot UTXO corrupt";
+            return false;
+        }
+        revealed.clear();
+        if (is_v3) {
+            const size_t count = r.compact_size();
+            if (count > 10000000) {
+                err = "snapshot revealed-key index corrupt";
+                return false;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                const size_t clen = r.compact_size();
+                if (clen != kScriptCommitmentLen) {
+                    err = "snapshot revealed-key commitment corrupt";
+                    return false;
+                }
+                Bytes commitment = r.bytes(clen);
+                const size_t plen = r.compact_size();
+                if (plen > (1u << 20)) {
+                    err = "snapshot revealed-key pubkey corrupt";
+                    return false;
+                }
+                Bytes pubkey = r.bytes(plen);
+                revealed.emplace(std::move(commitment), std::move(pubkey));
+            }
+        }
+        if (!r.empty()) {
             err = "snapshot UTXO corrupt";
             return false;
         }

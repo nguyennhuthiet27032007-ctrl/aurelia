@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 
 #include "coins/coins.h"
@@ -9,18 +10,35 @@
 
 namespace aurelia {
 
+// F70 revealed-key index: locking-script commitment (32 B) -> public key
+// revealed by an earlier spend on the same branch. A spend may then omit
+// the public key from witness (saving 1,952 B per repeat ML-DSA-65 spend)
+// because the key is already public history: the commitment in the
+// locking script still binds the authority, and the signature is verified
+// against the revealed key. Omission is deterministic given the branch:
+// valid iff the commitment was revealed in an earlier block on this
+// branch or by an earlier input of this block. Passing nullptr for the
+// index disables omission based on earlier blocks (legacy callers);
+// reveals earlier in the same tx/block still count, being determined by
+// the tx/block itself rather than by node state.
+using RevealedKeys = std::map<Bytes, Bytes>;
+
 // Validates a non-coinbase transaction against a UTXO view and verifies signatures.
 bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
-                          uint32_t spend_height, std::string& err);
+                          uint32_t spend_height, std::string& err,
+                          const RevealedKeys* revealed = nullptr);
 
 // Applies a fully validated non-coinbase transaction to a UTXO view.
 void apply_transaction(CoinsView& view, const Transaction& tx, uint32_t height);
 
 // Validates all transactions in a block and produces the post-block UTXO view.
 // parent_view must be the UTXO set immediately before this block.
+// parent_revealed/post_revealed carry the F70 revealed-key index across
+// the block boundary (post is written only on successful validation).
 bool validate_block(const ConsensusParams& params, const Block& block, const CoinsView& parent_view,
                     uint32_t height, uint64_t median_time_past, uint64_t now, std::string& err,
-                    CoinsView* post_view = nullptr);
+                    CoinsView* post_view = nullptr, const RevealedKeys* parent_revealed = nullptr,
+                    RevealedKeys* post_revealed = nullptr);
 
 Bytes sighash_preimage(const ConsensusParams& params, const Transaction& tx, size_t input_index,
                        const Coin& spent_coin, uint8_t sig_hash_type);

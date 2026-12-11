@@ -6,6 +6,7 @@
 
 #include "coins/coins.h"
 #include "consensus/params.h"
+#include "consensus/validation.h" // RevealedKeys (F70 omission)
 #include "crypto/signature.h"
 #include "primitives/transaction.h"
 #include "script/script.h"
@@ -39,8 +40,11 @@ Bytes locking_script_for_key(const WalletKey& key);
 
 // Fills signature/public_key/algorithm for one input. The caller must provide the
 // exact Coin being spent so the sighash preimage matches consensus validation.
+// F70: when `revealed` contains this key's commitment mapped to this key's
+// own public key, the pubkey is omitted from witness (already on-chain).
 bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size_t input_index,
-                            const Coin& spent_coin, const KeyPair& key);
+                            const Coin& spent_coin, const KeyPair& key,
+                            const RevealedKeys* revealed = nullptr);
 
 // F69: signs a multi-input spend with ONE aggregate signature (input 0
 // carries signature+public key; inputs 1.. carry empty witness). All
@@ -48,6 +52,7 @@ bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size
 // `spent_coins` must be aligned with tx.inputs. Produces a transaction
 // ~N*5.3 KB smaller than per-input signing for N same-key inputs.
 bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
-                                const std::vector<Coin>& spent_coins, const KeyPair& key);
+                                const std::vector<Coin>& spent_coins, const KeyPair& key,
+                                const RevealedKeys* revealed = nullptr);
 
 } // namespace aurelia

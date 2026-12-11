@@ -927,7 +927,7 @@ static void test_snapshot_anchor_fallback() {
     // script on the snapshot-mined twin keeps the blocks different).
     {
         ChainState snap(p);
-        CHECK(snap.initialize_from_snapshot(95, snap_block[0], snap_work[0], snap_utxo[0], err));
+        CHECK(snap.initialize_from_snapshot(95, snap_block[0], snap_work[0], snap_utxo[0], RevealedKeys{}, err));
         Block snap96;
         CHECK(mine_block(p, snap, key2->locking_script, {}, ts_at(96), 0, 1000000, snap96, err));
         CHECK(snap96.header.target == blocks[95].header.target); // equal expected targets
@@ -943,7 +943,7 @@ static void test_snapshot_anchor_fallback() {
     // the other side's target (re-ground nonce), isolating the target rule.
     {
         ChainState snap(p);
-        CHECK(snap.initialize_from_snapshot(119, snap_block[1], snap_work[1], snap_utxo[1], err));
+        CHECK(snap.initialize_from_snapshot(119, snap_block[1], snap_work[1], snap_utxo[1], RevealedKeys{}, err));
         Block snap120, snap121;
         for (uint32_t h = 120; h <= 121; ++h) {
             Block b;
@@ -2790,6 +2790,194 @@ static void test_f69_pq_capacity() {
     }
 }
 
+// F70: revealed-key omission — after a key's first on-chain spend, later
+// spends may omit the 1,952 B public key; the branch index decides.
+static void test_f70_revealed_keys() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+    auto bob = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+    CHECK(alice && bob);
+    ParsedLockingScript alice_script;
+    CHECK(parse_p2sig_locking_script(alice->locking_script, alice_script));
+
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    for (int i = 0; i < 205; ++i) {
+        Block b = create_block(params(), chain, alice->locking_script, {},
+                               chain.tip().header.timestamp + params().block_interval_seconds);
+        CHECK(chain.accept_block(b, 0, err));
+    }
+    auto mature_alice_coins = [&](const ChainState& c) {
+        std::vector<std::pair<OutPoint, Coin>> out;
+        for (const auto& [op, coin] : c.utxo().coins()) {
+            if (coin.locking_script == alice->locking_script &&
+                coin.height + params().coinbase_maturity_blocks <= c.height() + 1) {
+                out.push_back({op, coin});
+            }
+        }
+        return out;
+    };
+    auto coins = mature_alice_coins(chain);
+    CHECK(coins.size() >= 100);
+    auto spend_from = [&](const std::pair<OutPoint, Coin>& oc, uint64_t fee) {
+        Transaction tx;
+        tx.version = kTxVersion1;
+        tx.chain_id = params().chain_id;
+        TxInput in;
+        in.previous = oc.first;
+        tx.inputs.push_back(in);
+        TxOutput out;
+        out.value = oc.second.value - fee;
+        out.locking_script = bob->locking_script;
+        tx.outputs.push_back(out);
+        return tx;
+    };
+
+    // First spend carries the pubkey and reveals the key on chain.
+    Transaction tx1 = spend_from(coins[0], 1000);
+    CHECK(sign_transaction_input(params(), tx1, 0, coins[0].second, alice->keypair));
+    CHECK(!tx1.inputs[0].public_key.empty());
+    CHECK(chain.revealed_keys().empty());
+    CHECK(mine_and_accept(chain, alice->locking_script, std::vector<Transaction>{tx1}));
+    {
+        auto it = chain.revealed_keys().find(alice_script.commitment);
+        CHECK(it != chain.revealed_keys().end());
+        if (it != chain.revealed_keys().end()) {
+            CHECK(it->second == alice->keypair.public_key);
+        }
+    }
+
+    // Second spend (different coin, same key) omits the pubkey entirely.
+    Transaction tx2 = spend_from(coins[1], 1000);
+    CHECK(sign_transaction_input(params(), tx2, 0, coins[1].second, alice->keypair,
+                                 &chain.revealed_keys()));
+    CHECK(tx2.inputs[0].public_key.empty());
+    CHECK(tx2.weight() < tx1.weight());
+    CHECK(validate_transaction(params(), tx2, chain.utxo(), chain.height() + 1, err,
+                               &chain.revealed_keys()));
+    // Without the branch index the same tx is rejected, as is an index
+    // binding the commitment to the WRONG public key.
+    CHECK(!validate_transaction(params(), tx2, chain.utxo(), chain.height() + 1, err));
+    {
+        RevealedKeys bogus{{alice_script.commitment, bob->keypair.public_key}};
+        CHECK(!validate_transaction(params(), tx2, chain.utxo(), chain.height() + 1, err, &bogus));
+    }
+    CHECK(mine_and_accept(chain, alice->locking_script, std::vector<Transaction>{tx2}));
+
+    // Intra-transaction reveal: input 0 carries the key, input 1 omits
+    // it — valid against an empty (but supplied) branch index.
+    {
+        auto fresh = mature_alice_coins(chain);
+        CHECK(fresh.size() >= 2);
+        Transaction tx;
+        tx.version = kTxVersion1;
+        tx.chain_id = params().chain_id;
+        uint64_t total = 0;
+        for (int i = 0; i < 2; ++i) {
+            TxInput in;
+            in.previous = fresh[static_cast<size_t>(i)].first;
+            tx.inputs.push_back(in);
+            total += fresh[static_cast<size_t>(i)].second.value;
+        }
+        TxOutput out;
+        out.value = total - 1000;
+        out.locking_script = bob->locking_script;
+        tx.outputs.push_back(out);
+        CHECK(sign_transaction_input(params(), tx, 0, fresh[0].second, alice->keypair));
+        CHECK(sign_transaction_input(params(), tx, 1, fresh[1].second, alice->keypair));
+        tx.inputs[1].public_key.clear();
+        RevealedKeys empty_index;
+        CHECK(validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, err,
+                                   &empty_index));
+        // Intra-tx reveal is self-contained: valid even with no branch
+        // index at all (every validator reaches the same verdict).
+        CHECK(validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, err));
+    }
+
+    // Aggregate spend with omitted signer pubkey (key already revealed).
+    {
+        auto fresh = mature_alice_coins(chain);
+        CHECK(fresh.size() >= 2);
+        Transaction tx;
+        tx.version = kTxVersion1;
+        tx.chain_id = params().chain_id;
+        std::vector<Coin> spent;
+        uint64_t total = 0;
+        for (int i = 0; i < 2; ++i) {
+            TxInput in;
+            in.previous = fresh[static_cast<size_t>(i)].first;
+            tx.inputs.push_back(in);
+            spent.push_back(fresh[static_cast<size_t>(i)].second);
+            total += fresh[static_cast<size_t>(i)].second.value;
+        }
+        TxOutput out;
+        out.value = total - 1000;
+        out.locking_script = bob->locking_script;
+        tx.outputs.push_back(out);
+        CHECK(sign_transaction_aggregate(params(), tx, spent, alice->keypair,
+                                         &chain.revealed_keys()));
+        CHECK(tx.inputs[0].public_key.empty());
+        CHECK(validate_transaction(params(), tx, chain.utxo(), chain.height() + 1, err,
+                                   &chain.revealed_keys()));
+        CHECK(mine_and_accept(chain, alice->locking_script, std::vector<Transaction>{tx}));
+    }
+
+    // Fork determinism: on a branch where the key was NOT yet revealed,
+    // the omitted-pubkey spend is invalid; after the revealing spend
+    // lands on that same branch, it becomes valid.
+    {
+        ChainState fork(params());
+        CHECK(fork.initialize(err));
+        for (int i = 0; i < 205; ++i) {
+            Block b = create_block(params(), fork, alice->locking_script, {},
+                                   fork.tip().header.timestamp +
+                                       params().block_interval_seconds);
+            CHECK(fork.accept_block(b, 0, err));
+        }
+        auto fcoins = mature_alice_coins(fork);
+        CHECK(fcoins.size() >= 2);
+        Transaction omit_tx = spend_from(fcoins[1], 1000);
+        CHECK(sign_transaction_input(params(), omit_tx, 0, fcoins[1].second, alice->keypair));
+        omit_tx.inputs[0].public_key.clear();
+        Block early = create_block(params(), fork, alice->locking_script, {omit_tx},
+                                   fork.tip().header.timestamp +
+                                       params().block_interval_seconds);
+        CHECK(!fork.accept_block(early, 0, err));
+        CHECK(err.find("not revealed") != std::string::npos);
+        // Reveal on this branch, then the omitted spend confirms.
+        Transaction reveal_tx = spend_from(fcoins[0], 1000);
+        CHECK(sign_transaction_input(params(), reveal_tx, 0, fcoins[0].second, alice->keypair));
+        Block b206 = create_block(params(), fork, alice->locking_script, {reveal_tx},
+                                  fork.tip().header.timestamp +
+                                      params().block_interval_seconds);
+        CHECK(fork.accept_block(b206, 0, err));
+        Block b207 = create_block(params(), fork, alice->locking_script, {omit_tx},
+                                  fork.tip().header.timestamp +
+                                      params().block_interval_seconds);
+        CHECK(fork.accept_block(b207, 0, err));
+    }
+
+    // Snapshot v3 round-trips the revealed-key index.
+    {
+        const char* path = "build/test_f70_snap.aub";
+        { std::error_code ec; std::filesystem::remove_all(path, ec); }
+        BlockStorage st;
+        CHECK(st.open(path, true, err, params().chain_id));
+        BlockHeader hdr = chain.tip().header;
+        CHECK(st.store_utxo_snapshot(0, hdr, chain.tip_chainwork(), chain.utxo(),
+                                     chain.revealed_keys(), err));
+        uint64_t idx = 0;
+        BlockHeader h2;
+        BigUInt w2;
+        CoinsView loaded;
+        RevealedKeys loaded_revealed;
+        CHECK(st.load_utxo_snapshot(idx, h2, w2, loaded, loaded_revealed, err));
+        CHECK(loaded_revealed == chain.revealed_keys());
+        st.close();
+        { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    }
+}
+
 // F68: chained spends whose parent is mempool-only are parked as orphans
 // and promoted when the parent confirms in a block.
 // F68 RBF-lite: higher-fee conflicting transaction replaces the mempool
@@ -3785,9 +3973,9 @@ static void test_utxo_digest_and_snapshot_guard() {
         CHECK(st.append_block(blk, err));
         BlockHeader hdr;
         BigUInt work(1);
-        CHECK(st.store_utxo_snapshot(0, hdr, work, a, err));
+        CHECK(st.store_utxo_snapshot(0, hdr, work, a, RevealedKeys{}, err));
         set_env_portable("AURELIA_SNAPSHOT_MIN_FREE_BYTES", "999999999999999999");
-        CHECK(!st.store_utxo_snapshot(0, hdr, work, a, err));
+        CHECK(!st.store_utxo_snapshot(0, hdr, work, a, RevealedKeys{}, err));
         CHECK(err.find("disk space") != std::string::npos);
         set_env_portable("AURELIA_SNAPSHOT_MIN_FREE_BYTES", nullptr);
         // Previous snapshot still loads after the refused store.
@@ -3796,9 +3984,10 @@ static void test_utxo_digest_and_snapshot_guard() {
         BigUInt w2;
         CoinsView loaded;
         std::string lerr;
-        CHECK(st.load_utxo_snapshot(idx, h2, w2, loaded, lerr));
+        RevealedKeys snap_revealed_tmp;
+        CHECK(st.load_utxo_snapshot(idx, h2, w2, loaded, snap_revealed_tmp, lerr));
         CHECK(utxo_digest_hex(loaded) == utxo_digest_hex(a));
-        CHECK(st.store_utxo_snapshot(0, hdr, work, a, err));
+        CHECK(st.store_utxo_snapshot(0, hdr, work, a, RevealedKeys{}, err));
         st.close();
     }
     { std::error_code ec; std::filesystem::remove_all(path, ec); }
@@ -3893,7 +4082,7 @@ static void test_storage_corruption() {
         hdr.version = 1;
         hdr.tx_count = 0;
         CoinsView empty_view;
-        CHECK(st.store_utxo_snapshot(3, hdr, BigUInt(42), empty_view, err));
+        CHECK(st.store_utxo_snapshot(3, hdr, BigUInt(42), empty_view, RevealedKeys{}, err));
         st.close();
         leveldb::DB* raw_db = nullptr;
         leveldb::Options raw_opts;
@@ -3911,7 +4100,8 @@ static void test_storage_corruption() {
         BlockHeader lh;
         BigUInt lw;
         CoinsView lu;
-        CHECK(!rd.load_utxo_snapshot(idx, lh, lw, lu, err));
+        RevealedKeys snap_revealed_tmp;
+        CHECK(!rd.load_utxo_snapshot(idx, lh, lw, lu, snap_revealed_tmp, err));
         CHECK(err.find("checksum") != std::string::npos);
         rd.close();
     }
@@ -3927,7 +4117,7 @@ static void test_storage_corruption() {
             hdr.version = 1;
             hdr.tx_count = 0;
             CoinsView empty_view;
-            CHECK(st.store_utxo_snapshot(3, hdr, BigUInt(42), empty_view, err));
+            CHECK(st.store_utxo_snapshot(3, hdr, BigUInt(42), empty_view, RevealedKeys{}, err));
             st.close();
             leveldb::DB* raw_db = nullptr;
             leveldb::Options raw_opts;
@@ -3948,7 +4138,8 @@ static void test_storage_corruption() {
             BlockHeader lh;
             BigUInt lw;
             CoinsView lu;
-            CHECK(!rd.load_utxo_snapshot(idx, lh, lw, lu, err));
+            RevealedKeys snap_revealed_tmp;
+            CHECK(!rd.load_utxo_snapshot(idx, lh, lw, lu, snap_revealed_tmp, err));
             rd.close();
             return err;
         };
@@ -4017,7 +4208,8 @@ static void test_storage_corruption() {
         BlockHeader lh;
         BigUInt lw;
         CoinsView lu;
-        CHECK(rd.load_utxo_snapshot(idx, lh, lw, lu, err));
+        RevealedKeys snap_revealed_tmp;
+        CHECK(rd.load_utxo_snapshot(idx, lh, lw, lu, snap_revealed_tmp, err));
         CHECK(idx == 3);
         CHECK(lu.size() == 1);
         rd.close();
@@ -4162,6 +4354,7 @@ int main() {
     test_asert_prototype();
     test_mempool_fee_stats();
     test_f69_pq_capacity();
+    test_f70_revealed_keys();
     test_tx_orphan_pool();
     test_package_mining_selection();
     test_mempool_rbf();

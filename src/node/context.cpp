@@ -7,6 +7,8 @@
 
 #include "consensus/validation.h"
 #include "crypto/hash.h"
+#include "crypto/signature.h"
+#include "script/script.h"
 #include "util/serialize.h"
 
 #ifdef AURELIA_FAULT_INJECT
@@ -49,9 +51,10 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
     BlockHeader snap_header;
     BigUInt snap_work;
     CoinsView snap_utxo;
+    RevealedKeys snap_revealed;
     std::string snap_err;
-    const bool have_snapshot =
-        storage_.load_utxo_snapshot(snap_index, snap_header, snap_work, snap_utxo, snap_err);
+    const bool have_snapshot = storage_.load_utxo_snapshot(snap_index, snap_header, snap_work,
+                                                           snap_utxo, snap_revealed, snap_err);
     uint64_t skip_through = 0;
     bool have_skip = false;
     if (have_snapshot) {
@@ -114,7 +117,8 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
             }
         }
         if (!chain_.initialize_from_snapshot(static_cast<uint32_t>(snap_index + 1), tip_block,
-                                              snap_work, std::move(snap_utxo), err)) {
+                                              snap_work, std::move(snap_utxo),
+                                              std::move(snap_revealed), err)) {
             return false;
         }
         skip_through = snap_index;
@@ -309,7 +313,8 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
             for (const auto& otx : mempool_.orphans()) {
                 std::string terr;
                 CoinsView sim = chain_.utxo();
-                if (validate_transaction(chain_.params(), otx, sim, chain_.height() + 1, terr) &&
+                if (validate_transaction(chain_.params(), otx, sim, chain_.height() + 1, terr,
+                                         &chain_.revealed_keys()) &&
                     mempool_.fee_admissible(otx, sim, mempool_.total_bytes(), terr) &&
                     mempool_.add(otx, terr)) {
                     mempool_.remove_orphan(otx.txid());
@@ -555,7 +560,8 @@ bool NodeContext::snapshot_tip(std::string& err) {
         return false;
     }
     const bool ok = storage_.store_utxo_snapshot(height - 1, chain_.tip().header,
-                                                  chain_.tip_chainwork(), chain_.utxo(), err);
+                                                  chain_.tip_chainwork(), chain_.utxo(),
+                                                  chain_.revealed_keys(), err);
     if (ok && mmr_ && !mmr_path_.empty()) {
         std::string merr;
         if (!mmr_->save_to_file(mmr_path_, merr)) {
@@ -718,8 +724,10 @@ bool NodeContext::prune_below_height(uint32_t height, std::string& err) {
     BlockHeader snap_header;
     BigUInt snap_work;
     CoinsView snap_utxo;
+    RevealedKeys snap_revealed; // prune gate only needs height; index unused here
     std::string snap_err;
-    if (!storage_.load_utxo_snapshot(snap_index, snap_header, snap_work, snap_utxo, snap_err)) {
+    if (!storage_.load_utxo_snapshot(snap_index, snap_header, snap_work, snap_utxo,
+                                     snap_revealed, snap_err)) {
         err = snap_err.empty() ? "no UTXO snapshot to prune from" : snap_err;
         return false;
     }
@@ -893,11 +901,14 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
     // Mempool acceptance validates against the current UTXO set but does not
     // connect the transaction; block validation remains authoritative.
     CoinsView simulated = chain_.utxo();
-    if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err)) {
+    if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err,
+                              &chain_.revealed_keys())) {
         // F68 orphan path: if every input exists in the chain+mempool view
         // (chained spend whose parent is mempool-only), park as orphan
         // instead of rejecting. Any other validation failure stands.
         CoinsView widened = chain_.utxo();
+        // F70: mempool parents also reveal keys for the widened view.
+        RevealedKeys widened_revealed = chain_.revealed_keys();
         for (int pass = 0; pass < 10; ++pass) {
             bool progressed = false;
             for (const auto& mtx : mempool_.transactions()) {
@@ -911,6 +922,15 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
                     if (widened.spend(in.previous)) applied = true;
                 }
                 if (!applied) continue;
+                for (const auto& in : mtx.inputs) {
+                    if (!in.public_key.empty() &&
+                        signature_algorithm_known(in.sig_algorithm)) {
+                        widened_revealed.emplace(
+                            public_key_commitment(in.sig_algorithm, in.public_key,
+                                                  kScriptCommitmentLen),
+                            in.public_key);
+                    }
+                }
                 const Hash256 id = mtx.txid();
                 for (size_t i = 0; i < mtx.outputs.size(); ++i) {
                     Coin c;
@@ -930,7 +950,10 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
         }
         if (!all_present) return false; // original err stands
         std::string werr;
-        if (!validate_transaction(chain_.params(), tx, widened, chain_.height() + 1, werr)) return false;
+        if (!validate_transaction(chain_.params(), tx, widened, chain_.height() + 1, werr,
+                                  &widened_revealed)) {
+            return false;
+        }
         if (!mempool_.fee_admissible(tx, widened, mempool_.total_bytes(), err)) return false;
         return mempool_.add_orphan(tx, err);
     }

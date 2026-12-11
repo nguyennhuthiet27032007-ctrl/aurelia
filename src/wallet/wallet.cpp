@@ -89,8 +89,18 @@ Bytes locking_script_for_key(const WalletKey& key) {
     return make_p2sig_locking_script(key.algorithm, key.keypair.public_key);
 }
 
+// F70 omission check: true iff the branch index already carries this
+// exact public key under the spent coin's commitment.
+static bool already_revealed(const ParsedLockingScript& script, const KeyPair& key,
+                             const RevealedKeys* revealed) {
+    if (!revealed) return false;
+    auto it = revealed->find(script.commitment);
+    return it != revealed->end() && it->second == key.public_key;
+}
+
 bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size_t input_index,
-                            const Coin& spent_coin, const KeyPair& key) {
+                            const Coin& spent_coin, const KeyPair& key,
+                            const RevealedKeys* revealed) {
     if (input_index >= tx.inputs.size()) return false;
     TxInput& in = tx.inputs[input_index];
     ParsedLockingScript script;
@@ -98,14 +108,15 @@ bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size
     if (key.algorithm != script.algorithm || !signature_algorithm_supported(script.algorithm)) return false;
     if (in.sig_hash_type == 0) in.sig_hash_type = kSigHashAll;
     in.sig_algorithm = script.algorithm;
-    in.public_key = key.public_key;
+    in.public_key = already_revealed(script, key, revealed) ? Bytes{} : key.public_key;
     Hash512 digest = sighash_digest(params, tx, input_index, spent_coin, in.sig_hash_type);
     Bytes digest_bytes(digest.begin(), digest.end());
     return signature_sign(script.algorithm, key.secret_key, digest_bytes, in.signature);
 }
 
 bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
-                                const std::vector<Coin>& spent_coins, const KeyPair& key) {
+                                const std::vector<Coin>& spent_coins, const KeyPair& key,
+                                const RevealedKeys* revealed) {
     (void)params;
     if (spent_coins.size() != tx.inputs.size() || tx.inputs.size() < 2) return false;
     ParsedLockingScript script;
@@ -122,7 +133,7 @@ bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
     TxInput& in0 = tx.inputs[0];
     in0.sig_algorithm = script.algorithm;
     in0.sig_hash_type = kSigHashAggregate;
-    in0.public_key = key.public_key;
+    in0.public_key = already_revealed(script, key, revealed) ? Bytes{} : key.public_key;
     in0.signature.clear();
     for (size_t i = 1; i < tx.inputs.size(); ++i) {
         TxInput& in = tx.inputs[i];

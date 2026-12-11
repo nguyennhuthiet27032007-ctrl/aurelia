@@ -5,6 +5,8 @@
 
 #include "consensus/chainwork.h"
 #include "consensus/validation.h"
+#include "crypto/signature.h"
+#include "script/script.h"
 
 namespace aurelia {
 
@@ -114,6 +116,7 @@ bool ChainState::rollback_to_hash(const Hash512& target) {
     if (!cur) return false;
     for (const Entry* e : to_disconnect) disconnect_entry(*e, tip_utxo_);
     tip_hash_ = target;
+    tip_revealed_ = revealed_at(target); // F70: index follows the tip back
     return true;
 }
 
@@ -256,7 +259,7 @@ static uint64_t current_unix_time() {
 
 bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_block,
                                           const BigUInt& chainwork, CoinsView utxo,
-                                          std::string& err) {
+                                          RevealedKeys revealed, std::string& err) {
     if (initialized_) {
         err = "chainstate already initialized";
         return false;
@@ -268,10 +271,43 @@ bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_bloc
     entry.parent = tip_block.header.previous_hash;
     stamp_anchor(entry, tip_block, height, nullptr);
     tip_utxo_ = std::move(utxo);
+    tip_revealed_ = std::move(revealed);
     tip_hash_ = tip_block.header.hash();
     index_.emplace(tip_hash_, std::move(entry));
     initialized_ = true;
     return true;
+}
+
+void ChainState::collect_block_reveals(const Block& block, RevealedKeys& out) {
+    for (const auto& tx : block.transactions) {
+        for (const auto& in : tx.inputs) {
+            if (in.public_key.empty()) continue;
+            if (!signature_algorithm_known(in.sig_algorithm)) continue;
+            Bytes commitment =
+                public_key_commitment(in.sig_algorithm, in.public_key, kScriptCommitmentLen);
+            if (commitment.size() == kScriptCommitmentLen) {
+                out.emplace(std::move(commitment), in.public_key);
+            }
+        }
+    }
+}
+
+RevealedKeys ChainState::revealed_at(const Hash512& hash) const {
+    RevealedKeys out;
+    std::vector<const Entry*> branch;
+    const Entry* cur = nullptr;
+    auto it = index_.find(hash);
+    if (it != index_.end()) cur = &it->second;
+    while (cur) {
+        branch.push_back(cur);
+        if (cur->parent == zero_hash512()) break;
+        auto pit = index_.find(cur->parent);
+        cur = (pit == index_.end()) ? nullptr : &pit->second;
+    }
+    for (auto rit = branch.rbegin(); rit != branch.rend(); ++rit) {
+        collect_block_reveals((*rit)->block, out);
+    }
+    return out;
 }
 
 namespace {
@@ -352,9 +388,12 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     // state untouched, exactly as the copy-based path did. The child always
     // has strictly more chainwork than its parent, so it becomes the tip.
     if (block.header.previous_hash == tip_hash_) {
-        if (!validate_block(params_, block, tip_utxo_, height, mtp, effective_now, err, nullptr)) {
+        RevealedKeys post_revealed;
+        if (!validate_block(params_, block, tip_utxo_, height, mtp, effective_now, err, nullptr,
+                            &tip_revealed_, &post_revealed)) {
             return false;
         }
+        tip_revealed_ = std::move(post_revealed);
         std::vector<std::pair<OutPoint, Coin>> spent;
         for (size_t tx_i = 1; tx_i < block.transactions.size(); ++tx_i) {
             for (const auto& in : block.transactions[tx_i].inputs) {
@@ -449,8 +488,13 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     };
 
     CoinsView post_view;
+    // F70: the parent branch's revealed-key index, reconstructed from
+    // its block history (reorg path is rare; straight-line extension
+    // uses the maintained tip index above).
+    RevealedKeys parent_revealed = revealed_at(block.header.previous_hash);
+    RevealedKeys post_revealed;
     if (!validate_block(params_, block, parent_view, height, mtp, effective_now, err,
-                        &post_view)) {
+                        &post_view, &parent_revealed, &post_revealed)) {
         restore_tip();
         return false;
     }
@@ -483,6 +527,7 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     if (new_chainwork > old_tip_work) {
         tip_hash_ = block_hash;
         tip_utxo_ = std::move(post_view);
+        tip_revealed_ = std::move(post_revealed); // F70: index of the winning branch
     } else {
         restore_tip();
     }

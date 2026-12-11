@@ -8,6 +8,7 @@
 #include "coins/coins.h"
 #include "consensus/biguint.h"
 #include "consensus/params.h"
+#include "consensus/validation.h" // RevealedKeys (F70)
 #include "primitives/block.h"
 
 namespace aurelia {
@@ -28,7 +29,8 @@ public:
     // (used after pruning bodies below the snapshot). The snapshot block
     // contributes only its header; ancestors below it are not indexed.
     bool initialize_from_snapshot(uint32_t height, const Block& tip_block,
-                                  const BigUInt& chainwork, CoinsView utxo, std::string& err);
+                                  const BigUInt& chainwork, CoinsView utxo,
+                                  RevealedKeys revealed, std::string& err);
     bool accept_block(const Block& block, uint64_t now, std::string& err,
                       std::vector<std::pair<OutPoint, Coin>>* spent_out = nullptr);
 
@@ -38,6 +40,12 @@ public:
     uint32_t height() const { return index_.at(tip_hash_).height; }
     const BigUInt& tip_chainwork() const { return index_.at(tip_hash_).chainwork; }
     const CoinsView& utxo() const { return tip_utxo_; }
+    // F70: revealed-key index at the active tip (commitment -> pubkey).
+    const RevealedKeys& revealed_keys() const { return tip_revealed_; }
+    // F70: revealed-key index reconstructed for the branch ending at
+    // `hash` (genesis-first walk; used on reorg/rollback paths, which
+    // are rare compared to straight-line extension).
+    RevealedKeys revealed_at(const Hash512& hash) const;
     const Block* find_block(const Hash512& hash) const;
     const Block* ancestor_at_height(uint32_t height) const;
     // F68: the target the next block on the current tip must carry
@@ -85,6 +93,9 @@ private:
     };
 
     static void disconnect_entry(const Entry& entry, CoinsView& view);
+    // F70: fold every pubkey carried by this block's inputs into the
+    // index (commitment derived from alg+pubkey; first reveal wins).
+    static void collect_block_reveals(const Block& block, RevealedKeys& out);
     std::vector<uint64_t> timestamps_to(const Hash512& block_hash) const;
     uint64_t median_time_past_for(const Hash512& parent_hash) const;
     // Consensus difficulty enforcement (F64-01): the only target a block at
@@ -99,6 +110,7 @@ private:
     std::map<Hash512, Entry> index_;
     Hash512 tip_hash_{};
     CoinsView tip_utxo_; // UTXO set at the active tip only (computed via undo walks)
+    RevealedKeys tip_revealed_; // F70: revealed-key index at the active tip
     bool initialized_ = false;
 };
 

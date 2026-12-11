@@ -96,8 +96,13 @@ bool is_aggregate_spend(const Transaction& tx) {
     return !tx.inputs.empty() && tx.inputs[0].sig_hash_type == kSigHashAggregate;
 }
 
+// F70: `resolved_pubkey` is the public key to verify against — either the
+// one carried in witness, or the branch-revealed key when witness omits
+// it. `allow_omission` only selects the error for a missing key.
 static bool verify_input_signature(const ConsensusParams& params, const Transaction& tx,
-                                   size_t input_index, const Coin& spent_coin, std::string& err) {
+                                   size_t input_index, const Coin& spent_coin,
+                                   const Bytes& resolved_pubkey, bool allow_omission,
+                                   std::string& err) {
     const TxInput& in = tx.inputs[input_index];
     ParsedLockingScript script;
     if (!parse_p2sig_locking_script(spent_coin.locking_script, script)) {
@@ -124,21 +129,44 @@ static bool verify_input_signature(const ConsensusParams& params, const Transact
         err = std::string("signature algorithm not supported: ") + signature_algorithm_name(in.sig_algorithm);
         return false;
     }
-    if (in.public_key.empty() || in.signature.empty()) {
+    if (resolved_pubkey.empty()) {
+        err = allow_omission ? "public key not revealed on chain"
+                             : "missing public key or signature";
+        return false;
+    }
+    if (in.signature.empty()) {
         err = "missing public key or signature";
         return false;
     }
-    if (!locking_script_matches_key(spent_coin.locking_script, in.sig_algorithm, in.public_key)) {
+    if (!locking_script_matches_key(spent_coin.locking_script, in.sig_algorithm, resolved_pubkey)) {
         err = "public key does not match locking script commitment";
         return false;
     }
     Hash512 digest = sighash_digest(params, tx, input_index, spent_coin, in.sig_hash_type);
     Bytes digest_bytes(digest.begin(), digest.end());
-    if (!signature_verify(in.sig_algorithm, in.public_key, digest_bytes, in.signature)) {
+    if (!signature_verify(in.sig_algorithm, resolved_pubkey, digest_bytes, in.signature)) {
         err = "signature verification failed";
         return false;
     }
     return true;
+}
+
+// F70 pubkey resolution against the working revealed-key set: witness
+// pubkey wins; otherwise the branch-revealed key for this coin's
+// commitment. Empty result means "nowhere to get a key from".
+static Bytes resolve_input_pubkey(const TxInput& in, const Coin& coin, const RevealedKeys& work) {
+    if (!in.public_key.empty()) return in.public_key;
+    ParsedLockingScript parsed;
+    if (!parse_p2sig_locking_script(coin.locking_script, parsed)) return {};
+    auto it = work.find(parsed.commitment);
+    return it == work.end() ? Bytes{} : it->second;
+}
+
+static void record_reveal(RevealedKeys& work, const Coin& coin, const Bytes& pubkey) {
+    if (pubkey.empty()) return;
+    ParsedLockingScript parsed;
+    if (!parse_p2sig_locking_script(coin.locking_script, parsed)) return;
+    work.emplace(parsed.commitment, pubkey); // first reveal wins
 }
 
 namespace {
@@ -186,7 +214,8 @@ void apply_tx_overlay(OverlayView& view, const Transaction& tx, uint32_t height,
 template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
                                const View& view, uint32_t spend_height, std::string& err,
-                               const PreverifiedSigs* pre);
+                               const PreverifiedSigs* pre, RevealedKeys* work,
+                               bool allow_omission);
 
 // F69 aggregate-spend validation: basic/chain/dup-input checks have
 // already passed in validate_transaction_impl. Resolves every input's
@@ -195,7 +224,8 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
 // digest covering the whole transaction and every spent coin.
 template <typename View>
 bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& tx,
-                             const View& view, uint32_t spend_height, std::string& err) {
+                             const View& view, uint32_t spend_height, std::string& err,
+                             RevealedKeys* work, bool allow_omission) {
     if (tx.inputs.size() < 2) {
         err = "aggregate sighash requires at least two inputs";
         return false;
@@ -211,10 +241,12 @@ bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& t
         err = "legacy signature algorithm is disabled by consensus params";
         return false;
     }
-    if (in0.public_key.empty() || in0.signature.empty()) {
+    if (in0.signature.empty()) {
         err = "missing public key or signature";
         return false;
     }
+    // in0.public_key may be empty under F70 omission; resolved below
+    // once the spent coins (and their shared script) are known.
     for (size_t i = 1; i < tx.inputs.size(); ++i) {
         const TxInput& in = tx.inputs[i];
         if (in.sig_hash_type != kSigHashAggregate) {
@@ -248,17 +280,23 @@ bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& t
             return false;
         }
     }
-    if (!locking_script_matches_key(coins[0]->locking_script, in0.sig_algorithm,
-                                    in0.public_key)) {
+    const Bytes resolved0 = resolve_input_pubkey(in0, *coins[0], *work);
+    if (resolved0.empty()) {
+        err = allow_omission ? "public key not revealed on chain"
+                             : "missing public key or signature";
+        return false;
+    }
+    if (!locking_script_matches_key(coins[0]->locking_script, in0.sig_algorithm, resolved0)) {
         err = "public key does not match locking script commitment";
         return false;
     }
     Hash512 digest = aggregate_sighash_digest(tx, coins);
     Bytes digest_bytes(digest.begin(), digest.end());
-    if (!signature_verify(in0.sig_algorithm, in0.public_key, digest_bytes, in0.signature)) {
+    if (!signature_verify(in0.sig_algorithm, resolved0, digest_bytes, in0.signature)) {
         err = "signature verification failed";
         return false;
     }
+    record_reveal(*work, *coins[0], resolved0);
     unsigned __int128 out_sum = 0;
     for (const auto& out : tx.outputs) {
         out_sum += out.value;
@@ -311,8 +349,13 @@ unsigned validation_threads() {
 } // namespace
 
 bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
-                          uint32_t spend_height, std::string& err) {
-    return validate_transaction_impl(params, tx, view, spend_height, err, nullptr);
+                          uint32_t spend_height, std::string& err,
+                          const RevealedKeys* revealed) {
+    // Standalone validation works on a private copy of the branch index:
+    // reveals from this (unconfirmed) tx never leak into the caller's set.
+    RevealedKeys work = revealed ? *revealed : RevealedKeys{};
+    return validate_transaction_impl(params, tx, view, spend_height, err, nullptr, &work,
+                                     revealed != nullptr);
 }
 
 namespace {
@@ -320,7 +363,8 @@ namespace {
 template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
                                const View& view, uint32_t spend_height, std::string& err,
-                               const PreverifiedSigs* pre) {
+                               const PreverifiedSigs* pre, RevealedKeys* work,
+                               bool allow_omission) {
     if (!check_tx_basic(tx, err)) return false;
     if (tx.is_coinbase()) {
         err = "coinbase transaction is not valid here";
@@ -340,7 +384,8 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
     if (is_aggregate_spend(tx)) {
         // Aggregate spends verify one signature in this dedicated path;
         // per-input pre-verified verdicts (if any) do not apply.
-        return validate_aggregate_impl(params, tx, view, spend_height, err);
+        return validate_aggregate_impl(params, tx, view, spend_height, err, work,
+                                       allow_omission);
     }
     unsigned __int128 in_sum = 0;
     unsigned __int128 out_sum = 0;
@@ -359,8 +404,16 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
                 err = pre->errs[i];
                 return false;
             }
-        } else if (!verify_input_signature(params, tx, i, *coin, err)) {
-            return false;
+            // F70: keep the working revealed set evolving in sequential
+            // order even on the pre-verified path.
+            record_reveal(*work, *coin,
+                          resolve_input_pubkey(tx.inputs[i], *coin, *work));
+        } else {
+            const Bytes resolved = resolve_input_pubkey(tx.inputs[i], *coin, *work);
+            if (!verify_input_signature(params, tx, i, *coin, resolved, allow_omission, err)) {
+                return false;
+            }
+            record_reveal(*work, *coin, resolved);
         }
     }
     for (const auto& out : tx.outputs) {
@@ -475,7 +528,8 @@ static void apply_coinbase(CoinsView& view, const Transaction& tx, uint32_t heig
 
 bool validate_block(const ConsensusParams& params, const Block& block, const CoinsView& parent_view,
                     uint32_t height, uint64_t median_time_past, uint64_t now, std::string& err,
-                    CoinsView* post_view) {
+                    CoinsView* post_view, const RevealedKeys* parent_revealed,
+                    RevealedKeys* post_revealed) {
     if (!block.check_tx_count()) {
         err = "block tx_count mismatch";
         return false;
@@ -551,6 +605,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
     }
 
     OverlayView work{&parent_view, {}};
+    // F70 working revealed-key set: starts from the parent branch index
+    // and evolves input-by-input in sequential tx order. Omission is
+    // only honored when the caller supplied a branch index.
+    RevealedKeys revealed_work = parent_revealed ? *parent_revealed : RevealedKeys{};
+    const bool allow_omission = parent_revealed != nullptr;
     unsigned __int128 fees128 = 0;
 
     // Parallel signature pre-verification (F52). Validity semantics are
@@ -567,19 +626,31 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
     if (workers > 1 && spend_txs >= 8) {
         struct ResolvedTx {
             std::vector<std::optional<Coin>> coins;
+            std::vector<Bytes> pubkeys; // F70-resolved public key per input
         };
         std::vector<ResolvedTx> resolved(spend_txs);
         {
             OverlayView scratch{&parent_view, {}};
+            // F70: phase A replays the sequential revealed-set evolution
+            // (parent index + earlier inputs in block order) so workers
+            // verify against exactly the key the sequential phase would
+            // resolve. Reveals are recorded even for inputs whose
+            // signature later fails — such verdicts are never consumed
+            // because the sequential phase stops at the failing input.
+            RevealedKeys work_a = revealed_work;
             auto apply_overlay = [&](const Transaction& tx, uint32_t h) {
                 apply_tx_overlay(scratch, tx, h, false);
             };
             for (size_t i = 0; i < spend_txs; ++i) {
                 const Transaction& tx = block.transactions[i + 1];
                 resolved[i].coins.resize(tx.inputs.size());
+                resolved[i].pubkeys.resize(tx.inputs.size());
                 for (size_t j = 0; j < tx.inputs.size(); ++j) {
                     if (const Coin* c = scratch.get(tx.inputs[j].previous)) {
                         resolved[i].coins[j] = *c;
+                        resolved[i].pubkeys[j] =
+                            resolve_input_pubkey(tx.inputs[j], *c, work_a);
+                        record_reveal(work_a, *c, resolved[i].pubkeys[j]);
                     }
                 }
                 apply_overlay(tx, height);
@@ -607,7 +678,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                     for (size_t j = 0; j < tx.inputs.size(); ++j) {
                         const auto& coin = resolved[idx].coins[j];
                         if (!coin) continue; // sequential phase reports missing UTXO
-                        ps.ok[j] = verify_input_signature(params, tx, j, *coin, ps.errs[j]) ? char{1} : char{0};
+                        ps.ok[j] = verify_input_signature(params, tx, j, *coin,
+                                                          resolved[idx].pubkeys[j],
+                                                          allow_omission, ps.errs[j])
+                                       ? char{1}
+                                       : char{0};
                     }
                     pre_sigs[idx] = std::move(ps);
                 }
@@ -620,7 +695,10 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         const Transaction& tx = block.transactions[tx_index];
         const PreverifiedSigs* pre =
             pre_sigs.empty() ? nullptr : &pre_sigs[tx_index - 1];
-        if (!validate_transaction_impl(params, tx, work, height, err, pre)) return false;
+        if (!validate_transaction_impl(params, tx, work, height, err, pre, &revealed_work,
+                                       allow_omission)) {
+            return false;
+        }
         // fee = inputs - outputs; recompute cheaply from the view before applying.
         unsigned __int128 in_sum = 0;
         unsigned __int128 out_sum = 0;
@@ -657,6 +735,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
             }
         }
     }
+    if (post_revealed) *post_revealed = revealed_work;
     return true;
 }
 
