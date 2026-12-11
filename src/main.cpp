@@ -2263,6 +2263,13 @@ static bool fetch_block_range(TcpConnection& conn, NodeContext& node,
                         err = "bad block payload";
                         return false;
                     }
+                    // F78: pin fallback replies to the validated header too
+                    // (workers may fetch from other peers; accept alone would
+                    // happily reorg to a hash-valid fork block).
+                    if (wk.block.header.hash() != headers[h - batch_start].hash()) {
+                        err = "block hash mismatch vs header";
+                        return false;
+                    }
                 }
                 out_blocks.push_back(std::move(wk.block));
             }
@@ -2416,8 +2423,9 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         }
         if (!validate_header_chain(headers, params, node, start, err)) return false;
         const uint64_t batch_end = start + headers.size() - 1;
-        // F77 parallel range fetch: extra connections to the SAME peer
-        // fetch height chunks concurrently; this thread accepts strictly
+        // F77/F78 parallel range fetch: extra connections (same peer by
+        // default, book/env peers when available) fetch height chunks
+        // concurrently; this thread accepts strictly
         // in height order. Blocks are hash-checked against the headers
         // validated above inside fetch_block_range, so a worker cannot
         // inject a fork. Buffering is bounded (<=3 completed chunks);
@@ -2473,6 +2481,9 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                         if (failed.load(std::memory_order_relaxed)) return;
                         h0 = next_h.load(std::memory_order_relaxed);
                         if (h0 > batch_end) return;
+                        // F78: a shorter foreign peer retires at its tip;
+                        // taller workers (incl. the primary) take over.
+                        if (h0 > wremote.height) return;
                         next_h.store(std::min(batch_end + 1, h0 + 16), std::memory_order_relaxed);
                     }
                     const uint64_t h1 = std::min(batch_end, h0 + 15);
@@ -2500,10 +2511,55 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                 HelloPayload remote;
             };
             std::vector<std::unique_ptr<WorkerConn>> extra_conns;
+            // F78: candidate extra endpoints — AURELIA_SYNC_EXTRA_PEERS
+            // (comma-separated host:port) first, then the address book,
+            // then the primary endpoint (same-peer parallel fetch).
+            std::vector<std::pair<std::string, uint16_t>> extra_endpoints;
+            {
+                std::set<std::string> seen_keys{endpoint_key(host, port)};
+                auto add_ep = [&](const std::string& eh, uint16_t pt) {
+                    if (seen_keys.insert(endpoint_key(eh, pt)).second) {
+                        extra_endpoints.emplace_back(eh, pt);
+                    }
+                };
+                if (const char* xe = std::getenv("AURELIA_SYNC_EXTRA_PEERS")) {
+                    const std::string list(xe);
+                    size_t pos = 0;
+                    while (pos <= list.size()) {
+                        const size_t comma = list.find(',', pos);
+                        const std::string tok = list.substr(
+                            pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                        std::string ehost;
+                        uint16_t eport = 0;
+                        if (parse_endpoint(tok, ehost, eport)) add_ep(ehost, eport);
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                }
+                if (book) {
+                    std::lock_guard<std::mutex> lk(book->mutex);
+                    for (const auto& entry : book->known) {
+                        if (extra_endpoints.size() >= 8) break;
+                        std::string ehost;
+                        uint16_t eport = 0;
+                        if (parse_endpoint(entry, ehost, eport)) add_ep(ehost, eport);
+                    }
+                }
+            }
             for (size_t i = 1; i < parallel_workers; ++i) {
                 auto wc = std::make_unique<WorkerConn>();
+                std::string ehost = host;
+                uint16_t eport = port;
+                if (!extra_endpoints.empty()) {
+                    const auto& ep = extra_endpoints[(i - 1) % extra_endpoints.size()];
+                    ehost = ep.first;
+                    eport = ep.second;
+                }
                 std::string herr;
-                if (!wc->conn.connect_to(host, port, herr)) break;
+                if (!wc->conn.connect_to(ehost, eport, herr)) {
+                    if (!extra_endpoints.empty()) continue; // try the next endpoint
+                    break;
+                }
                 HelloPayload hello = make_hello(node);
                 if (book) hello.version = 7;
                 if (!perform_hello(wc->conn, hello, wc->remote, herr)) break;
