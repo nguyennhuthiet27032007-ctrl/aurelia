@@ -32,6 +32,7 @@ bool signature_algorithm_known(SignatureAlgorithm alg);
 bool signature_algorithm_supported(SignatureAlgorithm alg);
 // Fixed key/signature sizes of the algorithms that have a backend; 0 otherwise.
 size_t signature_public_key_size(SignatureAlgorithm alg);
+size_t signature_secret_key_size(SignatureAlgorithm alg);
 size_t signature_size(SignatureAlgorithm alg);
 
 // Returns nullopt when the algorithm is registered but has no backend yet.

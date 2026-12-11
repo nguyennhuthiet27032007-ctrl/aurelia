@@ -19,6 +19,7 @@
 #include <mutex>
 #include <set>
 #include <random>
+#include <sodium.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -277,8 +278,13 @@ static HelloPayload make_hello(const NodeContext& node) {
     hello.height = node.chain_height();
     hello.tip_hash = node.tip_hash();
     hello.genesis_hash = genesis_hash_for(node.chain().params());
-    std::random_device rd;
-    hello.nonce = (static_cast<uint64_t>(rd()) << 32) ^ rd();
+    // F64-04: draw the AUTH2 handshake nonce from libsodium's CSPRNG rather
+    // than std::random_device, whose quality varies across stdlib/platform
+    // implementations (historically deterministic on some MinGW builds).
+    // The peer's fresh nonce still dominates replay resistance, but the
+    // local contribution must be unpredictable too.
+    ensure_crypto_init();
+    randombytes_buf(&hello.nonce, sizeof(hello.nonce));
     return hello;
 }
 

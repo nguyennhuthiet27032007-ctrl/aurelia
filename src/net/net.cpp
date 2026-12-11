@@ -753,6 +753,16 @@ bool node_identity_load_or_create(const std::string& path, Bytes& public_key_out
         err = "failed to write node identity file: " + path;
         return false;
     }
+#ifndef _WIN32
+    // F64-03: owner-only permissions for the plaintext identity secret.
+    {
+        std::error_code pec;
+        std::filesystem::permissions(
+            path,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace, pec);
+    }
+#endif
     public_key_out = kp->public_key;
     secret_key_out = kp->secret_key;
     return true;

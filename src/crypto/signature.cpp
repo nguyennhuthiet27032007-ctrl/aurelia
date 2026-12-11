@@ -42,6 +42,15 @@ size_t signature_public_key_size(SignatureAlgorithm alg) {
     }
 }
 
+size_t signature_secret_key_size(SignatureAlgorithm alg) {
+    switch (alg) {
+        case SignatureAlgorithm::kEd25519Legacy: return crypto_sign_ed25519_SECRETKEYBYTES;
+        case SignatureAlgorithm::kMlDsa65: return ml_dsa_65::kSecretKeyBytes;
+        case SignatureAlgorithm::kSlhDsa: return slh_dsa::kSecretKeyBytes;
+        default: return 0;
+    }
+}
+
 size_t signature_size(SignatureAlgorithm alg) {
     switch (alg) {
         case SignatureAlgorithm::kEd25519Legacy: return crypto_sign_ed25519_BYTES;

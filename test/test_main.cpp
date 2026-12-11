@@ -168,7 +168,10 @@ static void test_deep_reorg() {
     for (int i = 0; i < 3; ++i) CHECK(mine_and_accept(chain, a->locking_script));
     CHECK(chain.height() == 3);
 
-    // Side chain shares the same first block, then overtakes with harder targets.
+    // Side chain shares the same first block, then overtakes by length:
+    // every block must carry the branch-expected target (F64-01), so a
+    // same-height "harder target" shortcut no longer exists — more work
+    // now requires a genuinely longer/heavier valid chain.
     ChainState builder(params());
     CHECK(builder.initialize(err));
     // Share block 1 by value: re-mining it on builder would usually but not
@@ -179,10 +182,8 @@ static void test_deep_reorg() {
     CHECK(shared_first != nullptr);
     CHECK(accept(builder, *shared_first));
     std::vector<Block> side_blocks;
-    for (uint32_t h = 2; h <= 4; ++h) {
+    for (uint32_t h = 2; h <= 5; ++h) {
         Block block = create_block(params(), builder, b->locking_script, {}, timestamp_for(builder, h));
-        block.header.target = biguint_to_target(target_to_biguint(max_target()) / BigUInt(4));
-        block.header.merkle_root = block.merkle_root_from_transactions();
         bool found = false;
         for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
             block.header.nonce = nonce;
@@ -192,16 +193,16 @@ static void test_deep_reorg() {
         CHECK(accept(builder, block));
         side_blocks.push_back(block);
     }
-    CHECK(builder.height() == 4);
+    CHECK(builder.height() == 5);
 
     for (const auto& block : side_blocks) CHECK(accept(chain, block));
-    CHECK(chain.height() == 4);
-    CHECK(chain.utxo().size() == 4); // first coinbase + 3 side coinbases
+    CHECK(chain.height() == 5);
+    CHECK(chain.utxo().size() == 5); // first coinbase + 4 side coinbases
     int b_coins = 0;
     for (const auto& [op, c] : chain.utxo().coins()) {
         if (c.locking_script == b->locking_script) ++b_coins;
     }
-    CHECK(b_coins == 3);
+    CHECK(b_coins == 4);
 }
 
 static void test_wallet_address() {
@@ -674,7 +675,10 @@ static void test_reorg() {
     CHECK(chain.tip_hash() == linear_tip);
     CHECK(chain.height() == 2);
 
-    // Harder-target side block on the same parent has more chainwork and must reorg.
+    // F64-01 regression: a same-parent block whose header target deviates
+    // from the branch-expected difficulty target must be REJECTED even
+    // though its PoW satisfies its own stated target. (Before the fix this
+    // crafted block was accepted and reorged the tip by fiat.)
     Block side = create_block(params(), side_chain, c->locking_script, {}, timestamp_for(side_chain, 2));
     Target half_work_target = biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
     side.header.target = half_work_target;
@@ -685,16 +689,75 @@ static void test_reorg() {
         found = hash_meets_target(side.header.hash(), side.header.target);
     }
     CHECK(found);
-    CHECK(accept(chain, side));
-    CHECK(chain.tip_hash() != linear_tip);
+    std::string terr;
+    CHECK(!accept(chain, side, &terr));
+    CHECK(terr.find("target") != std::string::npos);
+    CHECK(chain.tip_hash() == linear_tip);
     CHECK(chain.height() == 2);
     CHECK(chain.utxo().size() == 2);
     const Coin* coin = nullptr;
     for (const auto& [outpoint, coin_ref] : chain.utxo().coins()) {
-        if (coin_ref.locking_script == c->locking_script) coin = &coin_ref;
+        if (coin_ref.locking_script == a->locking_script) coin = &coin_ref;
     }
-    CHECK(coin != nullptr);
+    CHECK(coin != nullptr); // linear-tip coinbase still there; no reorg happened
     (void)base_tip;
+}
+
+static void test_expected_target_enforcement() {
+    // F64-01 regression: difficulty retarget is consensus-enforced.
+    // (a) Non-boundary height: any deviation from the parent target fails.
+    // (b) Retarget boundary (custom interval=2): carrying the parent target
+    //     across the boundary — what a non-enforcing miner would do — fails;
+    //     the retargeted value succeeds.
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    std::string err;
+    {
+        ChainState chain(params());
+        CHECK(chain.initialize(err));
+        CHECK(mine_and_accept(chain, key->locking_script)); // height 1, target = max
+        Block bad = create_block(params(), chain, key->locking_script, {}, timestamp_for(chain, 2));
+        bad.header.target = biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            bad.header.nonce = nonce;
+            found = hash_meets_target(bad.header.hash(), bad.header.target);
+        }
+        CHECK(found); // valid PoW for its stated target, still must be rejected
+        std::string aerr;
+        CHECK(!accept(chain, bad, &aerr));
+        CHECK(aerr.find("target") != std::string::npos);
+        CHECK(chain.height() == 1);
+    }
+    {
+        ConsensusParams p = regtest_params();
+        p.difficulty_interval_blocks = 2;
+        ChainState chain(p);
+        CHECK(chain.initialize(err));
+        Block b1;
+        CHECK(mine_block(p, chain, key->locking_script, {}, timestamp_for(chain, 1), 0, 1000000, b1, err));
+        CHECK(accept(chain, b1));
+        // Height 2 crosses the interval boundary: expected target halves
+        // (600s observed of a 1200s span). Parent-target block must fail.
+        Block bad = create_block(p, chain, key->locking_script, {}, timestamp_for(chain, 2));
+        CHECK(bad.header.target == biguint_to_target(target_to_biguint(max_target()) / BigUInt(2)));
+        bad.header.target = max_target();
+        bad.header.nonce = 0;
+        CHECK(hash_meets_target(bad.header.hash(), bad.header.target));
+        std::string aerr;
+        CHECK(!accept(chain, bad, &aerr));
+        CHECK(aerr.find("target") != std::string::npos);
+        // The correctly retargeted block (as the miner builds it) succeeds.
+        Block good = create_block(p, chain, key->locking_script, {}, timestamp_for(chain, 2));
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            good.header.nonce = nonce;
+            found = hash_meets_target(good.header.hash(), good.header.target);
+        }
+        CHECK(found);
+        CHECK(accept(chain, good));
+        CHECK(chain.height() == 2);
+    }
 }
 
 static void test_wallet_store() {
@@ -730,6 +793,57 @@ static void test_wallet_store() {
         out << text;
         out.close();
         WalletKey bad;
+        CHECK(!load_wallet(path, bad, err));
+        std::remove(path);
+    }
+    // F64-02: truncated secret key, mismatched secret/public pair, and an
+    // out-of-uint16 algorithm value are all rejected at load.
+    {
+        auto rewrite_field = [](const char* file, const std::string& prefix,
+                                const std::string& replacement) {
+            std::ifstream in(file, std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            const size_t pos = text.find(prefix);
+            if (pos == std::string::npos) return false;
+            const size_t end = text.find('\n', pos);
+            if (end == std::string::npos) return false;
+            text.replace(pos, end - pos, prefix + replacement);
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << text;
+            return static_cast<bool>(out);
+        };
+        auto mldsa = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+        CHECK(mldsa.has_value());
+        WalletKey bad;
+        // Truncated secret key (drop 10 bytes of hex).
+        CHECK(save_wallet(*mldsa, path, err));
+        {
+            std::ifstream in(path, std::ios::binary);
+            std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            const size_t sec_pos = text.find("sec=");
+            CHECK(sec_pos != std::string::npos);
+            const size_t line_end = text.find('\n', sec_pos);
+            CHECK(line_end != std::string::npos);
+            text.erase(line_end - 20, 20);
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << text;
+            out.close();
+        }
+        CHECK(!load_wallet(path, bad, err));
+        std::remove(path);
+        // Algorithm value overflowing uint16_t must not alias a valid alg.
+        CHECK(save_wallet(*mldsa, path, err));
+        CHECK(rewrite_field(path, "alg=", "65538")); // 65538 & 0xffff == kMlDsa65
+        CHECK(!load_wallet(path, bad, err));
+        std::remove(path);
+        // Secret key from a different keypair (valid size, wrong pair).
+        auto other = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+        auto mine = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+        CHECK(other.has_value() && mine.has_value());
+        CHECK(save_wallet(*mine, path, err));
+        CHECK(rewrite_field(path, "sec=", hex_encode(other->keypair.secret_key)));
         CHECK(!load_wallet(path, bad, err));
         std::remove(path);
     }
@@ -1885,7 +1999,8 @@ static void test_mempool_reorg_restore() {
         CHECK(mine_block(params(), node.chain(), a.locking_script, {spend_tx},
                          timestamp_for(node.chain(), h), 0, 1000000, spend_block, err));
         // Fork sibling at the same height; optionally spends the same mature
-        // coin (conflict), then made heavier via a stricter target.
+        // coin (conflict). Equal work by construction (expected target);
+        // the caller extends the fork by one block to force the reorg.
         std::vector<Transaction> fork_txs;
         if (fork_conflicts) {
             fork_txs.push_back(make_transfer(params(), mature_coin, mature_prev,
@@ -1894,12 +2009,21 @@ static void test_mempool_reorg_restore() {
         }
         CHECK(mine_block(params(), node.chain(), c.locking_script, fork_txs,
                          timestamp_for(node.chain(), h), 0, 1000000, heavier_fork, err));
-        heavier_fork.header.target =
-            biguint_to_target(target_to_biguint(max_target()) / BigUInt(2));
+    };
+    auto extend_fork = [](NodeContext& node, const Bytes& locking_script,
+                          const Block& fork_block, const Block& spend_block, Block& fork_child) {
+        // Build fork_child on top of fork_block via a rolled-back copy of
+        // the node chain (tip := fork_block), then mine its nonce.
+        ChainState fork_view = node.chain();
+        std::string lerr;
+        CHECK(fork_view.rollback_to_hash(spend_block.header.previous_hash));
+        CHECK(accept(fork_view, fork_block));
+        fork_child = create_block(params(), fork_view, locking_script, {},
+                                  timestamp_for(fork_view, fork_view.height() + 1));
         bool found = false;
-        for (uint64_t nonce = 0; nonce < 4000000 && !found; ++nonce) {
-            heavier_fork.header.nonce = nonce;
-            found = hash_meets_target(heavier_fork.header.hash(), heavier_fork.header.target);
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            fork_child.header.nonce = nonce;
+            found = hash_meets_target(fork_child.header.hash(), fork_child.header.target);
         }
         CHECK(found);
     };
@@ -1915,7 +2039,14 @@ static void test_mempool_reorg_restore() {
         setup(node, *a, *b, *c, spend_tx, spend_block, heavier_fork, false);
         CHECK(node.accept_block(spend_block, kNow, err));
         CHECK(node.mempool().get(spend_tx.txid()) == nullptr); // mined
-        CHECK(node.accept_block(heavier_fork, kNow, err));     // reorgs spend_block out
+        // Build the fork child BEFORE accepting the fork block into the
+        // node: extend_fork copies the chain index, and re-accepting an
+        // already-indexed fork block would (correctly) fail as duplicate.
+        Block fork_child;
+        extend_fork(node, c->locking_script, heavier_fork, spend_block, fork_child);
+        CHECK(node.accept_block(heavier_fork, kNow, err));     // equal-work sibling: no reorg yet
+        CHECK(node.mempool().get(spend_tx.txid()) == nullptr);
+        CHECK(node.accept_block(fork_child, kNow, err));       // longer fork reorgs spend_block out
         CHECK(node.mempool().get(spend_tx.txid()) != nullptr); // restored
     }
     {   // Conflicting fork: the spend stays out (its input is taken).
@@ -1924,7 +2055,10 @@ static void test_mempool_reorg_restore() {
         Block spend_block, heavier_fork;
         setup(node, *a, *b, *c, spend_tx, spend_block, heavier_fork, true);
         CHECK(node.accept_block(spend_block, kNow, err));
+        Block fork_child;
+        extend_fork(node, c->locking_script, heavier_fork, spend_block, fork_child);
         CHECK(node.accept_block(heavier_fork, kNow, err));
+        CHECK(node.accept_block(fork_child, kNow, err));
         CHECK(node.mempool().get(spend_tx.txid()) == nullptr);
     }
 }
@@ -2642,6 +2776,7 @@ int main() {
     test_orphan_persist();
     test_duplicate_inputs();
     test_reorg();
+    test_expected_target_enforcement();
     test_deep_reorg();
     test_wallet_store();
     test_wallet_encrypted();

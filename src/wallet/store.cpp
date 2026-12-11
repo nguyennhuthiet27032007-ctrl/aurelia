@@ -1,5 +1,6 @@
 #include "wallet/store.h"
 
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -9,6 +10,23 @@
 #include "util/bytes.h"
 
 namespace aurelia {
+
+namespace {
+// F64-02: wallet files hold secret key material. Restrict to owner-only on
+// POSIX after writing (ofstream honors umask but does not guarantee it).
+// Windows inherits ACLs from the containing directory; documented there.
+void restrict_owner_only(const std::string& path) {
+#ifndef _WIN32
+    std::error_code ec;
+    std::filesystem::permissions(
+        path,
+        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+        std::filesystem::perm_options::replace, ec);
+#else
+    (void)path;
+#endif
+}
+} // namespace
 
 static std::string wallet_to_text(const WalletKey& key) {
     std::ostringstream out;
@@ -38,6 +56,7 @@ bool save_wallet(const WalletKey& key, const std::string& path, std::string& err
         err = "failed to write wallet file";
         return false;
     }
+    restrict_owner_only(path);
     return true;
 }
 
@@ -69,8 +88,15 @@ static bool parse_wallet_stream(std::istream& in, WalletKey& key, std::string& e
     }
     WalletKey loaded;
     try {
+        const unsigned long alg_value = std::stoul(alg_s);
+        // F64-02: reject values that do not fit the uint16_t enum instead of
+        // silently truncating (e.g. 65538 would alias kMlDsa65 == 2).
+        if (alg_value > 0xFFFFUL) {
+            err = "wallet file has invalid algorithm";
+            return false;
+        }
         loaded.algorithm = static_cast<SignatureAlgorithm>(
-            static_cast<uint16_t>(std::stoul(alg_s)));
+            static_cast<uint16_t>(alg_value));
     } catch (...) {
         err = "wallet file has invalid algorithm";
         return false;
@@ -96,6 +122,24 @@ static bool parse_wallet_stream(std::istream& in, WalletKey& key, std::string& e
         loaded.keypair.public_key.size() != signature_public_key_size(loaded.algorithm)) {
         err = "wallet public key size mismatch for algorithm";
         return false;
+    }
+    // F64-02: exact secret-key size (mirrors the F61 public-key check) plus
+    // a sign/verify self-check, so a wallet whose secret key is truncated,
+    // extended, or simply not the pair of the stored public key is rejected
+    // at load instead of failing only when the user tries to spend.
+    if (loaded.keypair.secret_key.size() != signature_secret_key_size(loaded.algorithm)) {
+        err = "wallet secret key size mismatch for algorithm";
+        return false;
+    }
+    {
+        const std::string probe_text = "AUR-WALLET-SELFCHECK-v1";
+        const Bytes probe(probe_text.begin(), probe_text.end());
+        Bytes probe_sig;
+        if (!signature_sign(loaded.algorithm, loaded.keypair.secret_key, probe, probe_sig) ||
+            !signature_verify(loaded.algorithm, loaded.keypair.public_key, probe, probe_sig)) {
+            err = "wallet secret key does not match public key";
+            return false;
+        }
     }
     Bytes expected_locking = locking_script_for_key(loaded);
     if (expected_locking != loaded.locking_script) {
@@ -176,6 +220,7 @@ bool save_wallet_encrypted(const WalletKey& key, const std::string& path,
         err = "failed to write wallet file";
         return false;
     }
+    restrict_owner_only(path);
     return true;
 }
 
