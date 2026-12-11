@@ -936,25 +936,49 @@ static void test_snapshot_anchor_fallback() {
     }
     // Divergence case: snapshot at 119. Full-chain exponent at height h is
     // floor((h-1)/24) eighths; snapshot-anchored exponent is
-    // 4 + floor((h-120)/24). They agree through h120 and split at h121
-    // (full steps to 5, snapshot still 4) — mutually rejected there.
+    // 4 + floor((h-120)/24). Targets agree through h120 and split at h121
+    // (full steps to 5, snapshot still 4). NOTE: independently mined
+    // blocks need not be byte-identical (parallel nonce search), so the
+    // cross-rejection checks use crafted blocks with a SHARED parent and
+    // the other side's target (re-ground nonce), isolating the target rule.
     {
         ChainState snap(p);
         CHECK(snap.initialize_from_snapshot(119, snap_block[1], snap_work[1], snap_utxo[1], err));
-        Block snap121;
+        Block snap120, snap121;
         for (uint32_t h = 120; h <= 121; ++h) {
             Block b;
             CHECK(mine_block(p, snap, key->locking_script, {}, ts_at(h), 0, 1000000, b, err));
             CHECK(accept(snap, b));
-            if (h == 120) CHECK(b.header.hash() == blocks[119].header.hash()); // identical through 120
+            if (h == 120) snap120 = b;
             if (h == 121) snap121 = b;
         }
-        CHECK(!(snap121.header.target == blocks[120].header.target));
+        CHECK(snap120.header.target == blocks[119].header.target); // agree at 120
+        CHECK(!(snap121.header.target == blocks[120].header.target)); // split at 121
+        auto regrind = [](Block& blk) {
+            bool found = false;
+            for (uint64_t nonce = 0; nonce < 4000000 && !found; ++nonce) {
+                blk.header.nonce = nonce;
+                found = hash_meets_target(blk.header.hash(), blk.header.target);
+            }
+            return found;
+        };
+        Block cross_a = snap121;
+        cross_a.header.previous_hash = blocks[119].header.hash();
+        cross_a.header.target = snap121.header.target; // snapshot-side target: full must reject
+        cross_a.transactions[0].outputs[0].locking_script = key2->locking_script; // distinct hash
+        cross_a.header.merkle_root = cross_a.merkle_root_from_transactions();
+        CHECK(regrind(cross_a));
         std::string aerr;
-        CHECK(!accept(full, snap121, &aerr));
+        CHECK(!accept(full, cross_a, &aerr)); // full tip is blocks[120]; parent is its parent — still target-checked first? no: parent must be known: blocks[119] is in full index
         CHECK(aerr.find("target") != std::string::npos);
+        Block cross_b = blocks[120];
+        cross_b.header.previous_hash = snap120.header.hash();
+        cross_b.header.target = blocks[120].header.target; // full-chain target: snap must reject
+        cross_b.transactions[0].outputs[0].locking_script = key2->locking_script; // distinct hash
+        cross_b.header.merkle_root = cross_b.merkle_root_from_transactions();
+        CHECK(regrind(cross_b));
         aerr.clear();
-        CHECK(!accept(snap, blocks[120], &aerr));
+        CHECK(!accept(snap, cross_b, &aerr));
         CHECK(aerr.find("target") != std::string::npos);
     }
 }
