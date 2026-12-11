@@ -111,3 +111,11 @@ F66 campaign — lower bounds):
   target) vs PowSearcher 3,37M H/s/core this run. Kernel is
   1-permutation/attempt via host-absorbed prefix state; not yet
   register-optimized. Suite: 11.979 checks, 0 failures.
+
+## F72 addendum (branch f72-fee-market)
+
+- Fee-market scenario (unit, this build): CPFP package feerate
+  ~150/unit vs standalone 100/unit vs parent-alone ~0.25/unit →
+  selection [parent, child, standalone]; packages never split.
+- Base fee: seeds 10.000/KB on first >50%-weight block, ±12.5%/block,
+  estimator floored while active. Suite: 12.001 checks, 0 failures.

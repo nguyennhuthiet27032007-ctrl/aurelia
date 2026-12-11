@@ -117,3 +117,21 @@ Full report: `docs/F71_GPU_MINER_REPORT.md`. Suite 11.979 checks green
 - Still behind, unchanged: dollar security budget, throughput vs
   ETH/SOL, no privacy/smart-contracts/liquidity, no independent
   audit, no public network.
+
+## F72 update (fee markets + node cost, branch f72-fee-market)
+
+Full report: `docs/F72_FEE_MARKET_REPORT.md`. Suite 12.001 checks
+green; live smoke PASS.
+
+- **Fee market:** dynamic base fee (±12.5%/block toward 50% weight,
+  mempool policy, nothing burned — burn is an owner decision) +
+  ancestor-feerate package assembly with CPFP, matching the
+  Bitcoin-Core/EIP-1559 mechanisms Aurelia previously lacked
+  (static load threshold + map-order selection).
+- **Node cost honesty:** 16 MiWU ⇒ ~1,05 TB/yr theoretical maximum
+  chain growth at full blocks vs Bitcoin ~210 GB/yr at its cap;
+  pruning + snapshot sync are the mitigations. Capacity was bought
+  with worst-case node cost — explicit genesis tradeoff.
+- **Sync:** headers-first + snapshot import present; parallel block
+  download window absent (sequential single-flight fetch) — recorded
+  as the next networking gap.
