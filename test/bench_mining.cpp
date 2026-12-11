@@ -15,6 +15,7 @@
 #include "crypto/slh_dsa.h"
 #include "kernel/chainstate.h"
 #include "mining/gpu_miner.h"
+#include "net/iblt.h"
 #include "mining/miner.h"
 #include "primitives/block.h"
 #include "script/script.h"
@@ -96,6 +97,46 @@ int main() {
                     static_cast<unsigned long long>(attempts), found ? 1 : 0);
     } else {
         std::printf("pow GPU OpenCL: unavailable on this host\n");
+    }
+    // F73 IBLT sketch vs inventory bytes (simulated mempool sets with
+    // deterministic ids; decode success measured, not assumed).
+    {
+        auto mkid = [](uint64_t s) {
+            Hash256 id;
+            uint64_t x = s;
+            for (int i = 0; i < 4; ++i) {
+                x += 0x9e3779b97f4a7c15ULL;
+                uint64_t z = x;
+                z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+                z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+                z ^= z >> 31;
+                std::memcpy(id.data() + i * 8, &z, 8);
+            }
+            return id;
+        };
+        const size_t n_resp = 10000;
+        std::vector<Hash256> resp;
+        for (uint64_t i = 0; i < n_resp; ++i) resp.push_back(mkid(i));
+        const double fracs[] = {0.0, 0.001, 0.01, 0.1, 0.5};
+        for (double frac : fracs) {
+            const size_t diff = static_cast<size_t>(n_resp * frac);
+            std::vector<Hash256> req;
+            for (uint64_t i = 0; i + diff < n_resp; ++i) req.push_back(mkid(i));
+            for (uint64_t i = 0; i < diff; ++i) req.push_back(mkid(900000 + i));
+            const size_t cells = iblt_cells_for(n_resp, req.size());
+            auto t0 = std::chrono::steady_clock::now();
+            IbltSketch sk = iblt_build(resp, cells);
+            iblt_subtract(sk, req);
+            std::vector<Hash256> rec;
+            const bool ok = iblt_decode(sk, rec);
+            const double ms = seconds_since(t0) * 1e3;
+            const size_t sketch_bytes = cells * 42 + 8;
+            const size_t inv_capped = 32 * std::min(n_resp, size_t{2000}); // current wire cap
+            const size_t inv_full = 32 * n_resp;
+            std::printf("iblt N=%zu diff=%zu (%.1f%%): cells=%zu sketch=%zuB decode=%d recovered=%zu inv_capped=%zuB inv_full=%zuB (%.2f ms)\n",
+                        n_resp, diff, frac * 100.0, cells, sketch_bytes, ok ? 1 : 0,
+                        rec.size(), inv_capped, inv_full, ms);
+        }
     }
     const Bytes msg = {'a', 'u', 'r', 'e', 'l', 'i', 'a', '-', 'b', 'e', 'n', 'c', 'h'};
     auto bench_sig = [&](const char* name, SignatureAlgorithm alg, int sign_iters, int verify_iters) {

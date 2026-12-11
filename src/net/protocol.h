@@ -67,6 +67,13 @@ enum class NetMessageType : uint16_t {
     // anchor is the caller's snapshot/manifest knowledge, never the peer.
     kWitnessReq = 24,
     kWitness = 25,
+    // IBLT sketch mempool reconciliation (F73, Erlay-style one-way pull).
+    // kSketchReq carries our mempool tx count (u64le); the peer answers
+    // either kSketch (IBLT sketch of its mempool, see net/iblt.h) or kInv
+    // (small mempools, where a sketch would cost more than inventory).
+    // Decode failure on the requester falls back to the kInv exchange.
+    kSketchReq = 26,
+    kSketch = 27,
 };
 
 struct NetMessage {

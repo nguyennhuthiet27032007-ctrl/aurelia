@@ -23,6 +23,7 @@
 #include "mining/gpu_miner.h"
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
+#include "net/iblt.h"
 #include "net/protocol.h"
 #include "node/blockstorage.h"
 #include "rpc/server.h"
@@ -3104,6 +3105,77 @@ static void test_f72_fee_market() {
     CHECK(pool2.fee_stats(view).base_fee_per_kb == pool2.base_fee_per_kb());
 }
 
+// F73: IBLT sketch reconciliation — exact difference recovery when the
+// sketch is sized for it, clean failure (fallback signal) when not.
+static void test_f73_iblt() {
+    auto mkid = [](uint64_t s) {
+        Hash256 id;
+        uint64_t x = s;
+        for (int i = 0; i < 4; ++i) {
+            x += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = x;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= z >> 31;
+            std::memcpy(id.data() + i * 8, &z, 8);
+        }
+        return id;
+    };
+    std::vector<Hash256> resp; // responder set: ids 0..999
+    for (uint64_t i = 0; i < 1000; ++i) resp.push_back(mkid(i));
+    std::vector<Hash256> req; // requester: shares 0..989, own 5000..5036
+    for (uint64_t i = 0; i < 990; ++i) req.push_back(mkid(i));
+    for (uint64_t i = 0; i < 37; ++i) req.push_back(mkid(5000 + i));
+
+    const size_t cells = iblt_cells_for(resp.size(), req.size());
+    CHECK(cells >= 512 && cells <= 262144);
+    {
+        IbltSketch sk = iblt_build(resp, cells);
+        iblt_subtract(sk, req);
+        std::vector<Hash256> rec;
+        CHECK(iblt_decode(sk, rec));
+        std::set<Hash256> expected;
+        for (uint64_t i = 990; i < 1000; ++i) expected.insert(mkid(i));
+        CHECK(std::set<Hash256>(rec.begin(), rec.end()) == expected);
+    }
+    // Identical sets: clean decode, nothing recovered.
+    {
+        IbltSketch sk = iblt_build(resp, cells);
+        iblt_subtract(sk, resp);
+        std::vector<Hash256> rec;
+        CHECK(iblt_decode(sk, rec));
+        CHECK(rec.empty());
+    }
+    // Undersized sketch: peeling stalls → false (caller falls back).
+    {
+        IbltSketch sk = iblt_build(resp, 8);
+        iblt_subtract(sk, req);
+        std::vector<Hash256> rec;
+        CHECK(!iblt_decode(sk, rec));
+    }
+    // Wire round-trip + truncation rejection.
+    {
+        Bytes wire = encode_iblt_sketch(iblt_build(resp, 64));
+        IbltSketch back;
+        std::string e;
+        CHECK(decode_iblt_sketch(wire, back, e));
+        CHECK(back.cells.size() == 64);
+        Bytes trunc = wire;
+        trunc.pop_back();
+        IbltSketch bad;
+        CHECK(!decode_iblt_sketch(trunc, bad, e));
+        Bytes tampered = wire;
+        tampered[20] ^= 0xff; // inside first cell's key_sum
+        IbltSketch tam;
+        CHECK(decode_iblt_sketch(tampered, tam, e)); // parses (no checksum by design)
+        iblt_subtract(tam, resp);
+        std::vector<Hash256> rec;
+        CHECK(!iblt_decode(tam, rec)); // residue remains → fallback
+    }
+    CHECK(iblt_cells_for(0, 0) >= 512);
+    CHECK(iblt_cells_for(1000000, 0) <= 262144);
+}
+
 // F68: chained spends whose parent is mempool-only are parked as orphans
 // and promoted when the parent confirms in a block.
 // F68 RBF-lite: higher-fee conflicting transaction replaces the mempool
@@ -4483,6 +4555,7 @@ int main() {
     test_f70_revealed_keys();
     test_f71_gpu_miner();
     test_f72_fee_market();
+    test_f73_iblt();
     test_tx_orphan_pool();
     test_package_mining_selection();
     test_mempool_rbf();

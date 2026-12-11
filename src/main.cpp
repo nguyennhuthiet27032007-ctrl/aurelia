@@ -14,6 +14,7 @@
 #include <iostream>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,7 @@
 #include "init.h"
 #include "kernel/chainstate.h"
 #include "mining/miner.h"
+#include "net/iblt.h"
 #include "net/net.h"
 #include "node/blockstorage.h"
 #include "node/context.h"
@@ -854,6 +856,44 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
                     (void)send_net_message(conn, NetMessageType::kGetData, encode_inventory(want), err);
                 }
             }
+        } else if (msg.type == NetMessageType::kSketchReq) {
+            // F73: sketch our mempool for a one-way pull. Payload is our
+            // peer's mempool tx count (u64le) — advisory only; sketch
+            // sizing is our choice. Small mempools answer with the plain
+            // inventory (<1024 txs: inventory is cheaper than a sketch).
+            uint64_t req_count = 0;
+            bool ok_req = msg.payload.size() == sizeof(uint64_t);
+            if (ok_req) {
+                try {
+                    Reader r(msg.payload);
+                    req_count = r.u64();
+                } catch (const SerializeError&) {
+                    ok_req = false;
+                }
+            }
+            if (!ok_req) {
+                if ((peer_score -= 15) <= 0) {
+                    std::cerr << "peer score exhausted (malformed sketch request)\n";
+                    { std::string berr; (void)peer_identity_ban_append(remote_pub, berr); }
+                    ip_ban(conn.peer_address(), std::chrono::seconds(300));
+                    break;
+                }
+                continue;
+            }
+            std::vector<Hash256> mine;
+            {
+                std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                mine = node.mempool().txids();
+            }
+            if (mine.size() < 1024) {
+                if (mine.size() > 2000) mine.resize(2000);
+                (void)send_net_message(conn, NetMessageType::kInv, encode_inventory(mine), err);
+            } else {
+                IbltSketch sk = iblt_build(
+                    mine, iblt_cells_for(mine.size(), static_cast<size_t>(req_count)));
+                (void)send_net_message(conn, NetMessageType::kSketch, encode_iblt_sketch(sk),
+                                       err);
+            }
         } else if (msg.type == NetMessageType::kGetData) {
             std::vector<Hash256> txids;
             std::string derr;
@@ -1168,6 +1208,47 @@ static std::vector<Transaction> select_mining_txs(NodeContext& node, const Conse
     return out;
 }
 
+// F73: try IBLT-sketch mempool pull against a v6+ peer. On success
+// `want_out` holds the txids we lack (fetch them with the existing
+// kGetData flow). Any failure — peer declines (answers kInv for small
+// mempools, handled here as a completed pull), sketch undecodable,
+// transport error — returns false and the caller uses the plain
+// inventory request. The sketch reply is consumed exactly once either
+// way, so connection state stays in sync with the peer.
+static bool try_iblt_pull(TcpConnection& conn, NodeContext& node,
+                          const std::function<bool(NetMessage&, std::string&)>& recv_fn,
+                          std::vector<Hash256>& want_out, std::string& err) {
+    want_out.clear();
+    std::vector<Hash256> mine;
+    {
+        std::lock_guard<std::recursive_mutex> lock(node.mutex());
+        mine = node.mempool().txids();
+    }
+    Writer w;
+    w.u64(mine.size());
+    if (!send_net_message(conn, NetMessageType::kSketchReq, w.take(), err)) return false;
+    NetMessage msg;
+    if (!recv_fn(msg, err)) return false;
+    if (msg.type == NetMessageType::kInv) {
+        std::vector<Hash256> inv;
+        if (!decode_inventory(msg.payload, inv, err)) return false;
+        for (const auto& id : inv) {
+            if (!node.mempool().get(id)) want_out.push_back(id);
+        }
+        return true;
+    }
+    if (msg.type != NetMessageType::kSketch) return false;
+    IbltSketch sk;
+    if (!decode_iblt_sketch(msg.payload, sk, err)) return false;
+    iblt_subtract(sk, mine);
+    std::vector<Hash256> recovered;
+    if (!iblt_decode(sk, recovered)) return false;
+    for (const auto& id : recovered) {
+        if (!node.mempool().get(id)) want_out.push_back(id);
+    }
+    return true;
+}
+
 static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
                     const std::string& storage_path) {
     const ConsensusParams& params = active_params();
@@ -1204,33 +1285,43 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
     // mining an empty block remains valid, just less useful.
     {
         std::string ierr;
-        if (send_net_message(conn, NetMessageType::kInv, encode_inventory({}), ierr)) {
+        std::vector<Hash256> want;
+        bool pulled = false;
+        if (remote.version >= 6) {
+            pulled = try_iblt_pull(
+                conn, node,
+                [&](NetMessage& m, std::string& e) { return conn.recv_message(m, e); }, want,
+                ierr);
+        }
+        if (!pulled && send_net_message(conn, NetMessageType::kInv, encode_inventory({}), ierr)) {
             NetMessage imsg;
             if (conn.recv_message(imsg, ierr) && imsg.type == NetMessageType::kInv) {
                 std::vector<Hash256> inv;
                 if (decode_inventory(imsg.payload, inv, ierr)) {
-                    std::vector<Hash256> want;
                     for (const auto& id : inv) {
                         if (!node.mempool().get(id)) want.push_back(id);
                     }
-                    if (want.size() > 2000) want.resize(2000);
-                    if (!want.empty() &&
-                        send_net_message(conn, NetMessageType::kGetData, encode_inventory(want), ierr)) {
-                        size_t admitted = 0;
-                        for (size_t i = 0; i < want.size(); ++i) {
-                            NetMessage tm;
-                            if (!conn.recv_message(tm, ierr)) break;
-                            if (tm.type == NetMessageType::kTxNotFound) continue;
-                            if (tm.type != NetMessageType::kTx) break;
-                            Transaction tx;
-                            if (!tx.deserialize_full(tm.payload)) continue;
-                            std::string terr;
-                            if (node.accept_transaction(tx, terr)) ++admitted;
-                        }
-                        if (admitted > 0) {
-                            std::cout << "mempool sync: admitted " << admitted << " transactions\n";
-                        }
-                    }
+                    pulled = true;
+                }
+            }
+        }
+        if (pulled) {
+            if (want.size() > 2000) want.resize(2000);
+            if (!want.empty() &&
+                send_net_message(conn, NetMessageType::kGetData, encode_inventory(want), ierr)) {
+                size_t admitted = 0;
+                for (size_t i = 0; i < want.size(); ++i) {
+                    NetMessage tm;
+                    if (!conn.recv_message(tm, ierr)) break;
+                    if (tm.type == NetMessageType::kTxNotFound) continue;
+                    if (tm.type != NetMessageType::kTx) break;
+                    Transaction tx;
+                    if (!tx.deserialize_full(tm.payload)) continue;
+                    std::string terr;
+                    if (node.accept_transaction(tx, terr)) ++admitted;
+                }
+                if (admitted > 0) {
+                    std::cout << "mempool sync: admitted " << admitted << " transactions\n";
                 }
             }
         }
@@ -2231,21 +2322,32 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
     bool pull_desync = false;
     if (remote.version >= 6) { // compact-capable peers also serve inventory (F54)
         const auto pull_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-        Writer iw;
-        iw.compact_size(0);
-        if (send_net_message(conn, NetMessageType::kInv, iw.take(), err)) {
-            NetMessage imsg;
-            if (recv_skip_gossip(conn, imsg, err, book) && imsg.type == NetMessageType::kInv) {
-                std::vector<Hash256> inv;
-                std::string ierr;
-                if (decode_inventory(imsg.payload, inv, ierr)) {
-                    std::vector<Hash256> unknowns;
-                    {
+        // F73: sketch-first pull (falls back to inventory below).
+        std::vector<Hash256> unknowns;
+        bool have_unknowns = try_iblt_pull(
+            conn, node,
+            [&](NetMessage& m, std::string& e) { return recv_skip_gossip(conn, m, e, book); },
+            unknowns, err);
+        if (!have_unknowns) {
+            Writer iw;
+            iw.compact_size(0);
+            if (send_net_message(conn, NetMessageType::kInv, iw.take(), err)) {
+                NetMessage imsg;
+                if (recv_skip_gossip(conn, imsg, err, book) &&
+                    imsg.type == NetMessageType::kInv) {
+                    std::vector<Hash256> inv;
+                    std::string ierr;
+                    if (decode_inventory(imsg.payload, inv, ierr)) {
                         std::lock_guard<std::recursive_mutex> lock(node.mutex());
                         for (const auto& id : inv) {
                             if (!node.mempool().get(id)) unknowns.push_back(id);
                         }
+                        have_unknowns = true;
                     }
+                }
+            }
+        }
+        if (have_unknowns) {
                     uint64_t pulled = 0;
                     for (size_t base = 0; base < unknowns.size() && pulled < 256; ++base) {
                         if (std::chrono::steady_clock::now() > pull_deadline) break;
@@ -2277,8 +2379,6 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                         node.count_inv_pulled(pulled);
                         std::cout << "mempool pull: " << pulled << " new transactions\n";
                     }
-                }
-            }
         }
         err.clear();
         if (pull_desync) {
