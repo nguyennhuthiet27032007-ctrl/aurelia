@@ -132,3 +132,9 @@ F66 campaign — lower bounds):
 - Sync 300 empty regtest blocks through a 25ms/chunk-each-way proxy:
   pipeline=1 18,70 s, =8 (default) 6,12 s, =32 2,43 s; identical tip.
   Loopback (no added latency) neutral by construction.
+
+## F75 addendum (branch f75-gpu-v2, RTX 2050)
+
+- Kernel variants (50M scans): array 265,1M; reg 264,8–287,2M
+  (grid sweep flat); reg32 split-lane 293,7M H/s. INT64-bound.
+- Suite: 12.014 checks, 0 failures.

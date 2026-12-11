@@ -166,3 +166,16 @@ green; live smoke PASS.
 - With F73's IBLT pull, both bandwidth terms of a sync round
   (blocks + mempool reconciliation) are now sub-linear in the naive
   measure: O(blocks/window) round trips, O(difference) sketch bytes.
+
+## F75 update (GPU kernel variants + Linux port, branch f75-gpu-v2)
+
+Full report: `docs/F75_GPU_V2_REPORT.md`. Suite 12.014 checks green;
+live smoke PASS; Linux build verified by CI compile.
+
+- Three OpenCL Keccak kernels ship with per-driver selection +
+  canonical self-check: array (F71) 265 MH/s, 64-bit register
+  265–289 MH/s, 32-bit split-lane **294 MH/s** on this RTX 2050 —
+  all in one band: the limiter is consumer INT64 throughput, not
+  kernel structure. Grid-size sweep flat (251–289 MH/s).
+- Linux now loads OpenCL via dlopen (same kernels/self-checks/CPU
+  fallback); Windows path unchanged.
