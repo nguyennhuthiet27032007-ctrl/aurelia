@@ -159,7 +159,7 @@ jobs:
             -I "$HOME/openssl35/include" \
             fuzz/fuzz_deserialize.cpp -o /tmp/fuzz_harness \
             build-asan/src/libaurelia_core.a \
-            -L"$OPENSSL_LIBDIR" -lcrypto -lsodium -lleveldb -lsnappy -ldl
+            -L"$OPENSSL_LIBDIR" -lcrypto -lssl -lsodium -lleveldb -lsnappy -ldl
           /tmp/fuzz_harness /tmp/fuzz_corpus -max_total_time=120 -rss_limit_mb=2048
       - name: Configure (TSan)
         run: |
