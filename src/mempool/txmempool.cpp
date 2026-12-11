@@ -60,7 +60,71 @@ size_t TxMempool::purge_expired(std::chrono::steady_clock::time_point cutoff) {
     for (const auto& txid : expired) {
         if (remove(txid)) ++removed;
     }
+    std::vector<Hash256> orphan_expired;
+    for (const auto& [txid, added_at] : orphan_added_at_) {
+        if (added_at < cutoff) orphan_expired.push_back(txid);
+    }
+    for (const auto& txid : orphan_expired) {
+        if (remove_orphan(txid)) ++removed;
+    }
     return removed;
+}
+
+bool TxMempool::add_orphan(const Transaction& tx, std::string& err) {
+    purge_expired(std::chrono::steady_clock::now() - std::chrono::hours(1));
+    if (tx.is_coinbase()) {
+        err = "coinbase transactions are not accepted to mempool";
+        return false;
+    }
+    const Hash256 txid = tx.txid();
+    if (txs_.find(txid) != txs_.end() || tx_orphans_.find(txid) != tx_orphans_.end()) {
+        err = "transaction already in mempool";
+        return false;
+    }
+    const size_t bytes = tx_bytes(tx);
+    // Bounded eviction: drop oldest orphans until the new one fits.
+    while (!tx_orphans_.empty() &&
+           (tx_orphans_.size() >= kMaxOrphanTransactions || bytes > kMaxOrphanBytes - orphan_bytes_)) {
+        auto oldest = tx_orphans_.begin();
+        std::chrono::steady_clock::time_point oldest_at = orphan_added_at_.count((*oldest).first)
+            ? orphan_added_at_[(*oldest).first]
+            : std::chrono::steady_clock::time_point::max();
+        for (const auto& [id, at] : orphan_added_at_) {
+            if (at < oldest_at) {
+                oldest_at = at;
+                oldest = tx_orphans_.find(id);
+            }
+        }
+        if (oldest == tx_orphans_.end() || !remove_orphan(oldest->first)) break;
+    }
+    if (tx_orphans_.size() >= kMaxOrphanTransactions || bytes > kMaxOrphanBytes - orphan_bytes_) {
+        err = "orphan pool is full";
+        return false;
+    }
+    tx_orphans_.emplace(txid, tx);
+    orphan_added_at_[txid] = std::chrono::steady_clock::now();
+    orphan_bytes_ += bytes;
+    return true;
+}
+
+bool TxMempool::remove_orphan(const Hash256& txid) {
+    auto it = tx_orphans_.find(txid);
+    if (it == tx_orphans_.end()) return false;
+    const size_t bytes = tx_bytes(it->second);
+    orphan_bytes_ = bytes <= orphan_bytes_ ? orphan_bytes_ - bytes : 0;
+    orphan_added_at_.erase(it->first);
+    tx_orphans_.erase(it);
+    return true;
+}
+
+std::vector<Transaction> TxMempool::orphans() const {
+    std::vector<Transaction> out;
+    out.reserve(tx_orphans_.size());
+    for (const auto& [id, tx] : tx_orphans_) {
+        (void)id;
+        out.push_back(tx);
+    }
+    return out;
 }
 
 bool TxMempool::remove(const Hash256& txid) {
@@ -194,6 +258,9 @@ void TxMempool::clear() {
     spent_.clear();
     added_at_.clear();
     total_bytes_ = 0;
+    tx_orphans_.clear();
+    orphan_added_at_.clear();
+    orphan_bytes_ = 0;
 }
 
 } // namespace aurelia

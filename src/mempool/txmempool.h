@@ -40,6 +40,17 @@ public:
     bool fee_admissible(const Transaction& tx, const CoinsView& view,
                         size_t total_bytes, std::string& err) const;
     bool add(const Transaction& tx, std::string& err);
+    // F68 orphan pool: valid transactions whose inputs are not yet in the
+    // chain UTXO set (e.g. chained spends whose parent is mempool-only).
+    // Bounded (count + bytes + 1h expiry); promotion to the main pool
+    // happens in NodeContext when parents confirm.
+    static constexpr size_t kMaxOrphanTransactions = 1000;
+    static constexpr size_t kMaxOrphanBytes = 64u * 1024 * 1024;
+    bool add_orphan(const Transaction& tx, std::string& err);
+    bool remove_orphan(const Hash256& txid);
+    std::vector<Transaction> orphans() const;
+    size_t orphan_count() const { return tx_orphans_.size(); }
+    size_t orphan_bytes() const { return orphan_bytes_; }
     bool remove(const Hash256& txid);
     // Removes entries admitted before `cutoff`; returns how many were removed.
     // Called automatically by add() with a 1-hour age limit.
@@ -60,6 +71,9 @@ private:
     std::map<OutPoint, Hash256> spent_;
     std::map<Hash256, std::chrono::steady_clock::time_point> added_at_;
     size_t total_bytes_ = 0;
+    std::map<Hash256, Transaction> tx_orphans_;
+    std::map<Hash256, std::chrono::steady_clock::time_point> orphan_added_at_;
+    size_t orphan_bytes_ = 0;
 };
 
 } // namespace aurelia

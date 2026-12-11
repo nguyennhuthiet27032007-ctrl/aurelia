@@ -2525,6 +2525,50 @@ static void test_mempool_fee_stats() {
     }
 }
 
+// F68: chained spends whose parent is mempool-only are parked as orphans
+// and promoted when the parent confirms in a block.
+static void test_tx_orphan_pool() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    NodeContext node(params());
+    std::string err;
+    CHECK(node.initialize(err));
+    Coin mature_coin;
+    OutPoint mature_prev;
+    for (uint32_t h = 1; h <= 102; ++h) {
+        Block b;
+        CHECK(mine_block(params(), node.chain(), alice->locking_script, {},
+                         timestamp_for(node.chain(), h), 0, 1000000, b, err));
+        CHECK(node.accept_block(b, kNow, err));
+        if (h == 1) {
+            mature_coin = Coin{b.transactions[0].outputs[0].value, b.transactions[0].outputs[0].locking_script, h, true};
+            mature_prev = OutPoint{b.transactions[0].txid(), 0};
+        }
+    }
+    Transaction tx1 = make_transfer(params(), mature_coin, mature_prev, bob->locking_script,
+                                    1000, alice->keypair);
+    CHECK(node.accept_transaction(tx1, err));
+    CHECK(node.mempool().size() == 1);
+    Coin child_coin{1000, bob->locking_script, node.chain().height() + 1, false};
+    Transaction tx2 = make_transfer(params(), child_coin, OutPoint{tx1.txid(), 0},
+                                    carol->locking_script, 900, bob->keypair);
+    CHECK(node.accept_transaction(tx2, err)); // orphan-parked
+    CHECK(node.mempool().size() == 1);
+    CHECK(node.mempool().orphan_count() == 1);
+    Transaction tx2bad = tx2;
+    tx2bad.inputs[0].signature[3] ^= 0xFF;
+    CHECK(!node.accept_transaction(tx2bad, err));
+    CHECK(node.mempool().orphan_count() == 1);
+    Block blk;
+    CHECK(mine_block(params(), node.chain(), alice->locking_script, {tx1},
+                     timestamp_for(node.chain(), node.chain().height() + 1), 0, 1000000, blk, err));
+    CHECK(node.accept_block(blk, kNow, err));
+    CHECK(node.mempool().orphan_count() == 0);
+    CHECK(node.mempool().get(tx2.txid()) != nullptr);
+}
+
 static void test_snapshot_manifest_startup_gate() {
     const char* path = "build/test_f67_snapgate.aub";
     const std::string mpath = std::string(path) + ".snapshot";
@@ -3767,6 +3811,7 @@ int main() {
     test_differential_randomized();
     test_asert_prototype();
     test_mempool_fee_stats();
+    test_tx_orphan_pool();
     test_selfish_mining_model();
     test_persist_prune_restart();
     test_historical_compat_boundaries();

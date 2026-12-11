@@ -100,7 +100,7 @@ static void endpoint_limit(const std::string& target, std::string& cls, double& 
         refill = 5.0;
     } else if (target == "/" || target == "/info" || target == "/health" ||
                target == "/blockcount" || target == "/mempool" || target == "/mempoolstats" ||
-               target == "/stats") {
+               target == "/metrics" || target == "/stats") {
         cls = "light";
         burst = 300.0;
         refill = 50.0;
@@ -290,11 +290,37 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
         }
         std::ostringstream os;
         os << "{\"count\":" << stats.count
+           << ",\"orphans\":" << node.mempool().orphan_count()
            << ",\"skipped_missing_inputs\":" << stats.skipped_missing_inputs
            << ",\"total_fees\":\"" << total_str << "\""
            << ",\"min_fee_per_kb\":" << stats.min_fee_per_kb
            << ",\"median_fee_per_kb\":" << stats.median_fee_per_kb
            << ",\"max_fee_per_kb\":" << stats.max_fee_per_kb << "}";
+        return {200, os.str()};
+    }
+    if (path == "/metrics") {
+        // F68: Prometheus-style text exposition for scrapers (observer-only,
+        // same auth/rate-limit class as /info). Values are node-local
+        // observations, never consensus inputs.
+        std::ostringstream os;
+        os << "# HELP aurelia_height Current canonical chain height\n"
+           << "# TYPE aurelia_height gauge\n"
+           << "aurelia_height " << node.chain().height() << "\n"
+           << "# HELP aurelia_utxos Live UTXO count at tip\n"
+           << "# TYPE aurelia_utxos gauge\n"
+           << "aurelia_utxos " << node.chain().utxo().size() << "\n"
+           << "# HELP aurelia_mempool_transactions Transactions currently admitted\n"
+           << "# TYPE aurelia_mempool_transactions gauge\n"
+           << "aurelia_mempool_transactions " << node.mempool().size() << "\n"
+           << "# HELP aurelia_mempool_orphans Chained transactions parked as orphans\n"
+           << "# TYPE aurelia_mempool_orphans gauge\n"
+           << "aurelia_mempool_orphans " << node.mempool().orphan_count() << "\n"
+           << "# HELP aurelia_mempool_bytes Serialized bytes of admitted transactions\n"
+           << "# TYPE aurelia_mempool_bytes gauge\n"
+           << "aurelia_mempool_bytes " << node.mempool().total_bytes() << "\n"
+           << "# HELP aurelia_tip_timestamp Tip block timestamp (seconds)\n"
+           << "# TYPE aurelia_tip_timestamp gauge\n"
+           << "aurelia_tip_timestamp " << node.chain().tip().header.timestamp << "\n";
         return {200, os.str()};
     }
     if (path == "/mmrroot") {

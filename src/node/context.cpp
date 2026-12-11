@@ -300,6 +300,24 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
             }
         }
     }
+    // F68 tx-orphan promotion: chained spends parked as orphans may now
+    // validate directly against the chain (their parents got confirmed).
+    {
+        bool progressed = true;
+        while (progressed) {
+            progressed = false;
+            for (const auto& otx : mempool_.orphans()) {
+                std::string terr;
+                CoinsView sim = chain_.utxo();
+                if (validate_transaction(chain_.params(), otx, sim, chain_.height() + 1, terr) &&
+                    mempool_.fee_admissible(otx, sim, mempool_.total_bytes(), terr) &&
+                    mempool_.add(otx, terr)) {
+                    mempool_.remove_orphan(otx.txid());
+                    progressed = true;
+                }
+            }
+        }
+    }
     // Mempool reorg restore (F54): if accepting this block moved the tip to
     // a branch that does not contain the previous tip, transactions from
     // the disconnected branch that are still valid against the new state
@@ -875,7 +893,47 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
     // Mempool acceptance validates against the current UTXO set but does not
     // connect the transaction; block validation remains authoritative.
     CoinsView simulated = chain_.utxo();
-    if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err)) return false;
+    if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err)) {
+        // F68 orphan path: if every input exists in the chain+mempool view
+        // (chained spend whose parent is mempool-only), park as orphan
+        // instead of rejecting. Any other validation failure stands.
+        CoinsView widened = chain_.utxo();
+        for (int pass = 0; pass < 10; ++pass) {
+            bool progressed = false;
+            for (const auto& mtx : mempool_.transactions()) {
+                bool ready = true;
+                for (const auto& in : mtx.inputs) {
+                    if (!widened.contains(in.previous)) ready = false;
+                }
+                if (!ready) continue;
+                bool applied = false;
+                for (const auto& in : mtx.inputs) {
+                    if (widened.spend(in.previous)) applied = true;
+                }
+                if (!applied) continue;
+                const Hash256 id = mtx.txid();
+                for (size_t i = 0; i < mtx.outputs.size(); ++i) {
+                    Coin c;
+                    c.value = mtx.outputs[i].value;
+                    c.locking_script = mtx.outputs[i].locking_script;
+                    c.height = 0;
+                    c.coinbase = false;
+                    widened.add(OutPoint{id, static_cast<uint32_t>(i)}, c);
+                }
+                progressed = true;
+            }
+            if (!progressed) break;
+        }
+        bool all_present = true;
+        for (const auto& in : tx.inputs) {
+            if (!widened.contains(in.previous)) all_present = false;
+        }
+        if (!all_present) return false; // original err stands
+        std::string werr;
+        if (!validate_transaction(chain_.params(), tx, widened, chain_.height() + 1, werr)) return false;
+        if (!mempool_.fee_admissible(tx, widened, mempool_.total_bytes(), err)) return false;
+        return mempool_.add_orphan(tx, err);
+    }
     if (!mempool_.fee_admissible(tx, simulated, mempool_.total_bytes(), err)) return false;
     return mempool_.add(tx, err);
 }
