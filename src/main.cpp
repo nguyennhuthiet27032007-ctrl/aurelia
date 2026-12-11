@@ -2198,117 +2198,155 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
         }
         if (!validate_header_chain(headers, params, node, start, err)) return false;
         const uint64_t batch_end = start + headers.size() - 1;
-        for (uint64_t h = start; h <= batch_end; ++h) {
-            const Hash512 expected_hash = headers[h - start].hash();
-            Block block;
-            bool have_block = false;
-            // Compact-block attempt (F53): one try for v6+ peers, then a
-            // single full-block fallback. Any compact failure (bad short
-            // ids, missing-tx failure, hash mismatch) falls through to the
-            // full fetch; the block still goes through accept_block_persist
-            // full validation below either way — compact data is transport,
-            // never trust.
-            if (remote.version >= 6) {
-                node.count_compact_attempt();
-                Writer cw;
-                cw.u64(h);
-                bool compact_ok = false;
-                if (send_net_message(conn, NetMessageType::kGetCompactBlock, cw.take(), err)) {
-                    NetMessage cm;
-                    if (recv_skip_gossip(conn, cm, err, book)) {
-                        if (cm.type == NetMessageType::kBlockNotFound) {
-                            err = "missing block at height " + std::to_string(h);
-                            return false;
-                        }
-                        if (cm.type == NetMessageType::kBlock) {
-                            compact_ok = decode_block_payload(cm.payload, block) &&
-                                         block.header.hash() == expected_hash;
-                        } else if (cm.type == NetMessageType::kCompactBlock) {
-                            CompactBlock cb;
-                            std::string cerr;
-                            if (decode_compact_block_payload(cm.payload, cb, cerr) &&
-                                cb.header.hash() == expected_hash) {
-                                std::vector<Transaction> available;
-                                {
-                                    std::lock_guard<std::recursive_mutex> lock(node.mutex());
-                                    available = node.mempool().transactions();
-                                }
-                                std::vector<std::optional<Transaction>> filled;
-                                std::vector<uint32_t> missing;
-                                reconstruct_compact_block(cb, available, filled, missing);
-                                node.count_compact_missing(missing.size());
-                                bool assembled_ok = true;
-                                if (!missing.empty()) {
-                                    NetMessage rm;
-                                    if (send_net_message(conn, NetMessageType::kGetBlockTx,
-                                                         encode_blocktx_request(h, missing), err) &&
-                                        recv_skip_gossip(conn, rm, err, book) &&
-                                        rm.type == NetMessageType::kBlockTx) {
-                                        std::vector<Transaction> got;
-                                        if (decode_blocktx_response(rm.payload, got, cerr) &&
-                                            got.size() == missing.size()) {
-                                            for (size_t k = 0; k < missing.size(); ++k) {
-                                                filled[missing[k]] = got[k];
-                                            }
-                                        } else {
-                                            assembled_ok = false;
+        // F74 pipelined block download: issue the initial fetch requests
+        // for a window of heights back-to-back, then drain the replies
+        // in order (the peer answers sequentially per connection, so
+        // reply order matches request order). This overlaps RTT across
+        // blocks instead of paying one round trip per block: at 50 ms
+        // RTT a 2000-block batch costs ~100 s sequential vs ~12 s with
+        // window 8 (plus transfer time). Compact reconstruction,
+        // getblocktxns subrounds, full-fetch fallback, and validation
+        // still happen strictly in height order in phase 3, after the
+        // window's initial replies are drained, so wire order is never
+        // ambiguous. AURELIA_SYNC_PIPELINE=1 degenerates to the old
+        // sequential behavior through the same code path.
+        size_t pipeline = 8;
+        if (const char* pe = std::getenv("AURELIA_SYNC_PIPELINE")) {
+            const long v = std::strtol(pe, nullptr, 10);
+            pipeline = v < 1 ? 1 : (v > 64 ? 64 : static_cast<size_t>(v));
+        }
+        if (remote.version < 6) pipeline = 1;
+        for (uint64_t base = start; base <= batch_end;) {
+            const size_t window =
+                static_cast<size_t>(std::min<uint64_t>(pipeline, batch_end + 1 - base));
+            std::vector<NetMessage> slots(window);
+            for (size_t j = 0; j < window; ++j) {
+                Writer rw;
+                rw.u64(base + j);
+                if (!send_net_message(conn,
+                                      remote.version >= 6 ? NetMessageType::kGetCompactBlock
+                                                          : NetMessageType::kGetBlock,
+                                      rw.take(), err)) {
+                    return false;
+                }
+            }
+            for (size_t j = 0; j < window; ++j) {
+                if (!recv_skip_gossip(conn, slots[j], err, book)) return false;
+            }
+            // Don't buffer many huge full-block replies in flight.
+            for (const auto& s : slots) {
+                if (s.payload.size() > 8u * 1024u * 1024u) pipeline = 1;
+            }
+            for (size_t j = 0; j < window; ++j) {
+                const uint64_t h = base + j;
+                const Hash512 expected_hash = headers[h - start].hash();
+                const NetMessage& slot = slots[j];
+                Block block;
+                bool have_block = false;
+                if (slot.type == NetMessageType::kBlockNotFound) {
+                    err = "missing block at height " + std::to_string(h);
+                    return false;
+                }
+                // Compact-block attempt (F53) on the prefetched reply:
+                // any failure (bad short ids, missing-tx failure, hash
+                // mismatch) falls through to the full-block fallback.
+                // Compact data is transport, never trust: full validation
+                // happens at accept below either way.
+                if (remote.version >= 6) {
+                    node.count_compact_attempt();
+                    bool compact_ok = false;
+                    if (slot.type == NetMessageType::kBlock) {
+                        compact_ok = decode_block_payload(slot.payload, block) &&
+                                     block.header.hash() == expected_hash;
+                    } else if (slot.type == NetMessageType::kCompactBlock) {
+                        CompactBlock cb;
+                        std::string cerr;
+                        if (decode_compact_block_payload(slot.payload, cb, cerr) &&
+                            cb.header.hash() == expected_hash) {
+                            std::vector<Transaction> available;
+                            {
+                                std::lock_guard<std::recursive_mutex> lock(node.mutex());
+                                available = node.mempool().transactions();
+                            }
+                            std::vector<std::optional<Transaction>> filled;
+                            std::vector<uint32_t> missing;
+                            reconstruct_compact_block(cb, available, filled, missing);
+                            node.count_compact_missing(missing.size());
+                            bool assembled_ok = true;
+                            if (!missing.empty()) {
+                                NetMessage rm;
+                                if (send_net_message(conn, NetMessageType::kGetBlockTx,
+                                                     encode_blocktx_request(h, missing), err) &&
+                                    recv_skip_gossip(conn, rm, err, book) &&
+                                    rm.type == NetMessageType::kBlockTx) {
+                                    std::vector<Transaction> got;
+                                    if (decode_blocktx_response(rm.payload, got, cerr) &&
+                                        got.size() == missing.size()) {
+                                        for (size_t k = 0; k < missing.size(); ++k) {
+                                            filled[missing[k]] = got[k];
                                         }
                                     } else {
                                         assembled_ok = false;
                                     }
+                                } else {
+                                    assembled_ok = false;
                                 }
-                                if (assembled_ok) {
-                                    std::vector<Transaction> all;
-                                    all.reserve(filled.size());
-                                    for (auto& f : filled) {
-                                        if (!f) { assembled_ok = false; break; }
-                                        all.push_back(*f);
-                                    }
-                                    if (assembled_ok &&
-                                        assemble_compact_block(cb, all, block) &&
-                                        block.header.hash() == expected_hash) {
-                                        compact_ok = true;
-                                    }
+                            }
+                            if (assembled_ok) {
+                                std::vector<Transaction> all;
+                                all.reserve(filled.size());
+                                for (auto& f : filled) {
+                                    if (!f) { assembled_ok = false; break; }
+                                    all.push_back(*f);
+                                }
+                                if (assembled_ok &&
+                                    assemble_compact_block(cb, all, block) &&
+                                    block.header.hash() == expected_hash) {
+                                    compact_ok = true;
                                 }
                             }
                         }
                     }
+                    if (compact_ok) {
+                        have_block = true;
+                        node.count_compact_success();
+                    } else {
+                        node.count_compact_fallback();
+                        err.clear(); // fall back to the full-block fetch below (bounded: one fallback)
+                    }
+                } else if (slot.type == NetMessageType::kBlock) {
+                    have_block = decode_block_payload(slot.payload, block) &&
+                                 block.header.hash() == expected_hash;
                 }
-                if (compact_ok) {
-                    have_block = true;
-                    node.count_compact_success();
-                } else {
-                    node.count_compact_fallback();
-                    err.clear(); // fall back to the full-block fetch below (bounded: one fallback)
+                if (!have_block) {
+                    Writer bw;
+                    bw.u64(h);
+                    if (!send_net_message(conn, NetMessageType::kGetBlock, bw.take(), err)) return false;
+                    NetMessage bmsg;
+                    if (!recv_skip_gossip(conn, bmsg, err, book)) return false;
+                    if (bmsg.type == NetMessageType::kBlockNotFound) {
+                        err = "missing block at height " + std::to_string(h);
+                        return false;
+                    }
+                    if (bmsg.type != NetMessageType::kBlock) {
+                        err = "unexpected message type";
+                        return false;
+                    }
+                    if (!decode_block_payload(bmsg.payload, block)) {
+                        err = "bad block payload";
+                        return false;
+                    }
                 }
-            }
-            if (!have_block) {
-                Writer bw;
-                bw.u64(h);
-                if (!send_net_message(conn, NetMessageType::kGetBlock, bw.take(), err)) return false;
-                NetMessage bmsg;
-                if (!recv_skip_gossip(conn, bmsg, err, book)) return false;
-                if (bmsg.type == NetMessageType::kBlockNotFound) {
-                    err = "missing block at height " + std::to_string(h);
+                // 0 = ChainState uses the current system time for the future check.
+                if (!node.accept_block_persist(block, 0, err)) {
+                    // Already have this block (e.g. received earlier via a
+                    // direct push onto a then-side branch): not fatal.
+                    if (err.find("duplicate") != std::string::npos) continue;
+                    err = "reject block at height " + std::to_string(h) + ": " + err;
                     return false;
                 }
-                if (bmsg.type != NetMessageType::kBlock) {
-                    err = "unexpected message type";
-                    return false;
-                }
-                if (!decode_block_payload(bmsg.payload, block)) {
-                    err = "bad block payload";
-                    return false;
-                }
             }
-            // 0 = ChainState uses the current system time for the future check.
-            if (!node.accept_block_persist(block, 0, err)) {
-                // Already have this block (e.g. received earlier via a
-                // direct push onto a then-side branch): not fatal.
-                if (err.find("duplicate") != std::string::npos) continue;
-                err = "reject block at height " + std::to_string(h) + ": " + err;
-                return false;
-            }
+            base += window;
         }
         if (headers.size() < 2000) break;
     }
