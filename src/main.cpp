@@ -414,6 +414,35 @@ static void dial_peer_loop(const std::shared_ptr<PeerBookState>& book, std::stri
     }
 }
 
+// F68: diversity prefix for outbound dial caps — IPv4 /24 (first three
+// octets), IPv6 first four hextets (~ /64). Hostnames fall back to the
+// full host (the stricter per-host cap still applies).
+static std::string peer_diversity_prefix(const std::string& host) {
+    if (host.find(':') != std::string::npos) {
+        int colons = 0;
+        for (size_t i = 0; i < host.size(); ++i) {
+            if (host[i] == ':' && ++colons == 4) return host.substr(0, i + 1);
+        }
+        return host;
+    }
+    const size_t d1 = host.find('.');
+    if (d1 == std::string::npos) return host;
+    const size_t d2 = host.find('.', d1 + 1);
+    if (d2 == std::string::npos) return host;
+    const size_t d3 = host.find('.', d2 + 1);
+    if (d3 == std::string::npos) return host;
+    return host.substr(0, d3 + 1);
+}
+
+static std::string entry_host_of(const std::string& entry) {
+    if (!entry.empty() && entry[0] == '[') {
+        const size_t close = entry.find(']');
+        return close == std::string::npos ? entry : entry.substr(1, close - 1);
+    }
+    const size_t p = entry.rfind(':');
+    return p == std::string::npos ? entry : entry.substr(0, p);
+}
+
 static void book_spawn_dial(const std::shared_ptr<PeerBookState>& book, const std::string& host,
                             uint16_t sport) {
     const std::string entry = endpoint_key(host, sport);
@@ -430,15 +459,16 @@ static void book_spawn_dial(const std::shared_ptr<PeerBookState>& book, const st
             if (d.rfind(prefix, 0) == 0) ++same_host;
         }
         if (same_host >= 2) return;
-        // Eclipse resistance: cap concurrent dials per IPv4 first octet.
-        const size_t dot = host.find('.');
-        if (dot != std::string::npos) {
-            const std::string first_octet = host.substr(0, dot) + ".";
-            int same_octet = 0;
+        // Eclipse resistance: cap concurrent dials per diversity prefix
+        // (IPv4 /24, IPv6 first four hextets) — finer than the previous
+        // first-octet cap, still simple string bookkeeping.
+        {
+            const std::string want_prefix = peer_diversity_prefix(host);
+            int same_prefix = 0;
             for (const auto& d : book->dialing) {
-                if (d.rfind(first_octet, 0) == 0) ++same_octet;
+                if (peer_diversity_prefix(entry_host_of(d)) == want_prefix) ++same_prefix;
             }
-            if (same_octet >= 8) return;
+            if (same_prefix >= 4) return;
         }
         book->dialing.insert(entry);
         book->states[entry] = PeerState::Connecting;

@@ -12,7 +12,11 @@
 #include "crypto/ml_dsa.h"
 #include "crypto/signature.h"
 #include "crypto/slh_dsa.h"
+#include "kernel/chainstate.h"
+#include "mining/miner.h"
 #include "primitives/block.h"
+#include "script/script.h"
+#include "wallet/wallet.h"
 
 using namespace aurelia;
 
@@ -72,5 +76,59 @@ int main() {
     bench_sig("ed25519-legacy", SignatureAlgorithm::kEd25519Legacy, 2000, 2000);
     bench_sig("ml-dsa-65", SignatureAlgorithm::kMlDsa65, 200, 200);
     bench_sig("slh-dsa-128s", SignatureAlgorithm::kSlhDsa, 20, 20);
+    // Block acceptance throughput (regtest, max target): empty blocks, then
+    // blocks with one ML-DSA spend each. Measures validation+apply path.
+    {
+        const ConsensusParams& rp = regtest_params();
+        auto wk = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+        auto wk2 = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+        ChainState chain(rp);
+        std::string err;
+        if (wk && wk2 && chain.initialize(err)) {
+            std::vector<Block> pre;
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < 105; ++i) {
+                Block b = create_block(rp, chain, wk->locking_script, {},
+                                       chain.tip().header.timestamp + rp.block_interval_seconds);
+                chain.accept_block(b, 0, err);
+                if (i == 0) pre.push_back(b);
+            }
+            double s_empty = seconds_since(t0);
+            std::printf("accept empty blocks: %.0f blocks/s (105 blocks in %.2fs)\n",
+                        105 / s_empty, s_empty);
+            // Pre-sign 100 spends of the first 100 coinbases (mature by h>=101
+            // for coinbase 1; later coins mature progressively — spend coin i
+            // at height >= i+101 by construction of the loop below).
+            std::vector<Transaction> spends;
+            for (uint32_t h = 1; h <= 100; ++h) {
+                const Block* cb = chain.ancestor_at_height(h);
+                if (!cb) break;
+                Coin coin{cb->transactions[0].outputs[0].value,
+                          cb->transactions[0].outputs[0].locking_script, h, true};
+                Transaction tx;
+                tx.version = 1;
+                tx.chain_id = rp.chain_id;
+                TxInput in;
+                in.previous = OutPoint{cb->transactions[0].txid(), 0};
+                tx.inputs.push_back(in);
+                TxOutput o;
+                o.value = coin.value - 1000;
+                o.locking_script = wk2->locking_script;
+                tx.outputs.push_back(o);
+                if (sign_transaction_input(rp, tx, 0, coin, wk->keypair)) spends.push_back(std::move(tx));
+            }
+            t0 = std::chrono::steady_clock::now();
+            int accepted = 0;
+            for (auto& tx : spends) {
+                Block b = create_block(rp, chain, wk->locking_script, {tx},
+                                       chain.tip().header.timestamp + rp.block_interval_seconds);
+                std::string aerr;
+                if (chain.accept_block(b, 0, aerr)) ++accepted;
+            }
+            double s_tx = seconds_since(t0);
+            std::printf("accept 1tx(ML-DSA) blocks: %d accepted, %.0f blocks/s (%.2fs for %zu)\n",
+                        accepted, accepted / s_tx, s_tx, spends.size());
+        }
+    }
     return 0;
 }

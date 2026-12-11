@@ -64,3 +64,11 @@ Single-host, single-thread (trừ miner đa luồng cục bộ), build Release c
 - Các cải tiến vòng 3–4 (orphan pool, RBF-lite, fee-under-load, /metrics,
   miner mempool-sync) không làm thay đổi các số đo cốt lõi ở trên (hash/
   chữ ký không đổi); suite sau vòng 4: 10.725 checks, 0 failures.
+- **Iteration 5 measurements** (`aurelia_bench`, same host): block-accept
+  throughput on regtest = **20.287 empty blocks/s**, **5.478 blocks/s** với
+  1 giao dịch ML-DSA/block (single-thread, đường validation+apply thật qua
+  ChainState). Đây là cận trên của throughput xác thực cục bộ, không phải
+  thông lượng mạng (mạng còn bị giới hạn bởi interval 480s và dung lượng chữ ký).
+- **Peer diversity:** outbound dial nay giới hạn theo tiền tố /24 (IPv4) và
+  4 hextet đầu (IPv6) ở mức 4 kết nối đồng thời (trước đây theo octet đầu
+  tiên) — kiểm chứng sống bằng minersync hai node trên binary mới.
