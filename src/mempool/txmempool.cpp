@@ -161,29 +161,40 @@ std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size
     std::vector<Transaction> out;
     CoinsView simulated = view;
     std::set<OutPoint> used;
-    for (const auto& [id, tx] : txs_) {
-        if (out.size() >= max_count) break;
-        bool ok = true;
-        for (const auto& in : tx.inputs) {
-            if (used.count(in.previous) || !simulated.contains(in.previous)) {
-                ok = false;
-                break;
+    std::set<Hash256> chosen;
+    // F68: multi-pass selection so chained spends are package-mined in the
+    // same block regardless of txid map order (single pass could skip a
+    // child whose txid sorts before its parent's).
+    bool progressed = true;
+    while (progressed && out.size() < max_count) {
+        progressed = false;
+        for (const auto& [id, tx] : txs_) {
+            if (out.size() >= max_count) break;
+            if (chosen.count(id)) continue;
+            bool ok = true;
+            for (const auto& in : tx.inputs) {
+                if (used.count(in.previous) || !simulated.contains(in.previous)) {
+                    ok = false;
+                    break;
+                }
             }
+            if (!ok) continue;
+            for (const auto& in : tx.inputs) used.insert(in.previous);
+            // Apply without signature re-check; caller must validate before acceptance.
+            const Hash256 txid = tx.txid();
+            for (const auto& in : tx.inputs) simulated.spend(in.previous);
+            for (size_t i = 0; i < tx.outputs.size(); ++i) {
+                Coin coin;
+                coin.value = tx.outputs[i].value;
+                coin.locking_script = tx.outputs[i].locking_script;
+                coin.height = 0;
+                coin.coinbase = false;
+                simulated.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+            }
+            chosen.insert(id);
+            out.push_back(tx);
+            progressed = true;
         }
-        if (!ok) continue;
-        for (const auto& in : tx.inputs) used.insert(in.previous);
-        // Apply without signature re-check; caller must validate before acceptance.
-        Hash256 txid = tx.txid();
-        for (const auto& in : tx.inputs) simulated.spend(in.previous);
-        for (size_t i = 0; i < tx.outputs.size(); ++i) {
-            Coin coin;
-            coin.value = tx.outputs[i].value;
-            coin.locking_script = tx.outputs[i].locking_script;
-            coin.height = 0;
-            coin.coinbase = false;
-            simulated.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
-        }
-        out.push_back(tx);
     }
     return out;
 }

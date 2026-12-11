@@ -72,3 +72,9 @@ Single-host, single-thread (trừ miner đa luồng cục bộ), build Release c
 - **Peer diversity:** outbound dial nay giới hạn theo tiền tố /24 (IPv4) và
   4 hextet đầu (IPv6) ở mức 4 kết nối đồng thời (trước đây theo octet đầu
   tiên) — kiểm chứng sống bằng minersync hai node trên binary mới.
+- **Iteration 6 measurements** (`aurelia_bench`, regtest, while the 24h
+  campaign runs on the same host — treat as lower bounds under load):
+  empty-block accept 17.952/s; 1-tx ML-DSA blocks 4.818/s; one 100-tx
+  ML-DSA block accepted at **20.488 tx/s** (parallel signature
+  pre-verification in the acceptance path). Miner mempool inclusion
+  (package mining, multi-pass selection) verified live end-to-end.

@@ -76,8 +76,10 @@ int main() {
     bench_sig("ed25519-legacy", SignatureAlgorithm::kEd25519Legacy, 2000, 2000);
     bench_sig("ml-dsa-65", SignatureAlgorithm::kMlDsa65, 200, 200);
     bench_sig("slh-dsa-128s", SignatureAlgorithm::kSlhDsa, 20, 20);
-    // Block acceptance throughput (regtest, max target): empty blocks, then
-    // blocks with one ML-DSA spend each. Measures validation+apply path.
+    // Block acceptance throughput (regtest, max target): empty blocks,
+    // one 100-transaction ML-DSA block, then 1-tx blocks. Coinbase
+    // maturity (100) drives the ordering: mine 205 empties first so
+    // coinbases 1..100 are mature for the big block at height 206.
     {
         const ConsensusParams& rp = regtest_params();
         auto wk = create_wallet_key(SignatureAlgorithm::kMlDsa65);
@@ -85,24 +87,18 @@ int main() {
         ChainState chain(rp);
         std::string err;
         if (wk && wk2 && chain.initialize(err)) {
-            std::vector<Block> pre;
             auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < 105; ++i) {
+            for (int i = 0; i < 205; ++i) {
                 Block b = create_block(rp, chain, wk->locking_script, {},
                                        chain.tip().header.timestamp + rp.block_interval_seconds);
                 chain.accept_block(b, 0, err);
-                if (i == 0) pre.push_back(b);
             }
             double s_empty = seconds_since(t0);
-            std::printf("accept empty blocks: %.0f blocks/s (105 blocks in %.2fs)\n",
-                        105 / s_empty, s_empty);
-            // Pre-sign 100 spends of the first 100 coinbases (mature by h>=101
-            // for coinbase 1; later coins mature progressively — spend coin i
-            // at height >= i+101 by construction of the loop below).
-            std::vector<Transaction> spends;
-            for (uint32_t h = 1; h <= 100; ++h) {
+            std::printf("accept empty blocks: %.0f blocks/s (205 blocks in %.2fs)\n",
+                        205 / s_empty, s_empty);
+            auto make_spend = [&](uint32_t h) {
                 const Block* cb = chain.ancestor_at_height(h);
-                if (!cb) break;
+                if (!cb) return Transaction{};
                 Coin coin{cb->transactions[0].outputs[0].value,
                           cb->transactions[0].outputs[0].locking_script, h, true};
                 Transaction tx;
@@ -115,15 +111,29 @@ int main() {
                 o.value = coin.value - 1000;
                 o.locking_script = wk2->locking_script;
                 tx.outputs.push_back(o);
-                if (sign_transaction_input(rp, tx, 0, coin, wk->keypair)) spends.push_back(std::move(tx));
-            }
+                sign_transaction_input(rp, tx, 0, coin, wk->keypair);
+                return tx;
+            };
+            std::vector<Transaction> many;
+            for (uint32_t h = 1; h <= 100; ++h) many.push_back(make_spend(h));
+            Block big = create_block(rp, chain, wk->locking_script, many,
+                                     chain.tip().header.timestamp + rp.block_interval_seconds);
+            t0 = std::chrono::steady_clock::now();
+            std::string aerr;
+            const bool ok = chain.accept_block(big, 0, aerr);
+            double s_big = seconds_since(t0);
+            std::printf("accept 100tx(ML-DSA) block: ok=%d %.1f tx/s (%.3fs, %zu txs) %s\n",
+                        ok ? 1 : 0, ok ? many.size() / s_big : 0.0, s_big, many.size(),
+                        ok ? "" : aerr.c_str());
+            std::vector<Transaction> spends;
+            for (uint32_t h = 101; h <= 200; ++h) spends.push_back(make_spend(h));
             t0 = std::chrono::steady_clock::now();
             int accepted = 0;
             for (auto& tx : spends) {
                 Block b = create_block(rp, chain, wk->locking_script, {tx},
                                        chain.tip().header.timestamp + rp.block_interval_seconds);
-                std::string aerr;
-                if (chain.accept_block(b, 0, aerr)) ++accepted;
+                std::string aerr2;
+                if (chain.accept_block(b, 0, aerr2)) ++accepted;
             }
             double s_tx = seconds_since(t0);
             std::printf("accept 1tx(ML-DSA) blocks: %d accepted, %.0f blocks/s (%.2fs for %zu)\n",

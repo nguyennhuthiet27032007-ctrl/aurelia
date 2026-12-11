@@ -2596,6 +2596,50 @@ static void test_mempool_rbf() {
     CHECK(node.mempool().get(tx_high.txid()) != nullptr);
 }
 
+// F68: package mining — a chained child whose txid sorts BEFORE its
+// parent must still be selected in the same block (multi-pass selection).
+static void test_package_mining_selection() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob);
+    CoinsView view;
+    Coin c1{100000, alice->locking_script, 1, false};
+    OutPoint p1;
+    p1.txid.fill(0x11);
+    p1.index = 0;
+    view.add(p1, c1);
+    auto mk = [&](const OutPoint& prev, uint64_t out_value, const Bytes& script) {
+        Transaction t;
+        t.version = kTxVersion1;
+        t.chain_id = params().chain_id;
+        TxInput in;
+        in.previous = prev;
+        t.inputs.push_back(in);
+        TxOutput o;
+        o.value = out_value;
+        o.locking_script = script;
+        t.outputs.push_back(o);
+        return t;
+    };
+    Transaction parent = mk(p1, 60000, bob->locking_script);
+    Transaction child = mk(OutPoint{parent.txid(), 0}, 50000, alice->locking_script);
+    for (int tweak = 0; tweak < 1000 && !(child.txid() < parent.txid()); ++tweak) {
+        parent = mk(p1, 60000 - static_cast<uint64_t>(tweak + 1), bob->locking_script);
+        child = mk(OutPoint{parent.txid(), 0}, 50000, alice->locking_script);
+    }
+    CHECK(child.txid() < parent.txid()); // ensure adverse map order
+    TxMempool pool;
+    std::string err;
+    CHECK(pool.add(child, err)); // admission does not validate UTXO presence
+    CHECK(pool.add(parent, err));
+    auto sel = pool.select_for_block(view, 10);
+    CHECK(sel.size() == 2);
+    if (sel.size() == 2) {
+        CHECK(sel[0].txid() == parent.txid());
+        CHECK(sel[1].txid() == child.txid());
+    }
+}
+
 static void test_tx_orphan_pool() {
     auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
     auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
@@ -3881,6 +3925,7 @@ int main() {
     test_asert_prototype();
     test_mempool_fee_stats();
     test_tx_orphan_pool();
+    test_package_mining_selection();
     test_mempool_rbf();
     test_selfish_mining_model();
     test_persist_prune_restart();
