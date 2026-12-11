@@ -179,3 +179,18 @@ live smoke PASS; Linux build verified by CI compile.
   kernel structure. Grid-size sweep flat (251–289 MH/s).
 - Linux now loads OpenCL via dlopen (same kernels/self-checks/CPU
   fallback); Windows path unchanged.
+
+## F76 update (sync round 2, branch f76-sync-round2)
+
+Full report: `docs/F76_SYNC_ROUND2_REPORT.md`. Suite 12.025 checks
+green; live smoke PASS.
+
+- **Compact subrounds pipelined:** bulk sync no longer pays one
+  getblocktxns RTT per tx-bearing block. Measured (50 ms RTT proxy,
+  190-block chain with 60 tx blocks): 14,98 s sequential → 7,50 s
+  (F74 pipeline) → **4,79 s** (F76).
+- **IBLT escalation:** one budget-guarded 8x retry converts the
+  10%-difference case from fallback to exact recovery (387 KB total
+  vs 320 KB full inventory — full coverage vs the 2.000 cap);
+  responder declines sketches that would cost more than inventory.
+- Remaining sync gap: cross-peer parallel download.

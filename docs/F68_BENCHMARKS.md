@@ -138,3 +138,11 @@ F66 campaign — lower bounds):
 - Kernel variants (50M scans): array 265,1M; reg 264,8–287,2M
   (grid sweep flat); reg32 split-lane 293,7M H/s. INT64-bound.
 - Suite: 12.014 checks, 0 failures.
+
+## F76 addendum (branch f76-sync-round2)
+
+- Sync (proxy 25ms/chunk/dir, 190 blocks/60 tx-blocks): sequential
+  14,98 s; pipeline8 serial-subround 7,50 s; pipeline8 pipelined
+  subrounds **4,79 s** (rerun 5,16 s). Same tip all runs.
+- IBLT with retry: diff 0–1% one-shot 43.016 B; 10% recovers on retry
+  (387.088 B total); 50% falls back. Suite: 12.025 checks.
