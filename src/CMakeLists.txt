@@ -45,6 +45,12 @@ if(WIN32)
     target_link_libraries(aurelia_core PUBLIC ws2_32)
 endif()
 
+# F75: GPU miner loads OpenCL at runtime (dlopen on Linux, no link-time
+# dependency on an OpenCL SDK — the driver runtime is enough).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_libraries(aurelia_core PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # OpenSSL 3.5+ (SLH-DSA, FIPS 205; TLS) and LevelDB (chainstate). Defaults point at
 # the locally built prefixes under .deps/; override for other layouts.
 set(AURELIA_OPENSSL_ROOT "${CMAKE_SOURCE_DIR}/.deps/openssl-install" CACHE PATH
