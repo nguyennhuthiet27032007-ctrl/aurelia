@@ -32,6 +32,7 @@
 #include "kernel/chainstate.h"
 #include "mining/miner.h"
 #include "net/net.h"
+#include "node/blockstorage.h"
 #include "node/context.h"
 #include "rpc/server.h"
 #include "wallet/store.h"
@@ -131,7 +132,9 @@ static void print_usage(const char* argv0) {
               << "  " << argv0 << " wallet balance <wallet> [storage] [password]\n"
               << "  " << argv0 << " wallet send <wallet> <to_address> <amount> [storage] [password]\n"
               << " txbroadcast <host> <port> <wallet> <to_address> <amount> [storage] [password]\n"
-              << "  " << argv0 << " mine <blocks> <wallet> [storage] [password]\n";
+              << "  " << argv0 << " mine <blocks> <wallet> [storage] [password]\n"
+              << "  " << argv0 << " snapshot export <storage> <outdir>\n"
+              << "  " << argv0 << " snapshot import <bundle_dir> <storage>\n";
 }
 
 static int cmd_utxodigest(const std::string& storage_path) {
@@ -1587,6 +1590,201 @@ static int cmd_wallet_balance(const std::string& wallet_path, const std::string&
     return 0;
 }
 
+
+// F68 snapshot transfer (operator-level, verified): export copies a
+// STOPPED node's storage + sidecars with a SHA3-512 file manifest;
+// import verifies the manifest, installs into an empty target, and proves
+// startup (incl. the F67 manifest gate) before reporting success.
+static bool copy_tree_skip_lock(const std::filesystem::path& src,
+                                const std::filesystem::path& dst, std::string& err) {
+    std::error_code ec;
+    std::filesystem::create_directories(dst, ec);
+    if (ec) { err = "cannot create " + dst.string() + ": " + ec.message(); return false; }
+    for (auto it = std::filesystem::recursive_directory_iterator(src, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        const auto rel = std::filesystem::relative(it->path(), src, ec);
+        if (ec) break;
+        if (rel.filename() == "LOCK") continue;
+        const auto target = dst / rel;
+        if (it->is_directory()) {
+            std::filesystem::create_directories(target, ec);
+        } else if (it->is_regular_file()) {
+            std::filesystem::copy_file(it->path(), target,
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) { err = "copy failed for " + it->path().string() + ": " + ec.message(); return false; }
+        }
+    }
+    if (ec) { err = "copy traversal failed: " + ec.message(); return false; }
+    return true;
+}
+
+static bool hash_file_sha3_512(const std::filesystem::path& file, std::string& hex_out,
+                               std::string& err) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) { err = "cannot read " + file.string(); return false; }
+    Sha3512 h;
+    char buf[65536];
+    while (in) {
+        in.read(buf, sizeof(buf));
+        const std::streamsize n = in.gcount();
+        if (n > 0) h.update(reinterpret_cast<const uint8_t*>(buf), static_cast<size_t>(n));
+    }
+    Hash512 digest{};
+    h.final(digest);
+    hex_out = hex_encode(digest);
+    return true;
+}
+
+static bool write_bundle_manifest(const std::filesystem::path& root, std::string& err) {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_regular_file() && it->path().filename() != "MANIFEST.sha3-512.txt") {
+            files.push_back(it->path());
+        }
+    }
+    if (ec) { err = "traversal failed: " + ec.message(); return false; }
+    std::sort(files.begin(), files.end());
+    std::ofstream out(root / "MANIFEST.sha3-512.txt", std::ios::binary | std::ios::trunc);
+    if (!out) { err = "cannot write manifest"; return false; }
+    for (const auto& f : files) {
+        std::string hex;
+        if (!hash_file_sha3_512(f, hex, err)) return false;
+        const std::string rel = std::filesystem::relative(f, root, ec).generic_string();
+        out << hex << "  " << rel << "\n";
+        if (!out) { err = "manifest write failed"; return false; }
+    }
+    return true;
+}
+
+static int cmd_snapshot_export(const std::string& storage_path, const std::string& outdir_path) {
+    namespace fs = std::filesystem;
+    const fs::path storage(storage_path);
+    const fs::path outdir(outdir_path);
+    std::error_code ec;
+    if (fs::exists(outdir, ec) && !fs::is_empty(outdir, ec)) {
+        std::cerr << "snapshot export: output dir exists and is not empty: " << outdir << "\n";
+        return 1;
+    }
+    // Require the node stopped: a read-only open must succeed (LevelDB
+    // lock is exclusive), proving no live writer holds the storage.
+    // NOTE: BlockStorage::open(append=false) DESTROYS the DB — the probe
+    // must use open_read() (caught by live test, F68).
+    uint64_t stored = 0;
+    {
+        BlockStorage probe;
+        if (!probe.open_read(storage_path)) {
+            std::cerr << "snapshot export: cannot open storage read-only (node running?): "
+                      << storage_path << "\n";
+            return 1;
+        }
+        stored = 0;
+        {
+            std::map<Hash512, BlockHeader> hdrs;
+            if (probe.load_all_headers(hdrs)) stored = hdrs.size();
+        }
+        probe.close();
+    }
+    {
+        std::string cerr;
+        if (!copy_tree_skip_lock(storage, outdir / "storage", cerr)) {
+            std::cerr << "snapshot export: " << cerr << "\n";
+            return 1;
+        }
+    }
+    for (const char* suffix : {".peers", ".mmr", ".smt", ".snapshot"}) {
+        const fs::path sib = fs::path(storage_path + suffix);
+        if (fs::exists(sib, ec)) {
+            fs::copy_file(sib, outdir / ("storage" + std::string(suffix)),
+                          fs::copy_options::overwrite_existing, ec);
+            if (ec) {
+                std::cerr << "snapshot export: sibling copy failed: " << ec.message() << "\n";
+                return 1;
+            }
+        }
+    }
+    std::string err;
+    if (!write_bundle_manifest(outdir, err)) {
+        std::cerr << "snapshot export: " << err << "\n";
+        return 1;
+    }
+    std::cout << "snapshot exported: blocks=" << stored << " to " << outdir << "\n";
+    return 0;
+}
+
+static int cmd_snapshot_import(const std::string& indir_path, const std::string& storage_path) {
+    namespace fs = std::filesystem;
+    const fs::path indir(indir_path);
+    const fs::path storage(storage_path);
+    std::error_code ec;
+    if (fs::exists(storage, ec) && !fs::is_empty(storage, ec)) {
+        std::cerr << "snapshot import: target exists and is not empty: " << storage << "\n";
+        return 1;
+    }
+    // Verify the bundle manifest (existence + per-file SHA3-512).
+    const fs::path manifest = indir / "MANIFEST.sha3-512.txt";
+    std::ifstream min(manifest, std::ios::binary);
+    if (!min) {
+        std::cerr << "snapshot import: manifest not found: " << manifest << "\n";
+        return 1;
+    }
+    std::string line;
+    size_t checked = 0;
+    while (std::getline(min, line)) {
+        if (line.size() < 130 || line[128] != ' ' || line[129] != ' ') {
+            std::cerr << "snapshot import: malformed manifest line\n";
+            return 1;
+        }
+        const std::string expect = line.substr(0, 128);
+        const std::string rel = line.substr(130);
+        std::string hex;
+        std::string herr;
+        if (!hash_file_sha3_512(indir / rel, hex, herr)) {
+            std::cerr << "snapshot import: " << herr << "\n";
+            return 1;
+        }
+        if (hex != expect) {
+            std::cerr << "snapshot import: checksum mismatch for " << rel << "\n";
+            return 1;
+        }
+        ++checked;
+    }
+    std::cout << "snapshot import: verified " << checked << " files\n";
+    std::string err;
+    if (!copy_tree_skip_lock(indir / "storage", storage, err)) {
+        std::cerr << "snapshot import: " << err << "\n";
+        return 1;
+    }
+    for (const char* suffix : {".peers", ".mmr", ".smt", ".snapshot"}) {
+        const fs::path sib = indir / ("storage" + std::string(suffix));
+        if (fs::exists(sib, ec)) {
+            fs::copy_file(sib, fs::path(storage_path + suffix),
+                          fs::copy_options::overwrite_existing, ec);
+            if (ec) {
+                std::cerr << "snapshot import: sibling copy failed: " << ec.message() << "\n";
+                return 1;
+            }
+        }
+    }
+    // Prove startup (includes the F67 manifest gate + replay validation).
+    {
+        NodeContext node(active_params());
+        if (!node.initialize_with_storage(storage_path, err)) {
+            const fs::path failed = fs::path(storage_path + ".import-failed");
+            std::error_code rec;
+            fs::rename(storage, failed, rec);
+            std::cerr << "snapshot import: startup verification failed: " << err
+                      << " (preserved at " << failed << ")\n";
+            return 1;
+        }
+        std::cout << "snapshot import: verified height=" << node.chain().height()
+                  << " tip=" << hex_encode(node.chain().tip_hash()) << "\n";
+    }
+    return 0;
+}
+
 static int cmd_mine(uint64_t blocks, const std::string& wallet_path,
                     const std::string& storage_path, const std::string& password) {
     WalletKey wallet;
@@ -2407,6 +2605,17 @@ int main(int argc, char** argv) {
         uint16_t port = static_cast<uint16_t>(std::stoul(argv[2]));
         std::string storage = argc >= 4 ? argv[3] : "";
         return cmd_rpc(port, storage);
+    }
+    if (cmd == "snapshot") {
+        if (argc < 5) {
+            print_usage(argv[0]);
+            return 1;
+        }
+        const std::string sub = argv[2];
+        if (sub == "export") return cmd_snapshot_export(argv[3], argv[4]);
+        if (sub == "import") return cmd_snapshot_import(argv[3], argv[4]);
+        print_usage(argv[0]);
+        return 1;
     }
     if (cmd == "mine") {
         if (argc < 4) {
