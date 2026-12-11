@@ -15,7 +15,9 @@ cmake --build --preset release
 mkdir -p "$OUT"
 cp build/cmake-release/src/aurelia.exe "$OUT/"
 cp src/libsodium/libsodium.dll "$OUT/" 2>/dev/null || true
-(cd "$OUT" && sha256sum aurelia.exe > SHA256SUMS.txt)
+# Hash every shipped file (binary + its runtime DLL when present) so
+# verify_release can detect a swapped/missing DLL, not just a bad exe.
+(cd "$OUT" && sha256sum aurelia.exe $([ -f libsodium.dll ] && echo libsodium.dll) > SHA256SUMS.txt)
 echo "wrote $OUT/SHA256SUMS.txt"
 cat "$OUT/SHA256SUMS.txt"
 if [ -n "${AURELIA_RELEASE_GPG_KEY:-}" ]; then

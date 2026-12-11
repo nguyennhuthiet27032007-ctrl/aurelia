@@ -2,6 +2,9 @@
 
 **Status: PREPARED, NOT AUDITED.** This package prepares evidence and scope
 for a third-party audit. It does not claim any audit has been performed.
+F62 update: see `docs/AUDITOR_HANDOFF_F62.md` for the indexed handoff
+(single source of truth per topic), attack-surface inventory, security
+assumptions, and the mandatory 10-item auditor checklist.
 
 ## Scope for the auditor
 

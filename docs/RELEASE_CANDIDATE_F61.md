@@ -9,7 +9,7 @@ ký chính thức. Xác minh tính toàn vẹn hiện tại bằng SHA256SUMS đ
 | Nền tảng | File | SHA256 | Kích thước | Ghi chú |
 |---|---|---|---|---|
 | Windows x86-64 | `aurelia.exe` | `9ca1df9d7429eac5e2faded7b6dc038c2b868eae58b7586fb14afcc81ddeb32b` | 6.878.208 B (+ `libsodium.dll` 462.848 B) | `scripts/make_release.sh`, preset `windows-clang-release`, `SOURCE_DATE_EPOCH=1735689600` |
-| Linux x86-64 | `aurelia` | `6bd9d9b0d499048f6976028ccd07f40f34dce41fa56bd850125db8175bf4c969` | 8.328.352 B | Artifact `aurelia-linux-release` của CI run 48679105196 |
+| Linux x86-64 | `aurelia` | `6bd9d9b0d499048f6976028ccd07f40f34dce41fa56bd850125db8175bf4c969` | 8.328.664 B | Artifact `aurelia-linux-release` của CI run 48679105196. (Số 8.328.352 B trong bản F61 đầu tiên là lỗi chép tay; đo lại tại F62 — xem RELEASE_CANDIDATE_F62.md. Hash không đổi.) |
 
 Hai hash trên thuộc các binary được build từ source tại commit gốc của
 đợt F61 (trước các commit docs/wallet-fix sau đó trong cùng đợt — binary

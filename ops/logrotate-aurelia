@@ -1,0 +1,14 @@
+# Aurelia node log rotation TEMPLATE (F62).
+# Install: adjust path/user, cp to /etc/logrotate.d/aurelia
+# Node logs are written by the operator's supervisor (systemd journal or
+# redirect); rotate the files it produces here.
+__WORKDIR__/logs/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su __AURELIA_USER__ __AURELIA_USER__
+}

@@ -1,0 +1,27 @@
+# Aurelia node systemd unit TEMPLATE (F62).
+# Install: replace __AURELIA_USER__ and __WORKDIR__, then
+#   cp ops/aurelia-node.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable aurelia-node
+# Secrets live in __WORKDIR__/seed-node.env (mode 600), never in this unit.
+[Unit]
+Description=Aurelia node (testnet preparation - __NETWORK__ placeholder)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__AURELIA_USER__
+WorkingDirectory=__WORKDIR__
+EnvironmentFile=__WORKDIR__/seed-node.env
+ExecStart=/usr/local/bin/aurelia --network ${AURELIA_NETWORK:-testnet} serve ${AURELIA_P2P_PORT:-19331} __WORKDIR__/data
+ExecStop=/bin/kill -INT $MAINPID
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+# Node identity file must stay owner-only; systemd hardening:
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=read-only
+
+[Install]
+WantedBy=multi-user.target

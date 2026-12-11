@@ -17,6 +17,19 @@ jobs:
       SOURCE_DATE_EPOCH: "1735689600"
     steps:
       - uses: actions/checkout@v4
+      - name: F62 genesis-tool + script syntax checks
+        run: |
+          bash -n scripts/make_release.sh scripts/make_release_linux.sh \
+            scripts/sign_release.sh scripts/verify_release.sh \
+            scripts/backup_node.sh scripts/restore_node.sh scripts/bootstrap_node.sh
+          python3 -m py_compile scripts/genesis_tool.py scripts/monitor_node.py scripts/faucet.py
+          python3 scripts/genesis_tool.py validate --params scripts/genesis-parameters.proposed.json
+          python3 scripts/genesis_tool.py self-test
+          # Freeze gate must REFUSE the PROPOSED parameter set (owner approval pending).
+          if python3 scripts/genesis_tool.py freeze --params scripts/genesis-parameters.proposed.json --output /tmp/genesis-freeze.json; then
+            echo "ERROR: genesis freeze accepted PROPOSED params" >&2
+            exit 1
+          fi
       - name: Install toolchain
         run: |
           sudo apt-get update
