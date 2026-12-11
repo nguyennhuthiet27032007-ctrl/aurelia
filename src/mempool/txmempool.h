@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
 
@@ -39,6 +40,10 @@ public:
     static constexpr uint64_t kMinFeePerKbUnderLoad = 10000;
     bool fee_admissible(const Transaction& tx, const CoinsView& view,
                         size_t total_bytes, std::string& err) const;
+    // F68 RBF-lite: if every conflicting input belongs to one mempool
+    // transaction, return its txid (single-conflict replacement case).
+    // Nullopt when there is no conflict or conflicts span multiple txs.
+    std::optional<Hash256> find_conflict(const Transaction& tx) const;
     bool add(const Transaction& tx, std::string& err);
     // F68 orphan pool: valid transactions whose inputs are not yet in the
     // chain UTXO set (e.g. chained spends whose parent is mempool-only).

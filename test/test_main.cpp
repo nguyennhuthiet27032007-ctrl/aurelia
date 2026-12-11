@@ -2527,6 +2527,47 @@ static void test_mempool_fee_stats() {
 
 // F68: chained spends whose parent is mempool-only are parked as orphans
 // and promoted when the parent confirms in a block.
+// F68 RBF-lite: higher-fee conflicting transaction replaces the mempool
+// entry; lower-fee conflicts are rejected.
+static void test_mempool_rbf() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    NodeContext node(params());
+    std::string err;
+    CHECK(node.initialize(err));
+    Coin mature_coin;
+    OutPoint mature_prev;
+    for (uint32_t h = 1; h <= 102; ++h) {
+        Block b;
+        CHECK(mine_block(params(), node.chain(), alice->locking_script, {},
+                         timestamp_for(node.chain(), h), 0, 1000000, b, err));
+        CHECK(node.accept_block(b, kNow, err));
+        if (h == 1) {
+            mature_coin = Coin{b.transactions[0].outputs[0].value, b.transactions[0].outputs[0].locking_script, h, true};
+            mature_prev = OutPoint{b.transactions[0].txid(), 0};
+        }
+    }
+    const uint64_t v = mature_coin.value;
+    Transaction tx1 = make_transfer(params(), mature_coin, mature_prev, bob->locking_script,
+                                    v - 100, alice->keypair); // fee 100
+    CHECK(node.accept_transaction(tx1, err));
+    Transaction tx_low = make_transfer(params(), mature_coin, mature_prev, carol->locking_script,
+                                       v - 50, alice->keypair); // fee 50: must NOT replace
+    CHECK(!node.accept_transaction(tx_low, err));
+    CHECK(node.mempool().get(tx1.txid()) != nullptr);
+    Transaction tx_high = make_transfer(params(), mature_coin, mature_prev, carol->locking_script,
+                                        v - 5000, alice->keypair); // fee 5000: replaces
+    CHECK(node.accept_transaction(tx_high, err));
+    CHECK(node.mempool().get(tx1.txid()) == nullptr);
+    CHECK(node.mempool().get(tx_high.txid()) != nullptr);
+    Transaction tx_mid = make_transfer(params(), mature_coin, mature_prev, bob->locking_script,
+                                       v - 4000, alice->keypair); // fee 4000 < 5000: rejected
+    CHECK(!node.accept_transaction(tx_mid, err));
+    CHECK(node.mempool().get(tx_high.txid()) != nullptr);
+}
+
 static void test_tx_orphan_pool() {
     auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
     auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
@@ -3812,6 +3853,7 @@ int main() {
     test_asert_prototype();
     test_mempool_fee_stats();
     test_tx_orphan_pool();
+    test_mempool_rbf();
     test_selfish_mining_model();
     test_persist_prune_restart();
     test_historical_compat_boundaries();

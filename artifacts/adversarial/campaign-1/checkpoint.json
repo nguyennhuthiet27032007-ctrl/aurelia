@@ -1,20 +1,20 @@
 {
   "start_ts": 1796957921.3435192,
-  "accumulated_active": 36569.69682121277,
-  "segment_start_ts": 1796980811.239464,
+  "accumulated_active": 37111.80559563637,
+  "segment_start_ts": 1796996806.9442906,
   "duration": 86400,
   "phase": "p2p",
-  "elapsed": 36569.69682121277,
+  "elapsed": 37111.80559563637,
   "binary": "D:\\Aurelia\\build\\cmake-release\\src\\aurelia.exe",
   "binary_sha256": "2514c03820c44b744342618381c943d9ca8b3fedd60e99d7900db2ae62002e73",
-  "git_commit": "0a058cd86c8051ed00e19ac942e2ea4c85ba972e",
+  "git_commit": "c1587c514f2634571427d0b7047067d9a796451b",
   "counters": {
-    "raw_attacks": 2732,
-    "crafted_blocks": 347,
-    "honest_pushes": 2437,
-    "restarts": 124,
+    "raw_attacks": 2776,
+    "crafted_blocks": 353,
+    "honest_pushes": 2470,
+    "restarts": 127,
     "kill9_events": 1,
-    "convergence_checks": 62,
+    "convergence_checks": 64,
     "blocks_grown": 245,
     "grow_cycles": 49
   },
@@ -23,10 +23,10 @@
   "did_storage": false,
   "did_rpc": false,
   "pids": {
-    "A": 31356,
-    "B": 116288,
-    "C": 153520,
-    "D": 24152
+    "A": 129808,
+    "B": 154164,
+    "C": 95732,
+    "D": 96432
   },
   "last_digests": {
     "A": [

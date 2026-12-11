@@ -188,6 +188,20 @@ std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size
     return out;
 }
 
+std::optional<Hash256> TxMempool::find_conflict(const Transaction& tx) const {
+    std::optional<Hash256> found;
+    for (const auto& in : tx.inputs) {
+        auto it = spent_.find(in.previous);
+        if (it == spent_.end()) continue;
+        if (!found) {
+            found = it->second;
+        } else if (*found != it->second) {
+            return std::nullopt; // conflicts span multiple mempool txs
+        }
+    }
+    return found;
+}
+
 bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
                                size_t total_bytes, std::string& err) const {
     if (total_bytes <= kFeeLoadBytes) return true;

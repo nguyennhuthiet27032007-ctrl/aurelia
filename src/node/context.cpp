@@ -935,7 +935,41 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
         return mempool_.add_orphan(tx, err);
     }
     if (!mempool_.fee_admissible(tx, simulated, mempool_.total_bytes(), err)) return false;
-    return mempool_.add(tx, err);
+    if (mempool_.add(tx, err)) return true;
+    // F68 RBF-lite: single-conflict replacement when the newcomer pays a
+    // strictly higher absolute fee AND a strictly higher fee rate than
+    // the conflicting mempool transaction. Policy only (mempool-local);
+    // consensus validity is unchanged either way.
+    if (auto conflict = mempool_.find_conflict(tx)) {
+        const Transaction* old = mempool_.get(*conflict);
+        if (old != nullptr) {
+            auto fee_of = [&](const Transaction& t) {
+                unsigned __int128 in_sum = 0;
+                for (const auto& in : t.inputs) {
+                    if (const Coin* c = simulated.get(in.previous)) in_sum += c->value;
+                }
+                unsigned __int128 out_sum = 0;
+                for (const auto& o : t.outputs) out_sum += o.value;
+                if (in_sum <= out_sum) return static_cast<unsigned __int128>(0);
+                return in_sum - out_sum;
+            };
+            const unsigned __int128 new_fee = fee_of(tx);
+            const unsigned __int128 old_fee = fee_of(*old);
+            const unsigned __int128 lhs = new_fee * old->serialized_size();
+            const unsigned __int128 rhs = old_fee * tx.serialized_size();
+            if (new_fee > old_fee && lhs > rhs) {
+                mempool_.remove(*conflict);
+                std::string add_err;
+                if (mempool_.add(tx, add_err)) {
+                    err.clear();
+                    return true;
+                }
+                err = add_err;
+                return false;
+            }
+        }
+    }
+    return false;
 }
 
 } // namespace aurelia
