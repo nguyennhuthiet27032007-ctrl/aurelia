@@ -96,3 +96,11 @@ F66 campaign — lower bounds):
   witness-discounted weight.
 - Suite after F69: 11.524 checks, 0 failures; live multi-node
   integration smoke PASS.
+
+## F70 addendum (branch f70-revealed-keys)
+
+- Revealed-key spend (bench, fresh regtest chain end-to-end):
+  ser 5.370 B → **3.416 B**, weight 5.667 → **3.713 WU**;
+  capacity @16 MiWU 2.960 → **4.518 tx/block**.
+- PowSearcher re-measured 4,04M H/s/core this run (host variance;
+  F69 measured 3,30M). Suite: 11.973 checks, 0 failures.

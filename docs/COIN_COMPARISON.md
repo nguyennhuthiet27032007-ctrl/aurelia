@@ -79,3 +79,23 @@ PASS).
   valuations, no privacy/smart contracts/liquidity, no independent
   audit, no public network. Owner-gated items (genesis freeze, testnet
   parameters, GPG key) untouched.
+
+## F70 update (revealed-key omission, branch f70-revealed-keys)
+
+Full report: `docs/F70_REVEALED_KEYS_REPORT.md`. Suite 11.973 checks
+green; live smoke PASS.
+
+- **Repeat spends carry signature-only witness** once a key was
+  revealed by an earlier spend on the branch (index carried in tip
+  state and snapshot v3): typical spend 5.370 B/5.667 WU →
+  **3.416 B/3.713 WU**; block capacity ~2.960 → **~4.518 tx/block**
+  (~9,4 tx/s ceiling). Bitcoin has no equivalent omission (pubkey on
+  every P2PKH spend); Ethereum/Solana account models never carried
+  per-input pubkeys — Aurelia's remaining PQ tax is the 3.309 B
+  signature itself.
+- Determinism: omission valid iff revealed earlier on the same branch
+  (fork test: invalid before the reveal block on that branch, valid
+  after); snapshot-seeded nodes carry the index in snapshot v3.
+- Still behind, unchanged: dollar security budget at small cap, no
+  privacy/smart-contracts/liquidity, no independent audit, no public
+  network; owner-gated genesis/testnet/GPG decisions untouched.
