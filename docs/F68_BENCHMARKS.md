@@ -146,3 +146,9 @@ F66 campaign — lower bounds):
   subrounds **4,79 s** (rerun 5,16 s). Same tip all runs.
 - IBLT with retry: diff 0–1% one-shot 43.016 B; 10% recovers on retry
   (387.088 B total); 50% falls back. Suite: 12.025 checks.
+
+## F77 addendum (branch f77-parallel-sync)
+
+- Sync (proxy, 190-block tx chain): parallel=0 5,26 s; parallel=4
+  (default) **2,32 s**; parallel=8 2,71 s. Same tip all runs.
+  Suite: 12.025 checks, 0 failures.

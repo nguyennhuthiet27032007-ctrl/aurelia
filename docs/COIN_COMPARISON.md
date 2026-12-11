@@ -194,3 +194,15 @@ green; live smoke PASS.
   vs 320 KB full inventory — full coverage vs the 2.000 cap);
   responder declines sketches that would cost more than inventory.
 - Remaining sync gap: cross-peer parallel download.
+
+## F77 update (parallel block download, branch f77-parallel-sync)
+
+Full report: `docs/F77_PARALLEL_SYNC_REPORT.md`. Suite 12.025 checks
+green; live smoke PASS (parallel path exercised).
+
+- **Sync download:** up to 4 connections fetch height ranges in
+  parallel (same peer, blocks hash-pinned to the primary's validated
+  headers); acceptance stays in height order, buffering bounded.
+  Measured (50 ms RTT proxy, 190-block tx chain): 14,98 s sequential
+  → 5,26 s single-conn pipeline → **2,32 s parallel×4** (×8 no gain).
+  Bitcoin Core parity on parallelism; cross-peer spreading remaining.
