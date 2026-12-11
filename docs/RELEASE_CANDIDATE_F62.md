@@ -42,8 +42,9 @@ hành (RELEASE_ENGINEERING_F62 mục 4).
 Linux binary đối chiếu ở trên chính là artifact của
 https://github.com/nguyennhuthiet27032007-ctrl/aurelia/actions/runs/48679105196
 (F61, SUCCESS cả hai job: release + fuzz-tsan). F62 bổ sung bước kiểm tra
-genesis-tool + cú pháp script vào cùng workflow; run xanh đầu tiên của
-nhánh F62 được ghi trong báo cáo kết thúc đợt (không ghi đè số run cũ).
+genesis-tool + cú pháp script vào cùng workflow; run đầu tiên của nhánh
+F62 là 48683042161 SUCCESS cả hai job tại commit `5a18d13` (validate PASS,
+freeze REFUSED đúng thiết kế). Số run cũ không bị ghi đè.
 
 ## 5. Phát hiện & xử lý trong đợt này
 
