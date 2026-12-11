@@ -135,3 +135,20 @@ green; live smoke PASS.
 - **Sync:** headers-first + snapshot import present; parallel block
   download window absent (sequential single-flight fetch) — recorded
   as the next networking gap.
+
+## F73 update (IBLT mempool reconciliation, branch f73-iblt-sync)
+
+Full report: `docs/F73_IBLT_SYNC_REPORT.md`. Suite 12.014 checks
+green; live smoke PASS.
+
+- **Mempool sync bandwidth:** Erlay-style one-way IBLT sketch pull
+  (Bitcoin Core's Erlay remains research/unmerged; deployed Core,
+  Ethereum announce, and Aurelia pre-F73 all ship full-hash
+  inventories). Measured at 10k-tx mempools: 43 KB sketch recovers
+  differences up to ~1% exactly (7,4× less than full 320 KB
+  inventory, full coverage vs the old 2.000-tx cap); larger
+  divergences fall back to inventory in the same round.
+- Sync remains headers-first sequential block fetch (parallel
+  download window still the open networking item, F72 §3).
+- Still behind, unchanged: throughput vs ETH/SOL, dollar security
+  budget, privacy/smart-contracts, independent audit, public network.

@@ -119,3 +119,10 @@ F66 campaign — lower bounds):
   selection [parent, child, standalone]; packages never split.
 - Base fee: seeds 10.000/KB on first >50%-weight block, ±12.5%/block,
   estimator floored while active. Suite: 12.001 checks, 0 failures.
+
+## F73 addendum (branch f73-iblt-sync)
+
+- IBLT vs inventory at N=10.000 (simulated sets, decode measured):
+  sketch 43.016 B decodes diffs 0/10/100 exactly; 1.000/5.000 fall
+  back. Full inventory = 320.000 B; wire-capped (2.000) = 64.000 B.
+  Build+subtract+decode ~10 ms per 10k set. Suite: 12.014 checks.
