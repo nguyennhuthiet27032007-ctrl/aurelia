@@ -122,4 +122,7 @@ nhưng 4 là điều kiện của mọi bản phát hành signed.
   (kể cả các refusal mặc định như freeze/sign — đều là hành vi an toàn
   theo thiết kế); không merge thì main giữ nguyên trạng thái F61 và các
   script F62 chỉ tồn tại trên nhánh.
-- **Trạng thái:** PENDING (chờ chủ sở hữu duyệt PR)
+- **Trạng thái:** PENDING — PR đã được tạo:
+  https://github.com/nguyennhuthiet27032007-ctrl/aurelia/pull/1
+  (OPEN, CI xanh trên nhánh). Việc merge chờ phê duyệt rõ ràng của chủ
+  sở hữu; tác giả không tự merge.
