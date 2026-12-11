@@ -1142,7 +1142,7 @@ static std::vector<Transaction> select_mining_txs(NodeContext& node, const Conse
     const size_t budget = params.max_block_weight * 9 / 10;
     size_t total = 0;
     for (const auto& tx : selected) {
-        const size_t sz = tx.serialized_size();
+        const size_t sz = tx.weight(); // F69: budget is in weight units
         if (total + sz > budget) continue;
         total += sz;
         out.push_back(tx);
@@ -1437,12 +1437,23 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         change.locking_script = wallet.locking_script;
         tx.outputs.push_back(change);
     }
-    for (size_t i = 0; i < selected.size(); ++i) {
-        if (!sign_transaction_input(params, tx, static_cast<uint32_t>(i), selected[i].second,
-                                    wallet.keypair)) {
-            err = "sign failed";
-            return false;
+    // F69: multi-input payments from this single wallet key are signed
+    // once (aggregate), cutting witness size/signing time ~N-fold.
+    bool signed_ok = false;
+    if (selected.size() > 1) {
+        std::vector<Coin> coins;
+        coins.reserve(selected.size());
+        for (const auto& [op, c] : selected) {
+            (void)op;
+            coins.push_back(c);
         }
+        signed_ok = sign_transaction_aggregate(params, tx, coins, wallet.keypair);
+    } else {
+        signed_ok = sign_transaction_input(params, tx, 0, selected[0].second, wallet.keypair);
+    }
+    if (!signed_ok) {
+        err = "sign failed";
+        return false;
     }
     tx_out = std::move(tx);
     return true;

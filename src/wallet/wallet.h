@@ -2,6 +2,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "coins/coins.h"
 #include "consensus/params.h"
@@ -40,5 +41,13 @@ Bytes locking_script_for_key(const WalletKey& key);
 // exact Coin being spent so the sighash preimage matches consensus validation.
 bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size_t input_index,
                             const Coin& spent_coin, const KeyPair& key);
+
+// F69: signs a multi-input spend with ONE aggregate signature (input 0
+// carries signature+public key; inputs 1.. carry empty witness). All
+// spent coins must share the identical locking script (same key), and
+// `spent_coins` must be aligned with tx.inputs. Produces a transaction
+// ~N*5.3 KB smaller than per-input signing for N same-key inputs.
+bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
+                                const std::vector<Coin>& spent_coins, const KeyPair& key);
 
 } // namespace aurelia

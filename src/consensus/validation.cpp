@@ -69,6 +69,33 @@ Hash512 sighash_digest(const ConsensusParams& params, const Transaction& tx, siz
     return sha3_512(preimage);
 }
 
+// F69 aggregate sighash (see transaction.h). The preimage binds: the full
+// no-witness transaction (version, chain_id, every outpoint+sequence,
+// every output, lock_time), the input count, and per input the spent
+// coin's value and locking script. One signature by the common key thus
+// authorizes exactly this coin set paying exactly these outputs — it
+// cannot be replayed onto a subset/superset or different outputs.
+Bytes aggregate_sighash_preimage(const Transaction& tx, const std::vector<const Coin*>& coins) {
+    Writer w;
+    w.bytes("AUR-SIGHASH-AGG-v1", 18);
+    w.bytes(tx.serialize_no_witness());
+    w.u32(static_cast<uint32_t>(tx.inputs.size()));
+    for (const Coin* coin : coins) {
+        w.u64(coin->value);
+        w.compact_size(coin->locking_script.size());
+        w.bytes(coin->locking_script);
+    }
+    return w.take();
+}
+
+Hash512 aggregate_sighash_digest(const Transaction& tx, const std::vector<const Coin*>& coins) {
+    return sha3_512(aggregate_sighash_preimage(tx, coins));
+}
+
+bool is_aggregate_spend(const Transaction& tx) {
+    return !tx.inputs.empty() && tx.inputs[0].sig_hash_type == kSigHashAggregate;
+}
+
 static bool verify_input_signature(const ConsensusParams& params, const Transaction& tx,
                                    size_t input_index, const Coin& spent_coin, std::string& err) {
     const TxInput& in = tx.inputs[input_index];
@@ -83,6 +110,10 @@ static bool verify_input_signature(const ConsensusParams& params, const Transact
     }
     if (in.sig_algorithm == SignatureAlgorithm::kEd25519Legacy && !params.allow_legacy_signatures) {
         err = "legacy signature algorithm is disabled by consensus params";
+        return false;
+    }
+    if (in.sig_hash_type == kSigHashAggregate) {
+        err = "aggregate sighash is only valid as an aggregate spend";
         return false;
     }
     if (in.sig_hash_type != kSigHashAll) {
@@ -157,6 +188,108 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
                                const View& view, uint32_t spend_height, std::string& err,
                                const PreverifiedSigs* pre);
 
+// F69 aggregate-spend validation: basic/chain/dup-input checks have
+// already passed in validate_transaction_impl. Resolves every input's
+// coin, requires all spent coins to carry the byte-identical locking
+// script, and verifies input 0's single signature against the aggregate
+// digest covering the whole transaction and every spent coin.
+template <typename View>
+bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& tx,
+                             const View& view, uint32_t spend_height, std::string& err) {
+    if (tx.inputs.size() < 2) {
+        err = "aggregate sighash requires at least two inputs";
+        return false;
+    }
+    const TxInput& in0 = tx.inputs[0];
+    if (!signature_algorithm_supported(in0.sig_algorithm)) {
+        err = std::string("signature algorithm not supported: ") +
+              signature_algorithm_name(in0.sig_algorithm);
+        return false;
+    }
+    if (in0.sig_algorithm == SignatureAlgorithm::kEd25519Legacy &&
+        !params.allow_legacy_signatures) {
+        err = "legacy signature algorithm is disabled by consensus params";
+        return false;
+    }
+    if (in0.public_key.empty() || in0.signature.empty()) {
+        err = "missing public key or signature";
+        return false;
+    }
+    for (size_t i = 1; i < tx.inputs.size(); ++i) {
+        const TxInput& in = tx.inputs[i];
+        if (in.sig_hash_type != kSigHashAggregate) {
+            err = "aggregate spend has non-aggregate input";
+            return false;
+        }
+        if (!in.signature.empty() || !in.public_key.empty()) {
+            err = "aggregate witness must be empty beyond the first input";
+            return false;
+        }
+        if (in.sig_algorithm != in0.sig_algorithm) {
+            err = "aggregate input algorithm mismatch";
+            return false;
+        }
+    }
+    std::vector<const Coin*> coins;
+    coins.reserve(tx.inputs.size());
+    unsigned __int128 in_sum = 0;
+    for (const auto& in : tx.inputs) {
+        const Coin* coin = view.get(in.previous);
+        if (!coin) {
+            err = "input references missing UTXO";
+            return false;
+        }
+        coins.push_back(coin);
+        in_sum += coin->value;
+    }
+    for (size_t i = 1; i < coins.size(); ++i) {
+        if (coins[i]->locking_script != coins[0]->locking_script) {
+            err = "aggregate inputs spend different locking scripts";
+            return false;
+        }
+    }
+    if (!locking_script_matches_key(coins[0]->locking_script, in0.sig_algorithm,
+                                    in0.public_key)) {
+        err = "public key does not match locking script commitment";
+        return false;
+    }
+    Hash512 digest = aggregate_sighash_digest(tx, coins);
+    Bytes digest_bytes(digest.begin(), digest.end());
+    if (!signature_verify(in0.sig_algorithm, in0.public_key, digest_bytes, in0.signature)) {
+        err = "signature verification failed";
+        return false;
+    }
+    unsigned __int128 out_sum = 0;
+    for (const auto& out : tx.outputs) {
+        out_sum += out.value;
+        if (out.locking_script.empty()) {
+            err = "output has empty locking script";
+            return false;
+        }
+        ParsedLockingScript parsed;
+        if (!parse_p2sig_locking_script(out.locking_script, parsed)) {
+            err = "output has unsupported locking script";
+            return false;
+        }
+    }
+    if (in_sum < out_sum) {
+        err = "transaction outputs exceed inputs";
+        return false;
+    }
+    if (in_sum - out_sum > std::numeric_limits<uint64_t>::max()) {
+        err = "transaction fee overflow";
+        return false;
+    }
+    for (const Coin* coin : coins) {
+        if (coin->coinbase && (spend_height < coin->height ||
+                               spend_height - coin->height < params.coinbase_maturity_blocks)) {
+            err = "coinbase output is not mature";
+            return false;
+        }
+    }
+    return true;
+}
+
 // Worker count for parallel signature pre-verification. Env
 // AURELIA_VALIDATE_THREADS=0 disables parallelism (sequential path);
 // otherwise hardware_concurrency clamped to [1, 8].
@@ -203,6 +336,11 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
             err = "transaction contains duplicate inputs";
             return false;
         }
+    }
+    if (is_aggregate_spend(tx)) {
+        // Aggregate spends verify one signature in this dedicated path;
+        // per-input pre-verified verdicts (if any) do not apply.
+        return validate_aggregate_impl(params, tx, view, spend_height, err);
     }
     unsigned __int128 in_sum = 0;
     unsigned __int128 out_sum = 0;
@@ -390,10 +528,12 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         }
     }
 
-    size_t total_size = 0;
+    // F69: block space is priced in witness-discounted weight units
+    // (4*stripped + witness per tx), not raw serialized bytes.
+    size_t total_weight = 0;
     for (const auto& tx : block.transactions) {
-        total_size += tx.serialized_size();
-        if (total_size > params.max_block_weight) {
+        total_weight += tx.weight();
+        if (total_weight > params.max_block_weight) {
             err = "block weight exceeds policy limit";
             return false;
         }
@@ -459,6 +599,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                     PreverifiedSigs ps;
                     ps.ok.assign(tx.inputs.size(), char{1});
                     ps.errs.resize(tx.inputs.size());
+                    if (is_aggregate_spend(tx)) {
+                        // Verified once, in the sequential aggregate path.
+                        pre_sigs[idx] = std::move(ps);
+                        continue;
+                    }
                     for (size_t j = 0; j < tx.inputs.size(); ++j) {
                         const auto& coin = resolved[idx].coins[j];
                         if (!coin) continue; // sequential phase reports missing UTXO

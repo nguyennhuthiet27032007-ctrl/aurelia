@@ -91,4 +91,32 @@ void Sha3512::final(Hash512& out) {
     }
 }
 
+Sha3512Prefix::Sha3512Prefix() {
+    ensure_crypto_init();
+    master_ = EVP_MD_CTX_new();
+    scratch_ = EVP_MD_CTX_new();
+    if (!master_ || !scratch_) std::abort();
+}
+
+Sha3512Prefix::~Sha3512Prefix() {
+    EVP_MD_CTX_free(static_cast<EVP_MD_CTX*>(master_));
+    EVP_MD_CTX_free(static_cast<EVP_MD_CTX*>(scratch_));
+}
+
+void Sha3512Prefix::reset(const uint8_t* prefix, size_t len) {
+    EVP_MD_CTX* ctx = static_cast<EVP_MD_CTX*>(master_);
+    if (EVP_DigestInit_ex(ctx, EVP_sha3_512(), nullptr) != 1) std::abort();
+    if (len != 0 && EVP_DigestUpdate(ctx, prefix, len) != 1) std::abort();
+}
+
+Hash512 Sha3512Prefix::digest_with_suffix(const uint8_t* suffix, size_t len) {
+    EVP_MD_CTX* scratch = static_cast<EVP_MD_CTX*>(scratch_);
+    if (EVP_MD_CTX_copy_ex(scratch, static_cast<EVP_MD_CTX*>(master_)) != 1) std::abort();
+    if (len != 0 && EVP_DigestUpdate(scratch, suffix, len) != 1) std::abort();
+    Hash512 out{};
+    unsigned int got = 0;
+    if (EVP_DigestFinal_ex(scratch, out.data(), &got) != 1 || got != out.size()) std::abort();
+    return out;
+}
+
 } // namespace aurelia

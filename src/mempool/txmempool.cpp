@@ -226,8 +226,9 @@ bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
     for (const auto& out : tx.outputs) out_sum += out.value;
     if (out_sum > in_sum) return true; // invalid tx; validation proper rejects it elsewhere
     const unsigned __int128 fee = in_sum - out_sum;
-    const size_t bytes = tx.serialized_size();
-    const unsigned __int128 per_kb = bytes ? fee * 1024 / bytes : fee;
+    // F69: fee rates are per weight-KB (block space is priced in weight).
+    const size_t w = tx.weight();
+    const unsigned __int128 per_kb = w ? fee * 1024 / w : fee;
     if (per_kb < kMinFeePerKbUnderLoad) {
         err = "fee too low under mempool load";
         return false;
@@ -256,7 +257,7 @@ uint64_t TxMempool::estimate_fee_per_kb(const CoinsView& view, size_t target_blo
         unsigned __int128 out_sum = 0;
         for (const auto& out : tx.outputs) out_sum += out.value;
         if (out_sum > in_sum) continue;
-        const size_t bytes = tx.serialized_size();
+        const size_t bytes = tx.weight();
         if (!bytes) continue;
         const uint64_t per_kb = static_cast<uint64_t>((in_sum - out_sum) * 1024 / bytes);
         priced.push_back({per_kb, bytes});
@@ -303,7 +304,7 @@ TxMempool::FeeStats TxMempool::fee_stats(const CoinsView& view) const {
         }
         const unsigned __int128 fee = in_sum - out_sum;
         stats.total_fees += fee;
-        const size_t bytes = tx.serialized_size();
+        const size_t bytes = tx.weight();
         const uint64_t per_kb =
             bytes ? static_cast<uint64_t>(fee * 1024 / bytes) : 0;
         rates.push_back(per_kb);

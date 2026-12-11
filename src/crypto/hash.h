@@ -35,6 +35,28 @@ private:
     bool initialized_ = false;
 };
 
+// F69 PoW search accelerator: a SHA3-512 context pre-absorbed with a
+// fixed prefix (e.g. domain + block header up to the nonce). Each
+// digest_with_suffix() call copies the master context (OpenSSL
+// EVP_MD_CTX_copy_ex), absorbs only the varying suffix, and finalizes —
+// so a per-nonce attempt pays one Keccak permutation instead of three
+// EVP initializations plus a 216-byte re-serialization. The output is
+// bit-identical to hashing prefix||suffix in one shot (tested). Objects
+// are single-threaded; give each worker its own instance.
+class Sha3512Prefix {
+public:
+    Sha3512Prefix();
+    ~Sha3512Prefix();
+    Sha3512Prefix(const Sha3512Prefix&) = delete;
+    Sha3512Prefix& operator=(const Sha3512Prefix&) = delete;
+    void reset(const uint8_t* prefix, size_t len);
+    Hash512 digest_with_suffix(const uint8_t* suffix, size_t len);
+
+private:
+    void* master_ = nullptr;  // EVP_MD_CTX* after prefix absorption
+    void* scratch_ = nullptr; // EVP_MD_CTX* reused per-copy target
+};
+
 void ensure_crypto_init();
 
 // SHA3-512 over concatenated pieces with a thread-local reused EVP context

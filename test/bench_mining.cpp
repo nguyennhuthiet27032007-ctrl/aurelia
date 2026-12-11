@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "consensus/validation.h"
 #include "crypto/hash.h"
 #include "crypto/ml_dsa.h"
 #include "crypto/signature.h"
@@ -42,6 +43,38 @@ int main() {
         double s = seconds_since(t0);
         std::printf("sha3_512 rate: %.0f hashes/s (%.2f us/hash, last=%02x)\n",
                     iters / s, s * 1e6 / iters, h[0]);
+    }
+    // F69 PoW rates, same host/build: canonical BlockHeader::hash() loop
+    // (serialize + fresh EVP ctx per hash, the pre-F69 miner inner loop)
+    // vs PowSearcher (prefix absorbed once, suffix-only per attempt).
+    {
+        BlockHeader h;
+        h.version = kBlockVersion1;
+        h.previous_hash.fill(0x11);
+        h.merkle_root.fill(0x22);
+        h.timestamp = 1735689600ULL;
+        h.target = max_target();
+        h.tx_count = 1;
+        const int iters = 200000;
+        auto t0 = std::chrono::steady_clock::now();
+        volatile uint8_t sink = 0;
+        for (int i = 0; i < iters; ++i) {
+            h.nonce = static_cast<uint64_t>(i);
+            sink ^= h.hash()[0];
+        }
+        double s_canon = seconds_since(t0);
+        std::printf("pow canonical BlockHeader::hash(): %.0f hashes/s (%.2f us/hash)\n",
+                    iters / s_canon, s_canon * 1e6 / iters);
+        PowSearcher ps(h);
+        t0 = std::chrono::steady_clock::now();
+        uint64_t hits = 0;
+        for (int i = 0; i < iters; ++i) {
+            if (ps.try_nonce(static_cast<uint64_t>(i))) ++hits;
+        }
+        double s_fast = seconds_since(t0);
+        std::printf("pow PowSearcher (F69): %.0f hashes/s (%.2f us/hash, hits=%llu)\n",
+                    iters / s_fast, s_fast * 1e6 / iters,
+                    static_cast<unsigned long long>(hits));
     }
     const Bytes msg = {'a', 'u', 'r', 'e', 'l', 'i', 'a', '-', 'b', 'e', 'n', 'c', 'h'};
     auto bench_sig = [&](const char* name, SignatureAlgorithm alg, int sign_iters, int verify_iters) {
@@ -96,6 +129,74 @@ int main() {
             double s_empty = seconds_since(t0);
             std::printf("accept empty blocks: %.0f blocks/s (205 blocks in %.2fs)\n",
                         205 / s_empty, s_empty);
+            // F69 aggregate consolidation bench: 20 mature coinbases ->
+            // one output, signed once (agg) vs per-input (twin).
+            {
+                Transaction agg;
+                agg.version = 1;
+                agg.chain_id = rp.chain_id;
+                std::vector<Coin> coins;
+                uint64_t total = 0;
+                for (uint32_t h = 1; h <= 20; ++h) {
+                    const Block* cb = chain.ancestor_at_height(h);
+                    Coin coin{cb->transactions[0].outputs[0].value,
+                              cb->transactions[0].outputs[0].locking_script, h, true};
+                    coins.push_back(coin);
+                    total += coin.value;
+                    TxInput in;
+                    in.previous = OutPoint{cb->transactions[0].txid(), 0};
+                    agg.inputs.push_back(in);
+                }
+                TxOutput out;
+                out.value = total - 1000;
+                out.locking_script = wk2->locking_script;
+                agg.outputs.push_back(out);
+                auto ta = std::chrono::steady_clock::now();
+                const bool ok1 = sign_transaction_aggregate(rp, agg, coins, wk->keypair);
+                const double sign_agg_ms = seconds_since(ta) * 1e3;
+                Transaction twin = agg;
+                for (auto& in : twin.inputs) {
+                    in.signature.clear();
+                    in.public_key.clear();
+                    in.sig_algorithm = SignatureAlgorithm::kNone;
+                    in.sig_hash_type = kSigHashAll;
+                }
+                ta = std::chrono::steady_clock::now();
+                bool ok2 = true;
+                for (size_t i = 0; i < coins.size(); ++i) {
+                    ok2 = sign_transaction_input(rp, twin, i, coins[i], wk->keypair) && ok2;
+                }
+                const double sign_twin_ms = seconds_since(ta) * 1e3;
+                std::string verr;
+                ta = std::chrono::steady_clock::now();
+                const bool v1 = validate_transaction(rp, agg, chain.utxo(), chain.height() + 1, verr);
+                const double val_agg_ms = seconds_since(ta) * 1e3;
+                ta = std::chrono::steady_clock::now();
+                const bool v2 = validate_transaction(rp, twin, chain.utxo(), chain.height() + 1, verr);
+                const double val_twin_ms = seconds_since(ta) * 1e3;
+                std::printf("agg20: sign agg=%.2fms twin=%.2fms ok=%d/%d | validate agg=%.2fms twin=%.2fms ok=%d/%d %s\n",
+                            sign_agg_ms, sign_twin_ms, ok1 ? 1 : 0, ok2 ? 1 : 0,
+                            val_agg_ms, val_twin_ms, v1 ? 1 : 0, v2 ? 1 : 0, verr.c_str());
+                std::printf("agg20 sizes: agg ser=%zu weight=%zu | twin ser=%zu weight=%zu\n",
+                            agg.serialized_size(), agg.weight(), twin.serialized_size(),
+                            twin.weight());
+                // Capacity arithmetic for a typical 1-input ML-DSA spend.
+                Transaction one;
+                one.version = 1;
+                one.chain_id = rp.chain_id;
+                TxInput in0;
+                in0.previous = OutPoint{chain.ancestor_at_height(1)->transactions[0].txid(), 0};
+                one.inputs.push_back(in0);
+                TxOutput o1;
+                o1.value = coins[0].value - 1000;
+                o1.locking_script = wk2->locking_script;
+                one.outputs.push_back(o1);
+                sign_transaction_input(rp, one, 0, coins[0], wk->keypair);
+                std::printf("capacity 1-input spend: ser=%zu weight=%zu | txs/block old(4MiB bytes)=%zu new(16MiWU)=%zu\n",
+                            one.serialized_size(), one.weight(),
+                            (4u * 1024 * 1024) / one.serialized_size(),
+                            (16u * 1024 * 1024) / one.weight());
+            }
             auto make_spend = [&](uint32_t h) {
                 const Block* cb = chain.ancestor_at_height(h);
                 if (!cb) return Transaction{};

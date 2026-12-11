@@ -2510,7 +2510,8 @@ static void test_mempool_fee_stats() {
     CHECK(stats.skipped_missing_inputs == 1);
     CHECK(stats.total_fees == 1777);
     auto rate = [](const Transaction& tx, uint64_t fee) {
-        return fee * 1024 / tx.serialized_size();
+        // F69: fee rates are denominated per weight-KB, not per serialized KB.
+        return fee * 1024 / tx.weight();
     };
     const uint64_t r1 = rate(tx1, 1000), r2 = rate(tx2, 777);
     CHECK(stats.min_fee_per_kb == std::min(r1, r2));
@@ -2550,6 +2551,242 @@ static void test_mempool_fee_stats() {
         CHECK(!pool2.fee_admissible(low, view, TxMempool::kFeeLoadBytes + 1, ferr));
         CHECK(ferr.find("fee") != std::string::npos);
         CHECK(pool2.fee_admissible(high, view, TxMempool::kFeeLoadBytes + 1, ferr));
+    }
+}
+
+// F69: PQ capacity — aggregate same-key signing, witness-discount block
+// weight, and the fast PoW searcher being identical to the canonical hash.
+static void test_f69_pq_capacity() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+    auto bob = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+    CHECK(alice && bob);
+
+    // --- Sha3512Prefix must equal one-shot hashing ---
+    {
+        Sha3512Prefix ph;
+        ph.reset(reinterpret_cast<const uint8_t*>("abc"), 3);
+        Hash512 got = ph.digest_with_suffix(reinterpret_cast<const uint8_t*>("def"), 3);
+        Bytes abcdef = {'a', 'b', 'c', 'd', 'e', 'f'};
+        CHECK(got == sha3_512(abcdef));
+        const uint8_t* suffix = reinterpret_cast<const uint8_t*>("xyz");
+        ph.reset(reinterpret_cast<const uint8_t*>(""), 0);
+        CHECK(ph.digest_with_suffix(suffix, 3) ==
+              sha3_512(Bytes{'x', 'y', 'z'}));
+    }
+
+    // --- PowSearcher must equal canonical BlockHeader::hash() verdicts ---
+    {
+        BlockHeader h;
+        h.version = kBlockVersion1;
+        h.previous_hash.fill(0x11);
+        h.merkle_root.fill(0x22);
+        h.timestamp = 123456789;
+        h.tx_count = 3;
+        h.target = max_target();
+        PowSearcher ps(h);
+        for (uint64_t n : {0ULL, 1ULL, 2ULL, 63ULL, 64ULL, 1000000ULL, ~0ULL}) {
+            CHECK(ps.try_nonce(n)); // max target: every hash meets it
+        }
+        // Boundary: target exactly equal to the canonical hash meets (<=),
+        // target minus one does not.
+        {
+            // The miner-shaped split (216-byte prefix + 12-byte suffix)
+            // must reproduce the canonical header hash exactly.
+            BlockHeader hd = h;
+            hd.nonce = 42;
+            Bytes ser = hd.serialize();
+            Sha3512Prefix ph;
+            Bytes prefix;
+            const char* dom = "AUR-BLOCK-v1";
+            prefix.insert(prefix.end(), dom, dom + 12);
+            prefix.insert(prefix.end(), ser.begin(), ser.begin() + 204);
+            ph.reset(prefix.data(), prefix.size());
+            CHECK(ph.digest_with_suffix(ser.data() + 204, 12) == hd.hash());
+        }
+        BlockHeader h2 = h;
+        h2.nonce = 42;
+        const Hash512 dig = h2.hash();
+        // NOTE: target==digest cannot be staged through a header (the
+        // target field is itself hashed), so equality semantics are
+        // checked on hash_meets_target directly.
+        CHECK(hash_meets_target(dig, dig));
+        Target below = dig;
+        for (int i = 63; i >= 0; --i) {
+            if (below[static_cast<size_t>(i)] > 0) {
+                below[static_cast<size_t>(i)]--;
+                break;
+            }
+            below[static_cast<size_t>(i)] = 0xff;
+        }
+        CHECK(!hash_meets_target(dig, below));
+        // Mid-range target: verdicts agree with the canonical path.
+        BlockHeader h3 = h;
+        h3.target.fill(0xff);
+        h3.target[0] = 0x0f; // ~1/16 of hashes meet this: many true verdicts
+        PowSearcher ps_mid(h3);
+        int positives = 0;
+        for (uint64_t n = 0; n < 500; ++n) {
+            BlockHeader hn = h3;
+            hn.nonce = n;
+            const bool canon = hash_meets_target(hn.hash(), hn.target);
+            if (canon) ++positives;
+            CHECK(ps_mid.try_nonce(n) == canon);
+        }
+        CHECK(positives > 0);
+    }
+
+    // --- Chain setup: 205 blocks to alice (100+ mature coinbases) ---
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    for (int i = 0; i < 205; ++i) {
+        Block b = create_block(params(), chain, alice->locking_script, {},
+                               chain.tip().header.timestamp + params().block_interval_seconds);
+        CHECK(chain.accept_block(b, 0, err));
+    }
+    std::vector<std::pair<OutPoint, Coin>> alice_coins;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        // Mature at the upcoming spend height only.
+        if (c.locking_script == alice->locking_script &&
+            c.height + params().coinbase_maturity_blocks <= chain.height() + 1) {
+            alice_coins.push_back({op, c});
+        }
+    }
+    CHECK(alice_coins.size() >= 100);
+
+    auto build_spend = [&](const std::vector<size_t>& idx, uint64_t fee) {
+        Transaction tx;
+        tx.version = kTxVersion1;
+        tx.chain_id = params().chain_id;
+        uint64_t total = 0;
+        for (size_t i : idx) {
+            TxInput in;
+            in.previous = alice_coins[i].first;
+            tx.inputs.push_back(in);
+            total += alice_coins[i].second.value;
+        }
+        TxOutput out;
+        out.value = total - fee;
+        out.locking_script = bob->locking_script;
+        tx.outputs.push_back(out);
+        return tx;
+    };
+
+    // Aggregate-signed 3-input spend validates; per-input twin also does.
+    Transaction agg = build_spend({0, 1, 2}, 1000);
+    std::vector<Coin> agg_coins = {alice_coins[0].second, alice_coins[1].second,
+                                   alice_coins[2].second};
+    CHECK(sign_transaction_aggregate(params(), agg, agg_coins, alice->keypair));
+    CHECK(agg.inputs[0].sig_hash_type == kSigHashAggregate);
+    CHECK(agg.inputs[1].signature.empty() && agg.inputs[1].public_key.empty());
+    CHECK(agg.inputs[2].signature.empty() && agg.inputs[2].public_key.empty());
+    const uint32_t spend_h = chain.height() + 1;
+    CHECK(validate_transaction(params(), agg, chain.utxo(), spend_h, err));
+
+    Transaction twin = build_spend({0, 1, 2}, 1000);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(sign_transaction_input(params(), twin, i, alice_coins[i].second, alice->keypair));
+    }
+    CHECK(validate_transaction(params(), twin, chain.utxo(), spend_h, err));
+    // One signature+pubkey instead of three: weight drops ~3x on witness.
+    CHECK(agg.weight() < twin.weight() * 2 / 3);
+    CHECK(agg.serialized_size() < twin.serialized_size() * 2 / 3);
+    // Weight formula: 4*stripped + witness, always >= serialized size.
+    CHECK(twin.weight() == 4 * twin.stripped_size() + twin.witness_size());
+    CHECK(twin.weight() > twin.serialized_size());
+    CHECK(agg.weight() > agg.serialized_size());
+
+    // Tampering with outputs after aggregate signing breaks the signature.
+    {
+        Transaction bad = agg;
+        bad.outputs[0].value += 1;
+        CHECK(!validate_transaction(params(), bad, chain.utxo(), spend_h, err));
+    }
+    // Witness on a later aggregate input is rejected (shape).
+    {
+        Transaction bad = agg;
+        bad.inputs[1].signature = {0x01};
+        CHECK(!validate_transaction(params(), bad, chain.utxo(), spend_h, err));
+    }
+    // Transplanting the aggregate signature onto a different coin set fails.
+    {
+        Transaction bad = build_spend({0, 1, 3}, 1000);
+        bad.inputs[0] = agg.inputs[0];
+        for (size_t i = 1; i < bad.inputs.size(); ++i) bad.inputs[i] = agg.inputs[i];
+        CHECK(!validate_transaction(params(), bad, chain.utxo(), spend_h, err));
+    }
+    // Mixed-key coin set: pointing input 2 at a bob coin must be rejected
+    // (different locking script).
+    {
+        Block bb = create_block(params(), chain, bob->locking_script, {},
+                                chain.tip().header.timestamp + params().block_interval_seconds);
+        CHECK(chain.accept_block(bb, 0, err));
+        std::optional<OutPoint> bob_op;
+        for (const auto& [op, c] : chain.utxo().coins()) {
+            if (c.locking_script == bob->locking_script) bob_op = op;
+        }
+        CHECK(bob_op.has_value());
+        Transaction bad = agg;
+        bad.inputs[2].previous = *bob_op;
+        CHECK(!validate_transaction(params(), bad, chain.utxo(), chain.height() + 1, err));
+    }
+    // AGG marker on a non-first input of an ordinary spend is rejected.
+    {
+        Transaction bad = twin;
+        bad.inputs[1].sig_hash_type = kSigHashAggregate;
+        CHECK(!validate_transaction(params(), bad, chain.utxo(), spend_h, err));
+    }
+    // Aggregate tx is mempool-admissible and confirms in a block.
+    {
+        TxMempool pool;
+        CHECK(pool.add(agg, err));
+        CHECK(mine_and_accept(chain, alice->locking_script, std::vector<Transaction>{agg}));
+    }
+
+    // --- Block weight enforcement distinguishes weight from raw bytes ---
+    {
+        // 20 per-input spends of mature coinbases not spent by the agg tx.
+        std::set<Hash256> agg_spent;
+        for (const auto& in : agg.inputs) agg_spent.insert(in.previous.txid);
+        std::vector<Transaction> spends;
+        for (uint32_t h = 1; spends.size() < 20 && h <= chain.height(); ++h) {
+            const Block* cb = chain.ancestor_at_height(h);
+            if (!cb || agg_spent.count(cb->transactions[0].txid())) continue;
+            CHECK(cb != nullptr);
+            Coin coin{cb->transactions[0].outputs[0].value,
+                      cb->transactions[0].outputs[0].locking_script, h, true};
+            Transaction tx;
+            tx.version = kTxVersion1;
+            tx.chain_id = params().chain_id;
+            TxInput in;
+            in.previous = OutPoint{cb->transactions[0].txid(), 0};
+            tx.inputs.push_back(in);
+            TxOutput out;
+            out.value = coin.value - 1000;
+            out.locking_script = bob->locking_script;
+            tx.outputs.push_back(out);
+            CHECK(sign_transaction_input(params(), tx, 0, coin, alice->keypair));
+            spends.push_back(tx);
+        }
+        Block big = create_block(params(), chain, alice->locking_script, spends,
+                                 chain.tip().header.timestamp + params().block_interval_seconds);
+        size_t total_w = 0, total_s = 0;
+        for (const auto& tx : big.transactions) {
+            total_w += tx.weight();
+            total_s += tx.serialized_size();
+        }
+        CHECK(total_w > total_s);
+        const uint32_t height = chain.height() + 1;
+        // Default regtest ceiling (16 MiWU) accepts and the block confirms.
+        CHECK(validate_block(params(), big, chain.utxo(), height, 0, 0, err));
+        // A ceiling between serialized bytes and weight accepts under the
+        // old byte rule but must reject under the weight rule.
+        ConsensusParams tight = params();
+        tight.max_block_weight = total_s + (total_w - total_s) / 2;
+        CHECK(tight.max_block_weight >= total_s && tight.max_block_weight < total_w);
+        CHECK(!validate_block(tight, big, chain.utxo(), height, 0, 0, err));
+        CHECK(err.find("weight") != std::string::npos);
+        CHECK(accept(chain, big));
     }
 }
 
@@ -3924,6 +4161,7 @@ int main() {
     test_differential_randomized();
     test_asert_prototype();
     test_mempool_fee_stats();
+    test_f69_pq_capacity();
     test_tx_orphan_pool();
     test_package_mining_selection();
     test_mempool_rbf();

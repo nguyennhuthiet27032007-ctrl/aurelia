@@ -65,7 +65,14 @@ struct ConsensusParams {
     Target initial_target{};
     Target min_target{}; // zero means "no extra floor beyond pow_limit"
     bool allow_legacy_signatures = false;
-    size_t max_block_weight = 4 * 1024 * 1024;
+    // F69: witness-discounted weight units (4*stripped + witness), the
+    // SegWit formula with a 16 MiWU ceiling. Pre-F69 this field counted
+    // raw serialized bytes against 4 MiB, which priced a 3.3 KB ML-DSA
+    // signature at full block space and capped blocks at ~780 typical
+    // spends. At 16 MiWU a block carries ~2,900 typical spends; the
+    // serialized-size invariant (serialized <= weight) bounds any block
+    // on the wire to the same 16 MiB class. Changed pre-genesis only.
+    size_t max_block_weight = 16 * 1024 * 1024;
     size_t max_tx_size = 1 << 20;
 };
 

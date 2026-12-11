@@ -7,6 +7,7 @@
 
 #include "consensus/chainwork.h"
 #include "consensus/subsidy.h"
+#include "crypto/hash.h"
 #include "primitives/merkle.h"
 
 namespace aurelia {
@@ -95,6 +96,34 @@ Block create_block(const ConsensusParams& params, const ChainState& chain,
     return block;
 }
 
+struct PowSearcher::Impl {
+    Sha3512Prefix hasher;
+};
+
+PowSearcher::~PowSearcher() = default;
+
+PowSearcher::PowSearcher(const BlockHeader& tmpl)
+    : header_(tmpl), impl_(std::make_unique<Impl>()) {
+    // Canonical header hash input: "AUR-BLOCK-v1" || serialize(header),
+    // nonce (u64 LE) at serialized offset 204, tx_count (u32 LE) after it.
+    const Bytes ser = tmpl.serialize();
+    constexpr size_t kNonceOffset = 4 + 64 + 64 + 8 + 64; // 204
+    Bytes prefix;
+    const char* domain = "AUR-BLOCK-v1";
+    prefix.insert(prefix.end(), domain, domain + 12);
+    prefix.insert(prefix.end(), ser.begin(), ser.begin() + kNonceOffset);
+    impl_->hasher.reset(prefix.data(), prefix.size());
+}
+
+bool PowSearcher::try_nonce(uint64_t nonce) {
+    uint8_t suffix[12];
+    for (int i = 0; i < 8; ++i) suffix[i] = static_cast<uint8_t>(nonce >> (8 * i));
+    const uint32_t tc = header_.tx_count;
+    for (int i = 0; i < 4; ++i) suffix[8 + i] = static_cast<uint8_t>(tc >> (8 * i));
+    const Hash512 digest = impl_->hasher.digest_with_suffix(suffix, sizeof(suffix));
+    return hash_meets_target(digest, header_.target);
+}
+
 bool mine_block(const ConsensusParams& params, ChainState& chain,
                 const Bytes& coinbase_locking_script, const std::vector<Transaction>& txs,
                 uint64_t timestamp, uint64_t start_nonce, uint64_t max_tries, Block& out,
@@ -112,14 +141,23 @@ bool mine_block(const ConsensusParams& params, ChainState& chain,
     std::atomic<bool> found{false};
     std::mutex out_mutex;
     auto worker = [&]() {
-        Block local = block;
+        // F69: per-thread fast searcher (prefix absorbed once); a found
+        // nonce is re-verified with the canonical BlockHeader::hash()
+        // before the block is published, so the fast path can never emit
+        // a block the canonical path would reject.
+        PowSearcher searcher(block.header);
         while (!found.load(std::memory_order_relaxed)) {
             const uint64_t base = next_offset.fetch_add(64, std::memory_order_relaxed);
             if (base >= max_tries) return;
             const uint64_t span = std::min<uint64_t>(64, max_tries - base);
             for (uint64_t i = 0; i < span; ++i) {
-                local.header.nonce = start_nonce + base + i;
-                if (hash_meets_target(local.header.hash(), local.header.target)) {
+                const uint64_t nonce = start_nonce + base + i;
+                if (searcher.try_nonce(nonce)) {
+                    Block local = block;
+                    local.header.nonce = nonce;
+                    if (!hash_meets_target(local.header.hash(), local.header.target)) {
+                        continue; // unreachable unless the fast path diverges
+                    }
                     std::lock_guard<std::mutex> lock(out_mutex);
                     if (!found.exchange(true)) out = local;
                     return;

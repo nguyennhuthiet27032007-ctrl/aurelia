@@ -20,7 +20,12 @@ constexpr uint32_t kNetMagic = 0x31525541; // "AUR1" little-endian on wire
 // 4 = genesis-hash aware, 5 = genesis-aware + gossip-capable.
 constexpr uint32_t kNetVersion = 1;
 constexpr size_t kNetHeaderSize = 18;
-constexpr size_t kMaxNetPayload = 4u * 1024u * 1024u;
+// F69: raised from 4 MiB to match the 16 MiWU block-weight ceiling
+// (serialized block bytes <= weight by the discount invariant, plus
+// per-tx framing prefixes and header slack). A peer must still complete
+// AUTH2 before block/tx relay handling; the frame cap only bounds the
+// allocation a single message can force.
+constexpr size_t kMaxNetPayload = 16u * 1024u * 1024u + 1024u * 1024u;
 
 enum class NetMessageType : uint16_t {
     kHello = 1,

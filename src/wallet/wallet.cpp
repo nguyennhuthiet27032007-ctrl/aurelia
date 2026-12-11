@@ -104,4 +104,36 @@ bool sign_transaction_input(const ConsensusParams& params, Transaction& tx, size
     return signature_sign(script.algorithm, key.secret_key, digest_bytes, in.signature);
 }
 
+bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
+                                const std::vector<Coin>& spent_coins, const KeyPair& key) {
+    (void)params;
+    if (spent_coins.size() != tx.inputs.size() || tx.inputs.size() < 2) return false;
+    ParsedLockingScript script;
+    if (!parse_p2sig_locking_script(spent_coins[0].locking_script, script)) return false;
+    if (key.algorithm != script.algorithm || !signature_algorithm_supported(script.algorithm)) {
+        return false;
+    }
+    for (const Coin& coin : spent_coins) {
+        if (coin.locking_script != spent_coins[0].locking_script) return false;
+    }
+    std::vector<const Coin*> coin_ptrs;
+    coin_ptrs.reserve(spent_coins.size());
+    for (const Coin& coin : spent_coins) coin_ptrs.push_back(&coin);
+    TxInput& in0 = tx.inputs[0];
+    in0.sig_algorithm = script.algorithm;
+    in0.sig_hash_type = kSigHashAggregate;
+    in0.public_key = key.public_key;
+    in0.signature.clear();
+    for (size_t i = 1; i < tx.inputs.size(); ++i) {
+        TxInput& in = tx.inputs[i];
+        in.sig_algorithm = script.algorithm;
+        in.sig_hash_type = kSigHashAggregate;
+        in.signature.clear();
+        in.public_key.clear();
+    }
+    Hash512 digest = aggregate_sighash_digest(tx, coin_ptrs);
+    Bytes digest_bytes(digest.begin(), digest.end());
+    return signature_sign(script.algorithm, key.secret_key, digest_bytes, in0.signature);
+}
+
 } // namespace aurelia

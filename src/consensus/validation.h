@@ -27,4 +27,15 @@ Bytes sighash_preimage(const ConsensusParams& params, const Transaction& tx, siz
 Hash512 sighash_digest(const ConsensusParams& params, const Transaction& tx, size_t input_index,
                        const Coin& spent_coin, uint8_t sig_hash_type);
 
+// F69 aggregate sighash: digest over the no-witness tx plus, for every
+// input in order, the spent coin's value and locking script. `coins` must
+// be aligned with tx.inputs (coins[i] is the coin spent by input i) and
+// all entries must be non-null; callers check that before calling.
+Bytes aggregate_sighash_preimage(const Transaction& tx, const std::vector<const Coin*>& coins);
+Hash512 aggregate_sighash_digest(const Transaction& tx, const std::vector<const Coin*>& coins);
+
+// True when the tx syntactically selects aggregate signing (input 0
+// carries kSigHashAggregate). Full checks live in validation.
+bool is_aggregate_spend(const Transaction& tx);
+
 } // namespace aurelia
