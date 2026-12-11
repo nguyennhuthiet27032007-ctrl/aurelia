@@ -1,0 +1,60 @@
+# COIN_COMPARISON.md — Aurelia vs major coins (F68 iteration 2)
+
+Fair-comparison rules (§10 of F68): algorithm-level numbers are measured on
+this host where stated; network-level properties of other chains are
+public protocol facts, not measurements; no claim is made from comparing a
+lab node to a live network. Aurelia column states **code reality at
+`f68-beyond-bitcoin`**, including what is prototype/proposed vs active.
+
+## Comparison table
+
+| Dimension | Bitcoin | Litecoin | Dogecoin | Monero | Zcash | Ethereum (post-Merge) | **Aurelia** |
+|---|---|---|---|---|---|---|---|
+| Consensus | PoW SHA-256 | PoW Scrypt | PoW Scrypt (merged-mined) | PoW RandomX (CPU-oriented) | PoW Equihash | PoS (validators) | PoW SHA3-512, CPU-friendly today |
+| Block time | 600 s | 150 s | 60 s | 120 s | 75 s | 12 s slots | 600 s now; **480 s proposed** (§F68 report) |
+| Difficulty adjustment | 2016-block retarget | 2016-block (DigiShield lineage) | 240 blocks→1/day era adjustments | per-block LWMA-class | ASERT96 (since Blossom) | n/a (PoS issuance/attestation schedule) | AUR-DIFF-1 2016-block now; ASERT-style prototype simulated, **not activated** |
+| Signature scheme | ECDSA secp256k1 | ECDSA | ECDSA | Ed25519 (ring sigs for privacy) | ECDSA/RedPallas (shielded) | ECDSA secp256k1 | **ML-DSA-65 (FIPS 204) primary**, SLH-DSA backup, Ed25519 legacy regtest-only |
+| Signature size | ~64–72 B | ~64–72 B | ~64–72 B | ~64 B + ring members | ~64 B + proof overhead shielded | ~65 B | **3.309 B** (measured cost of PQ) |
+| Verify cost (same-host C-level) | ~54 µs (P-256 OpenSSL proxy) | same family | same family | Ed25519-class ~74 µs measured here | — | ECDSA-class | ML-DSA-65 **99 µs** (~1,8× ECDSA) |
+| Max supply | 21.000.000 BTC | 84.000.000 LTC | vô hạn (inflation cố định) | ~18,4M đuôi phát hành 0,6 XMR/block | 21.000.000 ZEC | không cap cứng (issuance động) | **50.000.000 AUR cố định**, phát hành bậc hai (xem cảnh báo N bên dưới) |
+| Emission shape | halving 4 năm | halving 4 năm | hằng số | giảm dần + tail | halving | động theo stake | **bậc hai liền mạch**, không vách halving |
+| Privacy giao thức | không | không (MWEB tuỳ chọn) | không | mặc định (ring/CT stealth) | tuỳ chọn shielded | không | không (đường công khai; không có privacy layer) |
+| Smart contracts | hạn chế (Script) | hạn chế | không | không | không | đầy đủ (EVM) | không (Layer-1 thanh toán thuần) |
+| Finality | xác suất (6 conf) | xác suất | xác suất | xác suất | xác suất | xác suất kinh tế (~2 epoch ≈13 phút) | xác suất (chainwork) |
+| Trạng thái mạng | live 2009–, hashrate khổng lồ | live 2011– | live 2013–, merged mining | live 2014– | live 2016– | live, PoS từ 2022 | **pre-release; chưa có mạng công khai** |
+
+## Where Aurelia is demonstrably ahead (mechanism-level, not marketing)
+
+1. **Post-quantum signatures in production paths today** (giao dịch + danh
+   tính mạng), trong khi Bitcoin/đồng lớn chưa có PQ signing đang hoạt động.
+   Đánh đổi định lượng: verify chỉ chậm ~1,8× ECDSA, nhưng dung lượng chữ ký
+   lớn ~46× → sức chứa giao dịch/block thấp hơn đáng kể ở cùng giới hạn trọng lượng.
+2. **Difficulty là consensus rule được thực thi theo nhánh** (F64-01) với
+   kiểm chứng tương thích lịch sử (F65) — ngang bằng Bitcoin về nguyên tắc
+   (Bitcoin cũng thực thi nBits), hơn ở chỗ anchored per-branch đã được kiểm chứng bằng differential test.
+3. **Danh tính peer có xác thực (AUTH2)** trên transcript bind genesis —
+   Bitcoin P2P không có lớp này.
+4. **Accumulator trạng thái (MMR+SMT) + witness** tích hợp trong node —
+   Bitcoin không có trong giao thức lõi.
+5. **Phát hành liền mạch không vách halving** — mô phỏng cho thấy ngân sách an ninh suy giảm êm (xem F68 report §6); đây là lựa chọn kinh tế có chủ đích, không phải bằng chứng vượt trội tuyệt đối.
+
+## Where Aurelia is behind (ghi thẳng)
+
+- **Ngân sách an ninh bằng đô la:** ở $1/AUR ≈ $100k/năm phát hành giai đoạn đầu; chi phí tấn công điện tại cân bằng ~$11/giờ (mô hình, F68 §6). Bitcoin lớn hơn nhiều bậc độ lớn.
+- **Hạ tầng đào:** SHA3-512 chưa có ASIC/GPU miner (CPU đo được 0,89 MH/s/core); hiệu quả J/hash thua xa SHA-256 ASIC trưởng thành (khác thuật toán nên chỉ so sánh ở tầng thị trường phần cứng có thể tồn tại).
+- **Thông lượng giao dịch:** chữ ký PQ lớn → ít giao dịch/block hơn ở cùng trọng lượng.
+- **Privacy/smart-contract/thanh khoản:** không có; hệ sinh thái chưa tồn tại.
+- **Tuổi đời kiểm chứng:** 0 lần kiểm toán độc lập; chưa có mainnet.
+
+## Cảnh báo tiền tệ từ vòng lặp này (phát hiện ở F68, cần owner chốt)
+
+Với N=52.596.000 block hiện tại: ở 600 giây/block, phát hành kéo dài **~1000 năm**; ở 480 giây vẫn ~800 năm. Con số 52.596.000 trùng đúng số phút trong 100 năm — khả năng cao đơn vị bị lệch 10×. Các lựa chọn đặt trước genesis (quyết định owner, F68 không tự chọn): giữ nguyên (đuôi 800–1000 năm), giảm N ≈5,26M (≈100 năm ở 600s) hoặc ≈6,58M (≈100 năm ở 480s). Toàn bộ phân tích ở `docs/F68_BEYOND_BITCOIN_REPORT.md` §4/§8.
+
+## Vòng lặp cải thiện đã chạy trong đợt này (iteration log)
+
+| Vòng | Thay đổi | Bằng chứng |
+|---|---|---|
+| 1 | F64-01 difficulty enforcement; F66-A001 fix; F67 manifest gate | unit + live campaign (xem các báo cáo F64–F67) |
+| 2 (F68) | ASERT prototype (chưa kích hoạt) + mempool fee-stats endpoint + randomized differential (200 cases) + benchmarks cùng điều kiện | `test_asert_prototype`, `test_mempool_fee_stats`, `test_differential_randomized`; bench `aurelia_bench` |
+
+Tiêu chí vòng tiếp theo (không tự ý kích hoạt): chốt N/interval/ASERT-or-AUR-DIFF-1 tại genesis bởi owner; header-retention cho F65-01; independent audit. Vòng lặp dừng tại đây cho tới khi có quyết định trên — mọi cải tiến còn lại đều là lựa chọn chính sách, không phải việc kỹ thuật tự quyết.

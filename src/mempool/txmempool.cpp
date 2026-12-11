@@ -1,5 +1,7 @@
 #include "mempool/txmempool.h"
 
+#include <algorithm>
+
 namespace aurelia {
 
 bool TxMempool::add(const Transaction& tx, std::string& err) {
@@ -120,6 +122,49 @@ std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size
         out.push_back(tx);
     }
     return out;
+}
+
+TxMempool::FeeStats TxMempool::fee_stats(const CoinsView& view) const {
+    FeeStats stats;
+    std::vector<uint64_t> rates;
+    rates.reserve(txs_.size());
+    for (const auto& [txid, tx] : txs_) {
+        (void)txid;
+        unsigned __int128 in_sum = 0;
+        bool complete = true;
+        for (const auto& in : tx.inputs) {
+            const Coin* coin = view.get(in.previous);
+            if (!coin) {
+                complete = false;
+                break;
+            }
+            in_sum += coin->value;
+        }
+        if (!complete) {
+            ++stats.skipped_missing_inputs;
+            continue;
+        }
+        unsigned __int128 out_sum = 0;
+        for (const auto& out : tx.outputs) out_sum += out.value;
+        if (out_sum > in_sum) {
+            ++stats.skipped_missing_inputs; // cannot arise post-admission validation; count defensively
+            continue;
+        }
+        const unsigned __int128 fee = in_sum - out_sum;
+        stats.total_fees += fee;
+        const size_t bytes = tx.serialized_size();
+        const uint64_t per_kb =
+            bytes ? static_cast<uint64_t>(fee * 1024 / bytes) : 0;
+        rates.push_back(per_kb);
+        ++stats.count;
+    }
+    if (!rates.empty()) {
+        std::sort(rates.begin(), rates.end());
+        stats.min_fee_per_kb = rates.front();
+        stats.median_fee_per_kb = rates[rates.size() / 2];
+        stats.max_fee_per_kb = rates.back();
+    }
+    return stats;
 }
 
 void TxMempool::clear() {

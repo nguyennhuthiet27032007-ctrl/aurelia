@@ -99,7 +99,8 @@ static void endpoint_limit(const std::string& target, std::string& cls, double& 
         burst = 60.0;
         refill = 5.0;
     } else if (target == "/" || target == "/info" || target == "/health" ||
-               target == "/blockcount" || target == "/mempool" || target == "/stats") {
+               target == "/blockcount" || target == "/mempool" || target == "/mempoolstats" ||
+               target == "/stats") {
         cls = "light";
         burst = 300.0;
         refill = 50.0;
@@ -276,6 +277,25 @@ static std::pair<int, std::string> route(NodeContext& node, const std::string& m
     }
     if (path == "/mempool") {
         return {200, "{\"count\":" + std::to_string(node.mempool().size()) + "}"};
+    }
+    if (path == "/mempoolstats") {
+        // F68: fee-rate summary over admitted transactions (observer-only,
+        // like /mempool; valued against the current UTXO view).
+        const auto stats = node.mempool().fee_stats(node.chain().utxo());
+        unsigned __int128 total = stats.total_fees;
+        std::string total_str = total == 0 ? "0" : "";
+        while (total > 0) {
+            total_str = static_cast<char>('0' + static_cast<int>(total % 10)) + total_str;
+            total /= 10;
+        }
+        std::ostringstream os;
+        os << "{\"count\":" << stats.count
+           << ",\"skipped_missing_inputs\":" << stats.skipped_missing_inputs
+           << ",\"total_fees\":\"" << total_str << "\""
+           << ",\"min_fee_per_kb\":" << stats.min_fee_per_kb
+           << ",\"median_fee_per_kb\":" << stats.median_fee_per_kb
+           << ",\"max_fee_per_kb\":" << stats.max_fee_per_kb << "}";
+        return {200, os.str()};
     }
     if (path == "/mmrroot") {
         // Informational MMR roots (F53). Explicitly NOT a consensus input:

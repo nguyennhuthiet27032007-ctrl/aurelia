@@ -2400,6 +2400,90 @@ static void test_differential_randomized() {
     (void)scripts; (void)keys;
 }
 
+// F68: ASERT-style prototype (not wired into consensus). Exact-power cases
+// must be bit-exact; fractional case bounds-checked.
+static void test_asert_prototype() {
+    ConsensusParams p = regtest_params();
+    const BigUInt anchor_big = target_to_biguint(max_target()) / BigUInt(4);
+    const Target anchor = biguint_to_target(anchor_big);
+    const uint64_t t0 = 1000000;
+    // On-time: unchanged.
+    CHECK(asert_next_target(p, anchor, t0, 0, t0 + 96 * 600, 96, 96) == anchor);
+    // Exactly one halflife slow: easier by exactly 2x.
+    {
+        Target half = biguint_to_target(anchor_big / BigUInt(2));
+        Target slow = asert_next_target(p, anchor, t0, 0, t0 + 96 * 600 + 96 * 600, 96, 96);
+        CHECK(slow == biguint_to_target(anchor_big.mul_small(2)));
+        (void)half;
+    }
+    // Half a halflife fast: target ~ anchor/sqrt(2).
+    {
+        Target fast = asert_next_target(p, anchor, t0, 0, t0 + 48 * 600, 96, 96);
+        const BigUInt f = target_to_biguint(fast);
+        CHECK(f < anchor_big);
+        CHECK(f.mul_small(2) > anchor_big);
+        const BigUInt lhs = f.mul(f).mul_small(2);
+        const BigUInt rhs = anchor_big.mul(anchor_big);
+        CHECK(lhs.mul_small(10) > rhs.mul_small(9));   // within +10%
+        CHECK(lhs.mul_small(10) < rhs.mul_small(11));  // within -10%
+    }
+    // Extreme fast: clamped exponent, still positive and <= anchor/16.
+    {
+        Target extreme = asert_next_target(p, anchor, t0, 0, t0, 9600, 96);
+        const BigUInt e = target_to_biguint(extreme);
+        CHECK(!target_is_zero(extreme));
+        CHECK(e.mul_small(16) <= anchor_big);
+    }
+    // Degenerate params fall back to clamped anchor.
+    {
+        ConsensusParams pz = p;
+        pz.block_interval_seconds = 0;
+        CHECK(asert_next_target(pz, anchor, t0, 0, t0 + 1000, 10, 96) == anchor);
+    }
+}
+
+// F68: mempool fee statistics priced against a UTXO view.
+static void test_mempool_fee_stats() {
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob);
+    for (uint32_t h = 1; h <= 102; ++h) CHECK(mine_and_accept(chain, alice->locking_script));
+    std::vector<std::pair<OutPoint, Coin>> coins;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == alice->locking_script && c.coinbase) coins.push_back({op, c});
+        if (coins.size() == 2) break;
+    }
+    CHECK(coins.size() == 2);
+    TxMempool pool;
+    Transaction tx1 = make_transfer(params(), coins[0].second, coins[0].first, bob->locking_script,
+                                    coins[0].second.value - 1000, alice->keypair);
+    Transaction tx2 = make_transfer(params(), coins[1].second, coins[1].first, bob->locking_script,
+                                    coins[1].second.value - 777, alice->keypair);
+    CHECK(pool.add(tx1, err));
+    CHECK(pool.add(tx2, err));
+    // A tx whose input is absent from the view is skipped, not priced.
+    Coin ghost{5000, alice->locking_script, 1, false};
+    OutPoint ghost_prev;
+    ghost_prev.txid.fill(0xAB);
+    ghost_prev.index = 3;
+    Transaction tx3 = make_transfer(params(), ghost, ghost_prev, bob->locking_script, 4000, alice->keypair);
+    CHECK(pool.add(tx3, err));
+    auto stats = pool.fee_stats(chain.utxo());
+    CHECK(stats.count == 2);
+    CHECK(stats.skipped_missing_inputs == 1);
+    CHECK(stats.total_fees == 1777);
+    auto rate = [](const Transaction& tx, uint64_t fee) {
+        return fee * 1024 / tx.serialized_size();
+    };
+    const uint64_t r1 = rate(tx1, 1000), r2 = rate(tx2, 777);
+    CHECK(stats.min_fee_per_kb == std::min(r1, r2));
+    CHECK(stats.max_fee_per_kb == std::max(r1, r2));
+    CHECK(stats.median_fee_per_kb == std::max(r1, r2)); // upper median of 2
+}
+
 // F67-01: snapshot manifest is verified at startup seeding time. A
 // checksum-valid but field-tampered manifest (or an unparseable one) must
 // refuse startup; removing the sidecar restores the pre-F67 behavior of
@@ -3644,6 +3728,8 @@ int main() {
     test_expected_target_enforcement();
     test_fastpath_equivalence();
     test_differential_randomized();
+    test_asert_prototype();
+    test_mempool_fee_stats();
     test_selfish_mining_model();
     test_persist_prune_restart();
     test_historical_compat_boundaries();

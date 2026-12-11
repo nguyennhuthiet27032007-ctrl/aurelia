@@ -17,6 +17,18 @@ inline constexpr size_t kMaxMempoolBytes = 256u * 1024u * 1024u; // 256 MiB
 
 class TxMempool {
 public:
+    // Fee-rate summary over currently admitted transactions, valued
+    // against the supplied UTXO view (F68). Transactions whose inputs are
+    // not all present in the view are counted as skipped, not priced.
+    struct FeeStats {
+        size_t count = 0;
+        size_t skipped_missing_inputs = 0;
+        unsigned __int128 total_fees = 0;
+        uint64_t min_fee_per_kb = 0;
+        uint64_t median_fee_per_kb = 0;
+        uint64_t max_fee_per_kb = 0;
+    };
+    FeeStats fee_stats(const CoinsView& view) const;
     bool add(const Transaction& tx, std::string& err);
     bool remove(const Hash256& txid);
     // Removes entries admitted before `cutoff`; returns how many were removed.
