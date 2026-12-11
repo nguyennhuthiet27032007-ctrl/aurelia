@@ -20,6 +20,7 @@
 #include "coins/utxo_accumulator.h"
 #include "coins/sparse_merkle.h"
 #include "node/snapshot_manifest.h"
+#include "mining/gpu_miner.h"
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
 #include "net/protocol.h"
@@ -2978,6 +2979,44 @@ static void test_f70_revealed_keys() {
     }
 }
 
+// F71: GPU PoW search agreement with the canonical CPU hash. Skipped
+// (vacuously) on hosts without a usable OpenCL GPU — CI included.
+static void test_f71_gpu_miner() {
+    if (!gpu_miner_available()) return;
+    BlockHeader h;
+    h.version = kBlockVersion1;
+    h.previous_hash.fill(0x33);
+    h.merkle_root.fill(0x44);
+    h.timestamp = 123456789;
+    h.tx_count = 2;
+    h.target.fill(0xff);
+    h.target[0] = 0x00;
+    h.target[1] = 0x00; // ~1/65536 hashes meet this
+    uint64_t found_nonce = 0;
+    CHECK(gpu_search_range(h, 0, 2000000, nullptr, &found_nonce));
+    {
+        BlockHeader hn = h;
+        hn.nonce = found_nonce;
+        CHECK(hash_meets_target(hn.hash(), h.target));
+    }
+    // Unreachable target: full small range scans clean.
+    BlockHeader hz = h;
+    hz.target.fill(0x00);
+    uint64_t dummy = 0;
+    CHECK(!gpu_search_range(hz, 0, 100000, nullptr, &dummy));
+    // Pre-set abort flag: no scan, immediate false.
+    std::atomic<bool> abort_flag{true};
+    CHECK(!gpu_search_range(h, 0, 100000, &abort_flag, &dummy));
+    // Sub-range starting past the first solution still finds a valid one
+    // (or none) — either way any reported nonce must verify canonically.
+    if (gpu_search_range(h, 5000000, 3000000, nullptr, &found_nonce)) {
+        BlockHeader hn = h;
+        hn.nonce = found_nonce;
+        CHECK(found_nonce >= 5000000);
+        CHECK(hash_meets_target(hn.hash(), h.target));
+    }
+}
+
 // F68: chained spends whose parent is mempool-only are parked as orphans
 // and promoted when the parent confirms in a block.
 // F68 RBF-lite: higher-fee conflicting transaction replaces the mempool
@@ -4355,6 +4394,7 @@ int main() {
     test_mempool_fee_stats();
     test_f69_pq_capacity();
     test_f70_revealed_keys();
+    test_f71_gpu_miner();
     test_tx_orphan_pool();
     test_package_mining_selection();
     test_mempool_rbf();

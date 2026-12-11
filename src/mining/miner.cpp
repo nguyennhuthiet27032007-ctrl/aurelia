@@ -8,6 +8,7 @@
 #include "consensus/chainwork.h"
 #include "consensus/subsidy.h"
 #include "crypto/hash.h"
+#include "mining/gpu_miner.h"
 #include "primitives/merkle.h"
 
 namespace aurelia {
@@ -166,14 +167,34 @@ bool mine_block(const ConsensusParams& params, ChainState& chain,
             }
         }
     };
-    if (workers == 1) {
-        worker();
-    } else {
-        std::vector<std::thread> threads;
-        threads.reserve(workers);
-        for (unsigned t = 0; t < workers; ++t) threads.emplace_back(worker);
-        for (auto& th : threads) th.join();
+    std::vector<std::thread> threads;
+    threads.reserve(workers + 1);
+    for (unsigned t = 0; t < workers; ++t) threads.emplace_back(worker);
+    // F71: one GPU worker claiming large nonce chunks through the same
+    // atomic counter (ranges stay disjoint from CPU chunks). Probed once
+    // per process; silently absent on hosts without a usable GPU.
+    if (gpu_miner_available()) {
+        threads.emplace_back([&]() {
+            constexpr uint64_t kGpuChunk = 1ull << 24;
+            while (!found.load(std::memory_order_relaxed)) {
+                const uint64_t base = next_offset.fetch_add(kGpuChunk, std::memory_order_relaxed);
+                if (base >= max_tries) return;
+                const uint64_t span = std::min(kGpuChunk, max_tries - base);
+                uint64_t nonce = 0;
+                if (gpu_search_range(block.header, start_nonce + base, span, &found, &nonce)) {
+                    Block local = block;
+                    local.header.nonce = nonce;
+                    if (!hash_meets_target(local.header.hash(), local.header.target)) {
+                        continue; // unreachable unless the GPU path diverges
+                    }
+                    std::lock_guard<std::mutex> lock(out_mutex);
+                    if (!found.exchange(true)) out = local;
+                    return;
+                }
+            }
+        });
     }
+    for (auto& th : threads) th.join();
     if (found.load(std::memory_order_relaxed)) return true;
     err = "failed to find nonce within max_tries";
     return false;

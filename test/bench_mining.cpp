@@ -14,6 +14,7 @@
 #include "crypto/signature.h"
 #include "crypto/slh_dsa.h"
 #include "kernel/chainstate.h"
+#include "mining/gpu_miner.h"
 #include "mining/miner.h"
 #include "primitives/block.h"
 #include "script/script.h"
@@ -75,6 +76,26 @@ int main() {
         std::printf("pow PowSearcher (F69): %.0f hashes/s (%.2f us/hash, hits=%llu)\n",
                     iters / s_fast, s_fast * 1e6 / iters,
                     static_cast<unsigned long long>(hits));
+    }
+    // F71 GPU PoW rate: unreachable (all-zero) target forces a full scan.
+    if (gpu_miner_available()) {
+        BlockHeader gh;
+        gh.version = kBlockVersion1;
+        gh.previous_hash.fill(0x11);
+        gh.merkle_root.fill(0x22);
+        gh.timestamp = 1735689600ULL;
+        gh.target.fill(0x00);
+        gh.tx_count = 1;
+        const uint64_t attempts = 50000000ull;
+        uint64_t found_nonce = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        const bool found = gpu_search_range(gh, 0, attempts, nullptr, &found_nonce);
+        double s = seconds_since(t0);
+        std::printf("pow GPU OpenCL (%s): %.0f hashes/s (%.1f MH/s) over %llu attempts, found=%d\n",
+                    gpu_miner_device_name(), attempts / s, attempts / s / 1e6,
+                    static_cast<unsigned long long>(attempts), found ? 1 : 0);
+    } else {
+        std::printf("pow GPU OpenCL: unavailable on this host\n");
     }
     const Bytes msg = {'a', 'u', 'r', 'e', 'l', 'i', 'a', '-', 'b', 'e', 'n', 'c', 'h'};
     auto bench_sig = [&](const char* name, SignatureAlgorithm alg, int sign_iters, int verify_iters) {
