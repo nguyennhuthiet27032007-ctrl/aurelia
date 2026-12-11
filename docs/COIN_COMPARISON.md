@@ -58,3 +58,24 @@ Với N=52.596.000 block hiện tại: ở 600 giây/block, phát hành kéo dà
 | 2 (F68) | ASERT prototype (chưa kích hoạt) + mempool fee-stats endpoint + randomized differential (200 cases) + benchmarks cùng điều kiện | `test_asert_prototype`, `test_mempool_fee_stats`, `test_differential_randomized`; bench `aurelia_bench` |
 
 Tiêu chí vòng tiếp theo (không tự ý kích hoạt): chốt N/interval/ASERT-or-AUR-DIFF-1 tại genesis bởi owner; header-retention cho F65-01; independent audit. Vòng lặp dừng tại đây cho tới khi có quyết định trên — mọi cải tiến còn lại đều là lựa chọn chính sách, không phải việc kỹ thuật tự quyết.
+
+## F69 update (supersedes the capacity rows above where they conflict)
+
+Full report: `docs/F69_PQ_CAPACITY_REPORT.md` (branch
+`f69-pq-capacity`, pre-genesis, suite 11.524 checks green, live smoke
+PASS).
+
+- **Tx/block capacity:** witness-discounted weight (4*stripped+witness,
+  16 MiWU ceiling) → ~2.960 typical 1-input spends/block (was ~780).
+  Bitcoin-class tx/block count, at up to 4× worst-case serialized
+  bytes; still ~6 tx/s ceiling vs Ethereum/Solana far ahead.
+- **Same-key multi-input spends:** one ML-DSA signature authorizes
+  the whole input set (measured 20-input consolidation: 17× smaller,
+  35× faster to validate). No BTC/ETH/SOL base rule offers this.
+- **Miner software efficiency:** 585k → 3,30M H/s/core (5,6×) by
+  prefix-absorbed context-copy hashing; ASIC gap (different algorithm)
+  unchanged and not claimed.
+- Still behind, unchanged from F68: dollar security budget at small
+  valuations, no privacy/smart contracts/liquidity, no independent
+  audit, no public network. Owner-gated items (genesis freeze, testnet
+  parameters, GPG key) untouched.

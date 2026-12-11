@@ -78,3 +78,21 @@ Single-host, single-thread (trừ miner đa luồng cục bộ), build Release c
   ML-DSA block accepted at **20.488 tx/s** (parallel signature
   pre-verification in the acceptance path). Miner mempool inclusion
   (package mining, multi-pass selection) verified live end-to-end.
+
+## F69 addendum (branch f69-pq-capacity, same host/build)
+
+Detailed report: `docs/F69_PQ_CAPACITY_REPORT.md`. Headline deltas,
+measured with `aurelia_bench` on this host (possibly shared with the
+F66 campaign — lower bounds):
+
+- PoW inner loop: canonical `BlockHeader::hash()` 585k H/s/core →
+  `PowSearcher` **3,30M H/s/core (5,6×)** via prefix-absorbed EVP
+  context copy; bit-identical verdicts unit-tested.
+- 20-input same-key consolidation (aggregate signature): serialized
+  106.260 B → **6.225 B**, weight 108.837 → **8.802 WU**, sign
+  8,58 ms → **0,76 ms**, validate 4,91 ms → **0,14 ms**.
+- Block capacity (typical 1-input ML-DSA spend): 781 tx/block at the
+  old 4 MiB raw-byte cap → **2.960 tx/block** at 16 MiWU
+  witness-discounted weight.
+- Suite after F69: 11.524 checks, 0 failures; live multi-node
+  integration smoke PASS.
