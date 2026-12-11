@@ -760,6 +760,257 @@ static void test_expected_target_enforcement() {
     }
 }
 
+// F65: blocks produced by the reference miner across multiple retarget
+// boundaries remain valid under the enforced rule, and a from-genesis
+// replay (sync) accepts the identical historical block sequence.
+static void test_historical_compat_boundaries() {
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    ConsensusParams p = regtest_params();
+    p.difficulty_interval_blocks = 3;
+    std::string err;
+    ChainState chain(p);
+    CHECK(chain.initialize(err));
+    std::vector<Block> history;
+    for (uint32_t h = 1; h <= 10; ++h) {
+        Block b;
+        CHECK(mine_block(p, chain, key->locking_script, {}, timestamp_for(chain, h), 0, 1000000, b, err));
+        if (h % 3 == 0 && h >= 3) {
+            // Miner-produced boundary block carries exactly the retarget.
+            const Block* anchor = chain.ancestor_at_height(h - 3);
+            const Block* parent = chain.ancestor_at_height(h - 1);
+            CHECK(anchor != nullptr && parent != nullptr);
+            Target expected = retarget_target(p, anchor->header.target, anchor->header.timestamp,
+                                              parent->header.timestamp);
+            CHECK(b.header.target == expected);
+        }
+        CHECK(accept(chain, b));
+        history.push_back(b);
+    }
+    CHECK(chain.height() == 10);
+    // From-genesis replay of the same historical blocks: all accepted.
+    ChainState replay(p);
+    CHECK(replay.initialize(err));
+    for (const auto& b : history) CHECK(accept(replay, b));
+    CHECK(replay.height() == 10);
+    CHECK(replay.tip_hash() == chain.tip_hash());
+    CHECK(replay.utxo().size() == chain.utxo().size());
+}
+
+// F65: reorg that starts before a retarget boundary and ends after it;
+// branch-relative expected targets decide the fork blocks' validity, and
+// chainwork (incl. the retargeted fork) decides the tip.
+static void test_reorg_across_boundary() {
+    auto ka = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto kb = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(ka.has_value() && kb.has_value());
+    ConsensusParams p = regtest_params();
+    p.difficulty_interval_blocks = 2;
+    std::string err;
+    ChainState chain(p);
+    CHECK(chain.initialize(err));
+    const uint64_t base = chain.ancestor_at_height(0)->header.timestamp;
+    for (uint32_t h = 1; h <= 5; ++h) {
+        Block b;
+        CHECK(mine_block(p, chain, ka->locking_script, {}, timestamp_for(chain, h), 0, 1000000, b, err));
+        CHECK(accept(chain, b));
+    }
+    CHECK(chain.height() == 5);
+    const Hash512 main_tip = chain.tip_hash();
+    // Fork from height 2 with fast timestamps: at the h4 boundary its
+    // observed span clamps to span/4, retargeting 4x harder than main.
+    ChainState builder(p);
+    CHECK(builder.initialize(err));
+    for (uint32_t h = 1; h <= 2; ++h) CHECK(accept(builder, *chain.ancestor_at_height(h)));
+    std::vector<Block> fork;
+    const uint64_t fork_ts[4] = {base + 1320, base + 1440, base + 1560, base + 1680};
+    for (int i = 0; i < 4; ++i) {
+        Block b = create_block(p, builder, kb->locking_script, {}, fork_ts[i]);
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            b.header.nonce = nonce;
+            found = hash_meets_target(b.header.hash(), b.header.target);
+        }
+        CHECK(found);
+        CHECK(accept(builder, b));
+        fork.push_back(b);
+    }
+    CHECK(builder.height() == 6);
+    // Chainwork (genesis=1): main h1..h5 = 1+2+2+4+4=13 (+genesis).
+    // Fork shares h1,h2 (cum 4 incl genesis), h3' +2, h4' retargets from
+    // anchor h2 (max/2) with observed clamped to span/4 -> max/8 (+8, tie
+    // with main at 14), h5' +8 wins outright. The reorg therefore lands
+    // when h5' is accepted, mid-sequence after the boundary.
+    CHECK(accept(chain, fork[0]));
+    CHECK(chain.tip_hash() == main_tip);
+    CHECK(accept(chain, fork[1]));
+    CHECK(chain.tip_hash() == main_tip);
+    CHECK(accept(chain, fork[2]));
+    CHECK(chain.tip_hash() == fork[2].header.hash());
+    CHECK(accept(chain, fork[3]));
+    CHECK(chain.tip_hash() == fork[3].header.hash());
+    CHECK(chain.height() == 6);
+    int b_coins = 0, a_coins = 0;
+    for (const auto& [op, c] : chain.utxo().coins()) {
+        if (c.locking_script == kb->locking_script) ++b_coins;
+        if (c.locking_script == ka->locking_script) ++a_coins;
+    }
+    CHECK(b_coins == 4); // fork h3'..h6'
+    CHECK(a_coins == 2); // shared h1..h2
+    CHECK(chain.utxo().size() == 6);
+}
+
+// F65: snapshot-anchor fallback — the precise boundary of the new rule.
+// With the retarget anchor indexed (snapshot at the anchor height), a
+// snapshot-seeded node computes the identical expected target as a full
+// node. With the anchor below the snapshot, it cannot recompute the
+// retarget and falls back to the parent target (mirroring the miner):
+// the two nodes then DISAGREE at the boundary. This test pins that exact
+// behavior so the limitation is explicit, not accidental.
+static void test_snapshot_anchor_fallback() {
+    auto key = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(key.has_value());
+    ConsensusParams p = regtest_params();
+    p.difficulty_interval_blocks = 2;
+    std::string err;
+    auto mine_next = [&](ChainState& c, Block& out) {
+        return mine_block(p, c, key->locking_script, {}, timestamp_for(c, c.height() + 1),
+                          0, 1000000, out, err);
+    };
+    ChainState full(p);
+    CHECK(full.initialize(err));
+    Block snap5_block, work5_block;
+    BigUInt snap5_work;
+    CoinsView snap5_utxo;
+    Block snap4_block;
+    BigUInt snap4_work;
+    CoinsView snap4_utxo;
+    for (uint32_t h = 1; h <= 5; ++h) {
+        Block b;
+        CHECK(mine_next(full, b));
+        CHECK(accept(full, b));
+        if (h == 4) {
+            snap4_block = b; snap4_work = full.tip_chainwork(); snap4_utxo = full.utxo();
+        }
+        if (h == 5) {
+            snap5_block = b; snap5_work = full.tip_chainwork(); snap5_utxo = full.utxo();
+        }
+    }
+    (void)work5_block;
+    Block b6_full;
+    CHECK(mine_next(full, b6_full)); // boundary h6 on the full chain: retargeted
+    // Snapshot at h5 (anchor h4 NOT indexed): miner + verifier fall back to
+    // the parent target; the full node rejects that block and vice versa.
+    ChainState snap5(p);
+    CHECK(snap5.initialize_from_snapshot(5, snap5_block, snap5_work, snap5_utxo, err));
+    Block b6_snap;
+    CHECK(mine_next(snap5, b6_snap));
+    CHECK(b6_snap.header.target == snap5_block.header.target); // parent-target fallback
+    CHECK(!(b6_full.header.target == b6_snap.header.target));
+    CHECK(accept(full, b6_full));
+    std::string aerr;
+    CHECK(!accept(full, b6_snap, &aerr));
+    CHECK(aerr.find("target") != std::string::npos);
+    CHECK(accept(snap5, b6_snap));
+    CHECK(!accept(snap5, b6_full, &aerr));
+    CHECK(aerr.find("target") != std::string::npos);
+    CHECK(full.tip_hash() != snap5.tip_hash()); // documented divergence, same height
+    CHECK(full.height() == 6 && snap5.height() == 6);
+    // Snapshot at h4 (anchor for h6 IS the snapshot tip, indexed): the
+    // snapshot node computes the identical expected target as the full node.
+    ChainState snap4(p);
+    CHECK(snap4.initialize_from_snapshot(4, snap4_block, snap4_work, snap4_utxo, err));
+    Block b5_snap, b6_snap4;
+    CHECK(mine_next(snap4, b5_snap));
+    CHECK(accept(snap4, b5_snap));
+    CHECK(mine_next(snap4, b6_snap4));
+    CHECK(b6_snap4.header.target == b6_full.header.target);
+    CHECK(accept(snap4, b6_snap4));
+}
+
+// F65: restart in the middle of a fork (side block persisted, reorg not yet
+// taken), then a post-restart block extending the fork across a retarget
+// boundary completes the reorg from the reopened storage.
+static void test_restart_mid_reorg() {
+    auto ka = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto kb = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(ka.has_value() && kb.has_value());
+    ConsensusParams p = regtest_params();
+    p.difficulty_interval_blocks = 2;
+    const char* path = "build/test_f65_restart.aub";
+    auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec); // LevelDB directory itself
+        for (const char* suffix : {".mmr", ".mmr.tmp", ".mmr.bak", ".smt", ".smt.tmp",
+                                   ".smt.bak", ".peers", ".snapshot", ".snapshot.tmp", ".snapshot.bak"}) {
+            std::filesystem::remove(std::string(path) + suffix, ec);
+        }
+    };
+    cleanup();
+    std::string err;
+    Block spend_block, fork_block;
+    Hash512 h4_hash;
+    {
+        NodeContext node(p);
+        CHECK(node.initialize_with_storage(path, err));
+        for (uint32_t h = 1; h <= 4; ++h) {
+            Block b;
+            CHECK(mine_block(p, node.chain(), ka->locking_script, {}, timestamp_for(node.chain(), h),
+                             0, 1000000, b, err));
+            CHECK(node.accept_block_persist(b, kNow, err));
+        }
+        h4_hash = node.chain().tip_hash();
+        CHECK(mine_block(p, node.chain(), ka->locking_script, {}, timestamp_for(node.chain(), 5),
+                         0, 1000000, spend_block, err));
+        // Fork sibling at h5 built on a rolled-back copy (parent = h4).
+        ChainState copy = node.chain();
+        CHECK(copy.rollback_to_hash(h4_hash));
+        fork_block = create_block(p, copy, kb->locking_script, {}, timestamp_for(copy, 5));
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            fork_block.header.nonce = nonce;
+            found = hash_meets_target(fork_block.header.hash(), fork_block.header.target);
+        }
+        CHECK(found);
+        CHECK(node.accept_block_persist(spend_block, kNow, err)); // tip h5
+        CHECK(node.accept_block_persist(fork_block, kNow, err));  // side block persisted
+        CHECK(node.chain().tip_hash() == spend_block.header.hash());
+    }
+    // Restart: reopen from the same storage; tip must still be spend_block.
+    {
+        NodeContext node(p);
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 5);
+        CHECK(node.chain().tip_hash() == spend_block.header.hash());
+        // Extend the fork: copy chain, forget+re-accept fork block after
+        // rolling back to h4 (fork block is already indexed from replay).
+        ChainState copy = node.chain();
+        CHECK(copy.rollback_to_hash(h4_hash));
+        CHECK(copy.forget_block(fork_block.header.hash()));
+        CHECK(accept(copy, fork_block));
+        Block fork_child = create_block(p, copy, kb->locking_script, {},
+                                        timestamp_for(copy, copy.height() + 1));
+        bool found = false;
+        for (uint64_t nonce = 0; nonce < 1000000 && !found; ++nonce) {
+            fork_child.header.nonce = nonce;
+            found = hash_meets_target(fork_child.header.hash(), fork_child.header.target);
+        }
+        CHECK(found);
+        // fork_child crosses the h6 retarget boundary on the fork branch;
+        // accepting it must reorg the reopened node onto the fork.
+        CHECK(node.accept_block_persist(fork_child, kNow, err));
+        CHECK(node.chain().height() == 6);
+        CHECK(node.chain().tip_hash() == fork_child.header.hash());
+        CHECK(node.chain().utxo().size() == 6);
+        int b_coins = 0;
+        for (const auto& [op, c] : node.chain().utxo().coins()) {
+            if (c.locking_script == kb->locking_script) ++b_coins;
+        }
+        CHECK(b_coins == 2); // fork h5 + fork h6 coinbases
+    }
+    cleanup();
+}
+
 static void test_wallet_store() {
     const char* path = "build/test_wallet.dat";
     std::remove(path);
@@ -845,6 +1096,47 @@ static void test_wallet_store() {
         CHECK(save_wallet(*mine, path, err));
         CHECK(rewrite_field(path, "sec=", hex_encode(other->keypair.secret_key)));
         CHECK(!load_wallet(path, bad, err));
+        std::remove(path);
+    }
+    // F65: a wallet file in the pre-F64 on-disk format (generated by the
+    // F62-era binary; the format is unchanged) still loads under the new
+    // validation, and saved secret-bearing files are owner-only on POSIX.
+    {
+        const char* vector_text =
+            "AURWALLET1\n"
+            "alg=1\n"
+            "pub=0179318e75973f0862f110abfa03b8180bf5aeaa6ec4422cf543256667f1d1bb\n"
+            "sec=e55aa537780527dc9872be16b9a3f404d60001f55fb0dd32cf03772a5068c2f"
+            "20179318e75973f0862f110abfa03b8180bf5aeaa6ec4422cf543256667f1d1bb\n"
+            "locking=01010020ec10c0af99a3cb90b0e11eadf3174dab651d456e5f9d6ecabfd74dd78807fc38\n"
+            "address=aur10001ec10c0af99a3cb90b0e11eadf3174dab651d456e5f9d6ecabfd74dd78807fc38b20d6d50\n";
+        {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            out << vector_text;
+        }
+        WalletKey vec;
+        CHECK(load_wallet(path, vec, err));
+        CHECK(vec.algorithm == SignatureAlgorithm::kEd25519Legacy);
+        CHECK(vec.address == "aur10001ec10c0af99a3cb90b0e11eadf3174dab651d456e5f9d6ecabfd74dd78807fc38b20d6d50");
+        // Round-trip through the current writer preserves loadability.
+        CHECK(save_wallet(vec, path, err));
+        WalletKey vec2;
+        CHECK(load_wallet(path, vec2, err));
+        CHECK(vec2.keypair.secret_key == vec.keypair.secret_key);
+#ifndef _WIN32
+        const auto perms = std::filesystem::status(path).permissions();
+        CHECK((perms & std::filesystem::perms::group_all) == std::filesystem::perms::none);
+        CHECK((perms & std::filesystem::perms::others_all) == std::filesystem::perms::none);
+        // Node identity file: owner-only as well (F64-03).
+        const char* idpath = "build/test_f65_identity.dat";
+        std::remove(idpath);
+        Bytes id_pub, id_sec;
+        CHECK(node_identity_load_or_create(idpath, id_pub, id_sec, err));
+        const auto id_perms = std::filesystem::status(idpath).permissions();
+        CHECK((id_perms & std::filesystem::perms::group_all) == std::filesystem::perms::none);
+        CHECK((id_perms & std::filesystem::perms::others_all) == std::filesystem::perms::none);
+        std::remove(idpath);
+#endif
         std::remove(path);
     }
 }
@@ -2777,6 +3069,10 @@ int main() {
     test_duplicate_inputs();
     test_reorg();
     test_expected_target_enforcement();
+    test_historical_compat_boundaries();
+    test_reorg_across_boundary();
+    test_snapshot_anchor_fallback();
+    test_restart_mid_reorg();
     test_deep_reorg();
     test_wallet_store();
     test_wallet_encrypted();
