@@ -876,6 +876,7 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
     // connect the transaction; block validation remains authoritative.
     CoinsView simulated = chain_.utxo();
     if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err)) return false;
+    if (!mempool_.fee_admissible(tx, simulated, mempool_.total_bytes(), err)) return false;
     return mempool_.add(tx, err);
 }
 

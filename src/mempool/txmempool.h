@@ -29,6 +29,16 @@ public:
         uint64_t max_fee_per_kb = 0;
     };
     FeeStats fee_stats(const CoinsView& view) const;
+    size_t total_bytes() const { return total_bytes_; }
+    // F68 anti-flood policy (NOT consensus): when the mempool is nearly
+    // full, only transactions paying at least kMinFeePerKbUnderLoad
+    // (atomic units per KB) are admitted. Below the load threshold every
+    // otherwise-valid transaction is admissible (fee == 0 included), so
+    // low-value use on an idle network is unaffected.
+    static constexpr size_t kFeeLoadBytes = (kMaxMempoolBytes / 10) * 9;
+    static constexpr uint64_t kMinFeePerKbUnderLoad = 10000;
+    bool fee_admissible(const Transaction& tx, const CoinsView& view,
+                        size_t total_bytes, std::string& err) const;
     bool add(const Transaction& tx, std::string& err);
     bool remove(const Hash256& txid);
     // Removes entries admitted before `cutoff`; returns how many were removed.

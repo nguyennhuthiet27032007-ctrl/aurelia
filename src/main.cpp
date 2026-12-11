@@ -221,6 +221,8 @@ static int cmd_info(uint32_t chain_id) {
     return 0;
 }
 
+static std::vector<Transaction> select_mining_txs(NodeContext& node, const ConsensusParams& params);
+
 static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
     const ConsensusParams* selected = select_params(chain_id);
     if (!selected) {
@@ -252,7 +254,8 @@ static int cmd_demo(uint64_t blocks, uint32_t chain_id) {
         uint64_t height = node.chain().height() + 1;
         uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
         Block block;
-        if (!mine_block(params, node.chain(), wallet->locking_script, {}, timestamp, 0, 1000000,
+        if (!mine_block(params, node.chain(), wallet->locking_script,
+                        select_mining_txs(node, params), timestamp, 0, 1000000,
                         block, err)) {
             std::cerr << "mining failed at height " << height << ": " << err << "\n";
             return 1;
@@ -1095,6 +1098,25 @@ static int cmd_serve(uint16_t port_arg, const std::string& storage_path) {
     return 0;
 }
 
+// F68: pick mempool transactions for the next mined block within a
+// conservative weight budget (90% of max_block_weight; coinbase + fees
+// headroom). Selection simulates UTXO validity; full validation still
+// happens on accept.
+static std::vector<Transaction> select_mining_txs(NodeContext& node, const ConsensusParams& params) {
+    std::vector<Transaction> selected =
+        node.mempool().select_for_block(node.chain().utxo(), 1000);
+    std::vector<Transaction> out;
+    const size_t budget = params.max_block_weight * 9 / 10;
+    size_t total = 0;
+    for (const auto& tx : selected) {
+        const size_t sz = tx.serialized_size();
+        if (total + sz > budget) continue;
+        total += sz;
+        out.push_back(tx);
+    }
+    return out;
+}
+
 static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
                     const std::string& storage_path) {
     const ConsensusParams& params = active_params();
@@ -1125,6 +1147,43 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
         return 1;
     }
     std::cout << "connected peer height=" << remote.height << "\n";
+    // F68: pull the peer's mempool inventory (empty kInv = request), fetch
+    // what we lack, admit locally-valid transactions, and include selected
+    // transactions in mined blocks below. Failures here are non-fatal:
+    // mining an empty block remains valid, just less useful.
+    {
+        std::string ierr;
+        if (send_net_message(conn, NetMessageType::kInv, encode_inventory({}), ierr)) {
+            NetMessage imsg;
+            if (conn.recv_message(imsg, ierr) && imsg.type == NetMessageType::kInv) {
+                std::vector<Hash256> inv;
+                if (decode_inventory(imsg.payload, inv, ierr)) {
+                    std::vector<Hash256> want;
+                    for (const auto& id : inv) {
+                        if (!node.mempool().get(id)) want.push_back(id);
+                    }
+                    if (want.size() > 2000) want.resize(2000);
+                    if (!want.empty() &&
+                        send_net_message(conn, NetMessageType::kGetData, encode_inventory(want), ierr)) {
+                        size_t admitted = 0;
+                        for (size_t i = 0; i < want.size(); ++i) {
+                            NetMessage tm;
+                            if (!conn.recv_message(tm, ierr)) break;
+                            if (tm.type == NetMessageType::kTxNotFound) continue;
+                            if (tm.type != NetMessageType::kTx) break;
+                            Transaction tx;
+                            if (!tx.deserialize_full(tm.payload)) continue;
+                            std::string terr;
+                            if (node.accept_transaction(tx, terr)) ++admitted;
+                        }
+                        if (admitted > 0) {
+                            std::cout << "mempool sync: admitted " << admitted << " transactions\n";
+                        }
+                    }
+                }
+            }
+        }
+    }
     // F66-A001: per-block tip+interval timestamps (see cmd_demo). The old
     // tip_at_start + interval*height form compounds across invocations
     // and eventually exceeds now+max_future_block_time forever.
@@ -1132,7 +1191,8 @@ static int cmd_push(const std::string& host, uint16_t port, uint64_t blocks,
         uint64_t height = node.chain().height() + 1;
         uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
         Block block;
-        if (!mine_block(params, node.chain(), wallet->locking_script, {}, timestamp, 0, 1000000,
+        if (!mine_block(params, node.chain(), wallet->locking_script,
+                        select_mining_txs(node, params), timestamp, 0, 1000000,
                         block, err)) {
             std::cerr << "mining failed: " << err << "\n";
             return 1;
@@ -1517,7 +1577,8 @@ static int cmd_mine(uint64_t blocks, const std::string& wallet_path,
         uint64_t height = node.chain().height() + 1;
         uint64_t timestamp = node.chain().tip().header.timestamp + params.block_interval_seconds;
         Block block;
-        if (!mine_block(params, node.chain(), wallet.locking_script, {}, timestamp, 0, 1000000,
+        if (!mine_block(params, node.chain(), wallet.locking_script,
+                        select_mining_txs(node, params), timestamp, 0, 1000000,
                         block, err)) {
             std::cerr << "mining failed at height " << height << ": " << err << "\n";
             return 1;

@@ -2492,6 +2492,37 @@ static void test_mempool_fee_stats() {
     CHECK(stats.min_fee_per_kb == std::min(r1, r2));
     CHECK(stats.max_fee_per_kb == std::max(r1, r2));
     CHECK(stats.median_fee_per_kb == std::max(r1, r2));
+    // F68 anti-flood policy: below the load threshold any fee passes;
+    // above it, low fee-rate transactions are rejected, high fee-rate pass.
+    {
+        CoinsView view;
+        Coin big{100000, alice->locking_script, 1, false};
+        OutPoint big_prev;
+        big_prev.txid.fill(0xCD);
+        big_prev.index = 0;
+        view.add(big_prev, big);
+        auto mk_tx = [&](uint64_t out_value) {
+            Transaction t;
+            t.version = kTxVersion1;
+            t.chain_id = params().chain_id;
+            TxInput in;
+            in.previous = big_prev;
+            t.inputs.push_back(in);
+            TxOutput o;
+            o.value = out_value;
+            o.locking_script = bob->locking_script;
+            t.outputs.push_back(o);
+            return t;
+        };
+        TxMempool pool2;
+        std::string ferr;
+        Transaction low = mk_tx(99900);   // fee 100
+        Transaction high = mk_tx(1000);   // fee 99000
+        CHECK(pool2.fee_admissible(low, view, TxMempool::kFeeLoadBytes - 1, ferr));
+        CHECK(!pool2.fee_admissible(low, view, TxMempool::kFeeLoadBytes + 1, ferr));
+        CHECK(ferr.find("fee") != std::string::npos);
+        CHECK(pool2.fee_admissible(high, view, TxMempool::kFeeLoadBytes + 1, ferr));
+    }
 }
 
 static void test_snapshot_manifest_startup_gate() {

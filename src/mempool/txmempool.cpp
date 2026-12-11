@@ -124,6 +124,28 @@ std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size
     return out;
 }
 
+bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
+                               size_t total_bytes, std::string& err) const {
+    if (total_bytes <= kFeeLoadBytes) return true;
+    unsigned __int128 in_sum = 0;
+    for (const auto& in : tx.inputs) {
+        const Coin* coin = view.get(in.previous);
+        if (!coin) return true; // unpriceable here; validation proper rejects it elsewhere
+        in_sum += coin->value;
+    }
+    unsigned __int128 out_sum = 0;
+    for (const auto& out : tx.outputs) out_sum += out.value;
+    if (out_sum > in_sum) return true; // invalid tx; validation proper rejects it elsewhere
+    const unsigned __int128 fee = in_sum - out_sum;
+    const size_t bytes = tx.serialized_size();
+    const unsigned __int128 per_kb = bytes ? fee * 1024 / bytes : fee;
+    if (per_kb < kMinFeePerKbUnderLoad) {
+        err = "fee too low under mempool load";
+        return false;
+    }
+    return true;
+}
+
 TxMempool::FeeStats TxMempool::fee_stats(const CoinsView& view) const {
     FeeStats stats;
     std::vector<uint64_t> rates;
