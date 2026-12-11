@@ -152,3 +152,17 @@ green; live smoke PASS.
   download window still the open networking item, F72 §3).
 - Still behind, unchanged: throughput vs ETH/SOL, dollar security
   budget, privacy/smart-contracts, independent audit, public network.
+
+## F74 update (pipelined block download, branch f74-sync-pipeline)
+
+Full report: `docs/F74_SYNC_PIPELINE_REPORT.md`. Suite 12.014 checks
+green; live smoke PASS.
+
+- **Sync:** block download pipelined over one connection (window 8
+  default, tunable via AURELIA_SYNC_PIPELINE): measured at 50 ms RTT
+  proxy latency, 300-block sync 18,70 s → **6,12 s** (window 32:
+  2,43 s). Matches Bitcoin Core's parallelism property (Core also
+  spreads across peers — remaining gap).
+- With F73's IBLT pull, both bandwidth terms of a sync round
+  (blocks + mempool reconciliation) are now sub-linear in the naive
+  measure: O(blocks/window) round trips, O(difference) sketch bytes.

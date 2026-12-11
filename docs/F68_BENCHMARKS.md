@@ -126,3 +126,9 @@ F66 campaign — lower bounds):
   sketch 43.016 B decodes diffs 0/10/100 exactly; 1.000/5.000 fall
   back. Full inventory = 320.000 B; wire-capped (2.000) = 64.000 B.
   Build+subtract+decode ~10 ms per 10k set. Suite: 12.014 checks.
+
+## F74 addendum (branch f74-sync-pipeline)
+
+- Sync 300 empty regtest blocks through a 25ms/chunk-each-way proxy:
+  pipeline=1 18,70 s, =8 (default) 6,12 s, =32 2,43 s; identical tip.
+  Loopback (no added latency) neutral by construction.
