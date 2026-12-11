@@ -140,7 +140,22 @@ class Campaign:
             self.git_commit = "unknown"
         self.stop_flag = threading.Event()
         self.phase = "baseline"
+        # F66-resume: campaign time = ACTIVE time only. `accumulated` holds
+        # active seconds banked by previous segments (loaded on resume);
+        # `segment_start` is the wall-clock start of the current segment.
+        # Downtime between segments is never counted toward the 24h.
+        self.accumulated = 0.0
+        self.segment_start = None
+        self.original_start_ts = None
+        self.node_restarts = {}
+        self.did_partition = False
+        self.did_storage = False
+        self.did_rpc = False
         self._log_fh = open(self.log_path, "a", encoding="utf-8")
+
+    def active_elapsed(self):
+        seg = (time.time() - self.segment_start) if self.segment_start else 0.0
+        return self.accumulated + max(0.0, seg)
 
     # ---------- logging / checkpoint ----------
     def log(self, msg):
@@ -161,11 +176,17 @@ class Campaign:
 
     def checkpoint(self):
         data = {
-            "start_ts": self.start_ts, "duration": self.duration,
-            "phase": self.phase, "elapsed": time.time() - self.start_ts,
+            "start_ts": self.original_start_ts or self.start_ts,
+            "accumulated_active": self.active_elapsed(),
+            "segment_start_ts": self.segment_start,
+            "duration": self.duration,
+            "phase": self.phase, "elapsed": self.active_elapsed(),
             "binary": self.binary, "binary_sha256": self.binary_sha256,
             "git_commit": self.git_commit,
             "counters": dict(self.counters),
+            "node_restarts": dict(self.node_restarts),
+            "did_partition": self.did_partition, "did_storage": self.did_storage,
+            "did_rpc": self.did_rpc,
             "pids": {k: v.pid for k, v in self.procs.items() if v.poll() is None},
             "last_digests": getattr(self, "last_digests", {}),
             "findings": len(self.findings),
@@ -587,15 +608,81 @@ class Campaign:
                 except ValueError:
                     pass
 
+    def _pid_alive(self, pid):
+        if not pid:
+            return False
+        try:
+            # Windows: os.kill(pid, 0) is unsupported. Use OpenProcess +
+            # GetExitCodeProcess (STILL_ACTIVE == 259) instead.
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))  # SYNCHRONIZE
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+
     def run(self, resume_from=None):
+        # Single-instance guard: a second controller on the same workdir
+        # would split-brain node ownership. Refuse if a live controller
+        # pidfile exists.
+        pidfile = os.path.join(self.workdir, "controller.pid")
+        if os.path.exists(pidfile):
+            try:
+                with open(pidfile) as fh:
+                    old_pid = int(fh.read().strip())
+            except (ValueError, OSError):
+                old_pid = 0
+            if old_pid and old_pid != os.getpid() and self._pid_alive(old_pid):
+                print(f"ERROR: another controller (pid {old_pid}) is active on {self.workdir}",
+                      file=sys.stderr)
+                return 3
+        with open(pidfile, "w") as fh:
+            fh.write(str(os.getpid()))
+        self.original_start_ts = self.start_ts
         if resume_from and os.path.exists(resume_from):
             with open(resume_from) as fh:
                 ck = json.load(fh)
-            self.start_ts = ck["start_ts"]
+            # Binary guard: never resume onto a different binary than the
+            # one the campaign evidence was produced with.
+            if ck.get("binary_sha256") and ck["binary_sha256"] != self.binary_sha256:
+                print(f"ERROR: binary sha256 mismatch: checkpoint {ck['binary_sha256'][:16]}... "
+                      f"!= current {self.binary_sha256[:16]}... Refusing to resume.",
+                      file=sys.stderr)
+                return 3
+            self.original_start_ts = ck["start_ts"]
             self.duration = ck.get("duration", self.duration)
+            # Active-time accounting: bank the checkpointed active elapsed
+            # (v1 checkpoints: the 'elapsed' field, wall-clock while the
+            # segment ran continuously — downtime before this fix is
+            # bounded by the checkpoint cadence and excluded from here on).
+            self.accumulated = float(ck.get("accumulated_active", ck.get("elapsed", 0.0)))
             self.counters.update(ck.get("counters", {}))
+            self.node_restarts = {k: int(v) for k, v in (ck.get("node_restarts") or {}).items()}
+            self.did_partition = bool(ck.get("did_partition", False))
+            self.did_storage = bool(ck.get("did_storage", False))
+            self.did_rpc = bool(ck.get("did_rpc", False))
             self.last_digests = ck.get("last_digests", {})
-            self.log(f"RESUME from checkpoint start_ts={self.start_ts} phase={ck.get('phase')}")
+            # Reload findings so the final summary keeps full history.
+            if os.path.exists(self.findings_path):
+                with open(self.findings_path, encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if line:
+                            try:
+                                self.findings.append(json.loads(line))
+                            except json.JSONDecodeError:
+                                pass
+            self.log(f"RESUME original_start_ts={self.original_start_ts} "
+                     f"accumulated_active={self.accumulated:.0f}s phase={ck.get('phase')} "
+                     f"findings_reloaded={len(self.findings)}")
+        self.segment_start = time.time()
         self.genesis_hash_via_info()
         self.log(f"campaign start binary={self.binary} sha256={self.binary_sha256[:16]} "
                  f"commit={self.git_commit} duration={self.duration}s workdir={self.workdir}")
@@ -625,10 +712,16 @@ class Campaign:
         last_replay = 0.0
         last_checkpoint = 0.0
         last_convergence = time.time()
-        did_storage = did_rpc = did_partition = False
         crafted_idx = 0
+        stopped_by_file = False
         while True:
-            elapsed = time.time() - self.start_ts
+            # Graceful operator stop: `touch <workdir>/STOP` ends the run
+            # at the next tick with a checkpoint + partial summary.
+            if os.path.exists(os.path.join(self.workdir, "STOP")):
+                stopped_by_file = True
+                self.log("STOP file present — graceful stop requested")
+                break
+            elapsed = self.active_elapsed()
             if elapsed >= self.duration:
                 break
             frac = elapsed / max(1.0, float(self.duration))
@@ -650,20 +743,20 @@ class Campaign:
             if self.phase == "p2p" and now - last_replay >= 600:
                 last_replay = now
                 self.auth2_replay_attempt()
-            if self.phase == "p2p" and not did_partition:
-                did_partition = True
+            if self.phase == "p2p" and not self.did_partition:
+                self.did_partition = True
                 self.log("partition event: hard-kill B mid-campaign (heal by restart)")
                 self.stop_node("B", hard=True)
-            if self.phase == "p2p" and did_partition and "B" not in self.procs:
+            if self.phase == "p2p" and self.did_partition and "B" not in self.procs:
                 self.start_node("B")
                 self.counters["restarts"] += 1
                 time.sleep(3)
-            if self.phase == "storage" and not did_storage:
-                did_storage = True
+            if self.phase == "storage" and not self.did_storage:
+                self.did_storage = True
                 self.storage_events()
                 self.convergence_check("after-storage-events")
-            if self.phase == "rpc" and not did_rpc:
-                did_rpc = True
+            if self.phase == "rpc" and not self.did_rpc:
+                self.did_rpc = True
                 self.rpc_attacks()
             if now - last_convergence >= 600:
                 last_convergence = now
@@ -671,22 +764,34 @@ class Campaign:
             if now - last_checkpoint >= 60:
                 last_checkpoint = now
                 self.checkpoint()
-            # unexpected node death detection
+            # unexpected node death detection (bounded restarts: after 20
+            # restarts of the same node, record a finding and stop trying —
+            # an infinite restart loop would mask a real crash bug and burn
+            # disk with logs)
             for name, proc in list(self.procs.items()):
                 if proc.poll() is not None and self.phase != "p2p":
                     self.finding(f"node {name} exited unexpectedly",
                                  f"pid={proc.pid} rc={proc.returncode} phase={self.phase}")
-                    self.start_node(name)
-                    self.counters["restarts"] += 1
+                    self.node_restarts[name] = self.node_restarts.get(name, 0) + 1
+                    if self.node_restarts[name] <= 20:
+                        self.start_node(name)
+                        self.counters["restarts"] += 1
+                    else:
+                        self.log(f"node {name} restart cap reached; leaving down")
             time.sleep(5)
 
         self.phase = "final"
         self.stop_flag.set()
         self.convergence_check("campaign-end")
         self.checkpoint()
+        active = self.active_elapsed()
         summary = {
-            "start_ts": self.start_ts, "end_ts": time.time(),
-            "duration_seconds": time.time() - self.start_ts,
+            "original_start_ts": self.original_start_ts or self.start_ts,
+            "end_ts": time.time(),
+            "active_duration_seconds": active,
+            "wall_duration_seconds": time.time() - (self.original_start_ts or self.start_ts),
+            "stopped_by_file": stopped_by_file,
+            "complete": (not stopped_by_file) and active >= self.duration,
             "binary": self.binary, "binary_sha256": self.binary_sha256,
             "git_commit": self.git_commit,
             "counters": self.counters, "findings": self.findings,
@@ -697,6 +802,10 @@ class Campaign:
         self.log("campaign complete; summary written")
         for name in list(self.procs):
             self.stop_node(name)
+        try:
+            os.remove(os.path.join(self.workdir, "controller.pid"))
+        except OSError:
+            pass
         return summary
 
 
@@ -713,8 +822,8 @@ def main():
     resume = args.resume
     if resume and os.path.isdir(resume):
         resume = os.path.join(resume, "checkpoint.json")
-    campaign.run(resume_from=resume)
-    return 0
+    result = campaign.run(resume_from=resume)
+    return result if isinstance(result, int) else 0
 
 
 if __name__ == "__main__":
