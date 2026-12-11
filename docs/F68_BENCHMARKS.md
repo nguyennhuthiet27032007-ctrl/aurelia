@@ -1,0 +1,51 @@
+# F68_BENCHMARKS.md — Fair-condition benchmarks (measured on this host)
+
+Conditions: Windows host of the F66 campaign (CPU as-is, single-thread
+unless stated), Aurelia Release build `build/f68-test` + `aurelia_bench`
+(F68), OpenSSL 4.1.0 CLI, Python `cryptography` (counts Python overhead —
+labelled separately). **No network-wide comparisons to Bitcoin's live
+network are made**; comparisons are algorithm/implementation-level only,
+under identical host conditions where stated.
+
+## 1. Hashing (miner inner loop)
+
+| Primitive | Measured | Notes |
+|---|---|---|
+| SHA3-512 (Aurelia header hash, EVP, 216 B input) | **893.147 H/s** (1,12 µs/hash, single core) | `aurelia_bench`; expected time for mainnet genesis difficulty (2³² hashes) ≈ 80 phút/core |
+| SHA-256 (Bitcoin) | NOT MEASURED on this host with a Bitcoin miner | No SHA-256 PoW miner implemented here; literature ASIC figures are a different hardware class and are **not** used as a comparison |
+
+Efficiency: ≈13.700 H/s mỗi watt ở giả định 65 W/core (scenario input, không phải đo điện thật). ASIC SHA-256 hiện đại đạt thứ tự ~10⁶ H/J — khác thuật toán/khác thời đại phần cứng, chỉ nêu để thấy khoảng cách hạ tầng, không dùng để tuyên bố thắng/thua.
+
+## 2. Chữ ký — chi phí & dung lượng (cùng máy)
+
+| Thuật toán | Ký | Verify | Kích thước chữ ký | Khóa công khai |
+|---|---|---|---|---|
+| Ed25519 (libsodium, qua Aurelia) | 25,6 µs | 74,3 µs | 64 B | 32 B |
+| ECDSA P-256 (OpenSSL speed, C) | ~17,5 µs (57.256/s) | ~54 µs (18.433/s) | ~64 B compact / 72 B DER | 33–65 B |
+| ECDSA secp256k1 (Python cryptography, gồm overhead Python) | 274 µs | 239 µs | 72 B (DER mẫu) | 33 B compressed |
+| **ML-DSA-65 (Aurelia, mặc định mạng thật)** | **310 µs** | **99 µs** | **3.309 B** | **1.952 B** |
+| SLH-DSA-128s (OpenSSL EVP qua Aurelia) | 223.072 µs | 268 µs | 7.856 B | 32 B |
+
+Đọc đúng: ML-DSA-65 verify (≈99µs) chỉ chậm hơn ECDSA C-level ~1,8× — chấp nhận được cho validation; **điểm yếu thật là dung lượng**: một input ML-DSA mang theo ~3,4 KB (chữ ký + khóa công khai trong witness) so với ~0,1 KB ECDSA, tức là sức chứa giao dịch trên mỗi block (giới hạn 4 MiB) thấp hơn khoảng 30–40× ở cùng mẫu giao dịch. Đây là cái giá đã biết của hậu lượng tử ngắn hạn; SLH-DSA ký chậm hơn ~700× so với ML-DSA nên không thể là mặc định thực tế cho giao dịch thường (dù hợp làm phương án dự phòng khẩn cấp).
+
+## 3. Đồng bộ & lan truyền (LAN loopback, chain thử nghiệm)
+
+| Chỉ số | Đo thật | Điều kiện |
+|---|---|---|
+| Mine 20 block (regtest, local) | 0,53 s | `aurelia mine` trên storage cục bộ |
+| Sync 20 block từ node sống | 0,62 s | loopback, sau khi warm |
+| Block ở height ~600 với ML-DSA txs | sync-copy hoàn tất trong các chu kỳ convergence (giây) | campaign quan sát |
+| Tuyên truyền WAN | NOT TESTED | không có hạ tầng WAN trong đợt này; không suy diễn |
+
+## 4. Tăng trưởng lưu trữ (đo từ campaign thật)
+
+- Thư mục node sau ~700 block (coinbase-only, regtest): ~3,4 MB/node (LevelDB + accumulators + peer book) ⇒ ~5 KB/block ở mẫu thử nghiệm này. Block chứa giao dịch thật sẽ lớn hơn theo trọng lượng block (tối đa 4 MiB/block) — tốc độ tăng trưởng dài hạn là hàm của mức sử dụng block, không có một con số duy nhất.
+- UTXO set trong chiến dịch tăng tuyến tính theo số block (coinbase chưa tiêu) — đúng bản chất UTXO không prune ở tầng node đầy đủ; MMR/SMT tồn tại để chứng minh trạng thái mà không cần tải lại toàn bộ lịch sử (khi snapshot được tin cậy — xem F65-01).
+
+## 5. Độ trễ xác nhận (mô hình, không phải đo mạng thật)
+
+Xác nhận kỳ vọng cho k block = k × interval (bảng ở báo cáo chính §4). Trên mạng thật còn cộng thời gian lan truyền (đo LAN ở trên cho thấy không đáng kể so với interval; WAN chưa đo).
+
+## Giới hạn của các số trên
+
+Single-host, single-thread (trừ miner đa luồng cục bộ), build Release chưa tối ưu vi kiến trúc, chưa có GPU miner (GPU NOT TESTED — chưa tồn tại implementation), chưa có ASIC. Các so sánh "vượt Bitcoin" trong báo cáo F68 chính chỉ dùng các số cùng điều kiện này và ghi rõ hạng mục nào là định tính (đã triển khai) so với định lượng (đã đo).

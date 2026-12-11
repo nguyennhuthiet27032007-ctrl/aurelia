@@ -2270,6 +2270,136 @@ static void test_persist_prune_restart() {
     cleanup();
 }
 
+// F68: randomized differential testing fast-vs-manual validation.
+// Deterministic PRNG generates spend/mutation combinations on the same
+// parent state; ChainState fast path and manual validate_block must agree
+// on verdict for every case and on the resulting UTXO set when accepted.
+static void test_differential_randomized() {
+    struct Rng {
+        uint64_t s;
+        uint64_t next() {
+            s += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        }
+        uint64_t below(uint64_t n) { return n ? next() % n : 0; }
+        bool chance(uint64_t pct) { return below(100) < pct; }
+    };
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    Coin mature_coin;
+    OutPoint mature_prev;
+    Coin fresh_coin;
+    OutPoint fresh_prev;
+    for (uint32_t h = 1; h <= 105; ++h) {
+        Block b;
+        CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, h),
+                         0, 1000000, b, err));
+        CHECK(accept(chain, b));
+        if (h == 1) {
+            mature_coin = Coin{b.transactions[0].outputs[0].value, b.transactions[0].outputs[0].locking_script, h, true};
+            mature_prev = OutPoint{b.transactions[0].txid(), 0};
+        }
+        if (h == 105) {
+            fresh_coin = Coin{b.transactions[0].outputs[0].value, b.transactions[0].outputs[0].locking_script, h, true};
+            fresh_prev = OutPoint{b.transactions[0].txid(), 0};
+        }
+    }
+    const uint32_t H = chain.height();
+    auto mtp_for = [&](const ChainState& c, uint32_t parent_h) {
+        std::vector<uint64_t> ts;
+        for (uint32_t h = parent_h;; --h) {
+            ts.push_back(c.ancestor_at_height(h)->header.timestamp);
+            if (h == 0 || ts.size() >= params().mtp_blocks) break;
+        }
+        std::reverse(ts.begin(), ts.end());
+        return median_time_past(ts, params().mtp_blocks);
+    };
+    auto coins_equal = [](const CoinsView& x, const CoinsView& y) {
+        if (x.size() != y.size()) return false;
+        for (const auto& [op, coin] : x.coins()) {
+            const Coin* other = y.get(op);
+            if (!other || other->value != coin.value ||
+                other->locking_script != coin.locking_script || other->height != coin.height ||
+                other->coinbase != coin.coinbase) return false;
+        }
+        return true;
+    };
+    const Bytes scripts[3] = {alice->locking_script, bob->locking_script, carol->locking_script};
+    const KeyPair keys[3] = {alice->keypair, bob->keypair, carol->keypair};
+    Rng rng{0xF66001ULL};
+    int accepted = 0, rejected = 0;
+    for (int iter = 0; iter < 200; ++iter) {
+        const bool use_fresh = rng.chance(15);
+        const Coin& coin = use_fresh ? fresh_coin : mature_coin;
+        const OutPoint& prev = use_fresh ? fresh_prev : mature_prev;
+        const uint64_t amt = 1 + rng.below(coin.value + 1000);
+        Transaction tx = make_transfer(params(), coin, prev, scripts[rng.below(3)], amt, alice->keypair);
+        std::vector<Transaction> txs{tx};
+        if (rng.chance(25)) {  // chained spend of tx's first output
+            Coin c2{amt, tx.outputs[0].locking_script, H + 1, false};
+            // signer must own the output script: find matching key by trying
+            // make_transfer per candidate is wasteful; instead only chain
+            // when recipient was bob (key known above is ambiguous), so
+            // rebuild tx1 deterministically to bob for chained cases:
+            tx = make_transfer(params(), coin, prev, bob->locking_script, amt, alice->keypair);
+            txs[0] = tx;
+            Transaction tx2 = make_transfer(params(), c2, OutPoint{tx.txid(), 0},
+                                            alice->locking_script, amt > 1 ? amt - 1 : 1, bob->keypair);
+            txs.push_back(tx2);
+        }
+        // Random mutations (each preserves serializability).
+        switch (rng.below(8)) {
+            case 0: break; // clean
+            case 1: txs[0].inputs[0].signature[3] ^= 0xFF; break;
+            case 2: txs[0].inputs.push_back(txs[0].inputs[0]); break;
+            case 3: txs[0].chain_id = 999; CHECK(sign_transaction_input(params(), txs[0], 0, coin, alice->keypair)); break;
+            case 4: txs[0].outputs[0].value += 1; CHECK(sign_transaction_input(params(), txs[0], 0, coin, alice->keypair)); break;
+            case 5: {
+                TxOutput extra; extra.value = 0; extra.locking_script = bob->locking_script;
+                txs[0].outputs.push_back(extra);
+                CHECK(sign_transaction_input(params(), txs[0], 0, coin, alice->keypair));
+                break;
+            }
+            case 6: txs[0].version = 2; break;
+            case 7: txs[0].lock_time = 7; break;
+            default: break;
+        }
+        Block blk = create_block(params(), chain, alice->locking_script, txs, timestamp_for(chain, H + 1));
+        if (rng.chance(5)) blk.header.merkle_root[0] ^= 0xFF;
+        if (rng.chance(5)) blk.header.timestamp = 1000000000ULL;
+        ChainState copy = chain;
+        std::string e1;
+        const bool v1 = copy.accept_block(blk, kNow, e1);
+        CoinsView post;
+        std::string e2;
+        const bool v2 = validate_block(params(), blk, chain.utxo(), H + 1, mtp_for(chain, H),
+                                       kNow, e2, &post);
+        if (v1 != v2) {
+            std::cerr << "differential mismatch iter=" << iter << " fast=" << v1
+                      << " manual=" << v2 << " e1=" << e1 << " e2=" << e2 << "\n";
+        }
+        CHECK(v1 == v2);
+        if (v1 && v2) {
+            ++accepted;
+            CHECK(coins_equal(copy.utxo(), post));
+        } else {
+            ++rejected;
+        }
+    }
+    std::cerr << "differential randomized: accepted=" << accepted << " rejected=" << rejected << "\n";
+    CHECK(accepted > 20);   // generator must produce a meaningful valid share
+    CHECK(rejected > 50);   // and a meaningful invalid share
+    (void)scripts; (void)keys;
+}
+
 // F67-01: snapshot manifest is verified at startup seeding time. A
 // checksum-valid but field-tampered manifest (or an unparseable one) must
 // refuse startup; removing the sidecar restores the pre-F67 behavior of
@@ -3513,6 +3643,7 @@ int main() {
     test_reorg();
     test_expected_target_enforcement();
     test_fastpath_equivalence();
+    test_differential_randomized();
     test_selfish_mining_model();
     test_persist_prune_restart();
     test_historical_compat_boundaries();

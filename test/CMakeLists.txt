@@ -11,3 +11,7 @@ endif()
 # blocks into a live serve node. Built only with tests on.
 add_executable(aurelia_adversarial_peer adversarial_peer.cpp)
 target_link_libraries(aurelia_adversarial_peer PRIVATE aurelia_core)
+
+# F68 benchmark tool (measurement only, not a test).
+add_executable(aurelia_bench bench_mining.cpp)
+target_link_libraries(aurelia_bench PRIVATE aurelia_core)

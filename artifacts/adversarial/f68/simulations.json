@@ -1,0 +1,293 @@
+{
+  "block_interval": [
+    {
+      "interval_s": 300,
+      "emission_duration_years": 500.0,
+      "retarget_span_days": 7.0,
+      "confirm_1block_min": 5.0,
+      "confirm_6blocks_min": 30.0,
+      "fork_prob_prop0.5s_pct": 0.167,
+      "fork_prob_prop2s_pct": 0.664,
+      "fork_prob_prop10s_pct": 3.278,
+      "blocks_per_day": 288,
+      "bandwidth_100KB_blocks_MB_day": 29.5
+    },
+    {
+      "interval_s": 480,
+      "emission_duration_years": 800.0,
+      "retarget_span_days": 11.2,
+      "confirm_1block_min": 8.0,
+      "confirm_6blocks_min": 48.0,
+      "fork_prob_prop0.5s_pct": 0.104,
+      "fork_prob_prop2s_pct": 0.416,
+      "fork_prob_prop10s_pct": 2.062,
+      "blocks_per_day": 180,
+      "bandwidth_100KB_blocks_MB_day": 18.4
+    },
+    {
+      "interval_s": 600,
+      "emission_duration_years": 1000.0,
+      "retarget_span_days": 14.0,
+      "confirm_1block_min": 10.0,
+      "confirm_6blocks_min": 60.0,
+      "fork_prob_prop0.5s_pct": 0.083,
+      "fork_prob_prop2s_pct": 0.333,
+      "fork_prob_prop10s_pct": 1.653,
+      "blocks_per_day": 144,
+      "bandwidth_100KB_blocks_MB_day": 14.7
+    },
+    {
+      "interval_s": 720,
+      "emission_duration_years": 1200.0,
+      "retarget_span_days": 16.8,
+      "confirm_1block_min": 12.0,
+      "confirm_6blocks_min": 72.0,
+      "fork_prob_prop0.5s_pct": 0.069,
+      "fork_prob_prop2s_pct": 0.277,
+      "fork_prob_prop10s_pct": 1.379,
+      "blocks_per_day": 120,
+      "bandwidth_100KB_blocks_MB_day": 12.3
+    },
+    {
+      "interval_s": 900,
+      "emission_duration_years": 1500.0,
+      "retarget_span_days": 21.0,
+      "confirm_1block_min": 15.0,
+      "confirm_6blocks_min": 90.0,
+      "fork_prob_prop0.5s_pct": 0.056,
+      "fork_prob_prop2s_pct": 0.222,
+      "fork_prob_prop10s_pct": 1.105,
+      "blocks_per_day": 96,
+      "bandwidth_100KB_blocks_MB_day": 9.8
+    },
+    {
+      "interval_s": 1200,
+      "emission_duration_years": 2000.0,
+      "retarget_span_days": 28.0,
+      "confirm_1block_min": 20.0,
+      "confirm_6blocks_min": 120.0,
+      "fork_prob_prop0.5s_pct": 0.042,
+      "fork_prob_prop2s_pct": 0.167,
+      "fork_prob_prop10s_pct": 0.83,
+      "blocks_per_day": 72,
+      "bandwidth_100KB_blocks_MB_day": 7.4
+    }
+  ],
+  "difficulty": {
+    "hashrate_-50%_from_day30": {
+      "aur-diff-1": {
+        "blocks_simulated": 15397,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": 1826,
+        "shock_start_block": 4320
+      },
+      "asert": {
+        "blocks_simulated": 17185,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": 290,
+        "shock_start_block": 4320
+      },
+      "lwma": {
+        "blocks_simulated": 17278,
+        "peak_interval_ratio": 2.0,
+        "recovery_blocks_after_shock": null,
+        "shock_start_block": 4320
+      }
+    },
+    "hashrate_+300%_from_day30": {
+      "aur-diff-1": {
+        "blocks_simulated": 19181,
+        "peak_interval_ratio": 1.0,
+        "recovery_blocks_after_shock": 3811,
+        "shock_start_block": 4320
+      },
+      "asert": {
+        "blocks_simulated": 17472,
+        "peak_interval_ratio": 1.0,
+        "recovery_blocks_after_shock": 509,
+        "shock_start_block": 4320
+      },
+      "lwma": {
+        "blocks_simulated": 17278,
+        "peak_interval_ratio": 2.34,
+        "recovery_blocks_after_shock": 119,
+        "shock_start_block": 4320
+      }
+    },
+    "oscillation_+-50%_every_1000_blocks": {
+      "aur-diff-1": {
+        "blocks_simulated": 11965,
+        "peak_interval_ratio": 2.01,
+        "recovery_blocks_after_shock": 18,
+        "shock_start_block": 1500
+      },
+      "asert": {
+        "blocks_simulated": 11905,
+        "peak_interval_ratio": 3.0,
+        "recovery_blocks_after_shock": 329,
+        "shock_start_block": 1057
+      },
+      "lwma": {
+        "blocks_simulated": 11927,
+        "peak_interval_ratio": 9.12,
+        "recovery_blocks_after_shock": 11,
+        "shock_start_block": 1003
+      }
+    },
+    "timestamp_manipulation_bound": {
+      "aur-diff-1": "observed clamped to [span/4, 4*span] => <=4x target shift per 2016-block boundary; MTP+future rules bound forged timestamps",
+      "asert": "per-block exponential toward anchor schedule; forged timestamps shift target gradually within MTP/future bounds",
+      "lwma": "solvetime clamped [T/6, 6T] per block in window average; gradual drift possible, bounded by MTP"
+    }
+  },
+  "economics": {
+    "assumptions": {
+      "measured_h_per_core": 893147,
+      "watts_per_core": 65.0,
+      "note": "CPU-only measured rate; GPU NOT TESTED (no GPU miner exists); electricity/price are scenario inputs, not forecasts"
+    },
+    "scenarios": [
+      {
+        "price_usd_per_aur": 0.01,
+        "electricity_usd_per_kwh": 0.03,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 52.25,
+        "equilibrium_cores": 58,
+        "attack_cost_1h_usd_at_equilibrium": 0,
+        "annual_security_budget_usd": 1000
+      },
+      {
+        "price_usd_per_aur": 0.01,
+        "electricity_usd_per_kwh": 0.08,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 19.59,
+        "equilibrium_cores": 22,
+        "attack_cost_1h_usd_at_equilibrium": 0,
+        "annual_security_budget_usd": 1000
+      },
+      {
+        "price_usd_per_aur": 0.01,
+        "electricity_usd_per_kwh": 0.2,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 7.84,
+        "equilibrium_cores": 9,
+        "attack_cost_1h_usd_at_equilibrium": 0,
+        "annual_security_budget_usd": 1000
+      },
+      {
+        "price_usd_per_aur": 0.1,
+        "electricity_usd_per_kwh": 0.03,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 522.49,
+        "equilibrium_cores": 585,
+        "attack_cost_1h_usd_at_equilibrium": 1,
+        "annual_security_budget_usd": 10000
+      },
+      {
+        "price_usd_per_aur": 0.1,
+        "electricity_usd_per_kwh": 0.08,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 195.93,
+        "equilibrium_cores": 219,
+        "attack_cost_1h_usd_at_equilibrium": 1,
+        "annual_security_budget_usd": 10000
+      },
+      {
+        "price_usd_per_aur": 0.1,
+        "electricity_usd_per_kwh": 0.2,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 78.37,
+        "equilibrium_cores": 88,
+        "attack_cost_1h_usd_at_equilibrium": 1,
+        "annual_security_budget_usd": 10000
+      },
+      {
+        "price_usd_per_aur": 1.0,
+        "electricity_usd_per_kwh": 0.03,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 5224.91,
+        "equilibrium_cores": 5850,
+        "attack_cost_1h_usd_at_equilibrium": 11,
+        "annual_security_budget_usd": 99998
+      },
+      {
+        "price_usd_per_aur": 1.0,
+        "electricity_usd_per_kwh": 0.08,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 1959.34,
+        "equilibrium_cores": 2194,
+        "attack_cost_1h_usd_at_equilibrium": 11,
+        "annual_security_budget_usd": 99998
+      },
+      {
+        "price_usd_per_aur": 1.0,
+        "electricity_usd_per_kwh": 0.2,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 783.74,
+        "equilibrium_cores": 877,
+        "attack_cost_1h_usd_at_equilibrium": 11,
+        "annual_security_budget_usd": 99998
+      },
+      {
+        "price_usd_per_aur": 10.0,
+        "electricity_usd_per_kwh": 0.03,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 52249.08,
+        "equilibrium_cores": 58500,
+        "attack_cost_1h_usd_at_equilibrium": 114,
+        "annual_security_budget_usd": 999981
+      },
+      {
+        "price_usd_per_aur": 10.0,
+        "electricity_usd_per_kwh": 0.08,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 19593.4,
+        "equilibrium_cores": 21937,
+        "attack_cost_1h_usd_at_equilibrium": 114,
+        "annual_security_budget_usd": 999981
+      },
+      {
+        "price_usd_per_aur": 10.0,
+        "electricity_usd_per_kwh": 0.2,
+        "subsidy_aur_per_block_yr1": 1.9012,
+        "equilibrium_hashrate_MHs": 7837.36,
+        "equilibrium_cores": 8775,
+        "attack_cost_1h_usd_at_equilibrium": 114,
+        "annual_security_budget_usd": 999981
+      }
+    ],
+    "emission_phases_sampled": [
+      {
+        "year": 1,
+        "height_approx": 52596,
+        "subsidy_aur_per_block": 1.899384,
+        "cumulative_issued_pct": 0.1999
+      },
+      {
+        "year": 5,
+        "height_approx": 262980,
+        "subsidy_aur_per_block": 1.891779,
+        "cumulative_issued_pct": null
+      },
+      {
+        "year": 10,
+        "height_approx": 525960,
+        "subsidy_aur_per_block": 1.882272,
+        "cumulative_issued_pct": null
+      },
+      {
+        "year": 25,
+        "height_approx": 1314900,
+        "subsidy_aur_per_block": 1.853753,
+        "cumulative_issued_pct": null
+      },
+      {
+        "year": 50,
+        "height_approx": 2629800,
+        "subsidy_aur_per_block": 1.806221,
+        "cumulative_issued_pct": null
+      }
+    ],
+    "energy_per_genesis_block_kwh_mainnet": 0.0868
+  }
+}
