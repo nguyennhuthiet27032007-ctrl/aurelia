@@ -12,6 +12,7 @@
 
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <mutex>
 #include <thread>
 
 #include <cstring>
@@ -696,6 +697,11 @@ static std::string resolve_trust_path(const std::string& identity_path) {
 
 bool node_identity_load_or_create(const std::string& path, Bytes& public_key_out,
                                   Bytes& secret_key_out, std::string& err) {
+    // Serialize first-time creation: two handshake threads racing to create
+    // the identity file would otherwise generate different keys, with each
+    // thread signing under a different identity than the one persisted.
+    static std::mutex identity_mutex;
+    std::lock_guard<std::mutex> identity_lock(identity_mutex);
     std::ifstream in(path);
     if (in) {
         std::string line, pub_hex, sec_hex;
@@ -754,6 +760,10 @@ bool node_identity_load_or_create(const std::string& path, Bytes& public_key_out
 
 bool peer_trust_check(const std::string& trust_file, const Bytes& public_key, int mode,
                       std::string& err) {
+    // Serialize trust-file read/append across handshake threads: concurrent
+    // appends could interleave lines and silently corrupt pins.
+    static std::mutex trust_mutex;
+    std::lock_guard<std::mutex> trust_lock(trust_mutex);
     if (public_key.empty()) {
         err = "peer trust check: empty public key";
         return false;

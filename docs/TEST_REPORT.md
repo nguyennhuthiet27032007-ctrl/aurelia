@@ -679,3 +679,29 @@ tạo khóa Ed25519-legacy ngay cả trên mạng cấm legacy (testnet/mainnet
 params) khiến coin không chi tiêu được — nay thuật toán mặc định theo
 `params.allow_legacy_signatures` (cả `wallet new/newenc` lẫn miner nội bộ
 của `push`).
+
+
+### F61: rà soát bảo mật để chuẩn bị audit + Release Candidate
+
+**Sửa trong đợt rà soát này (đều có test đi kèm):**
+- Wallet load kiểm tra **đúng cỡ khóa công khai theo thuật toán** (trước đây
+  file ví bị cắt ngắn khóa công khai vẫn load được và chỉ fail lặng ở bước
+  ký); test cắt ngắn pubkey ML-DSA trong file bị từ chối tại load.
+- `peer_trust_check` và `node_identity_load_or_create` thêm mutex: trước đó
+  nhiều luồng handshake có thể ghi trust file xen kẽ (hỏng dòng pin) hoặc
+  cùng tạo identity khác nhau trên một node (mỗi thread ký bằng một khóa
+  khác khóa được persist).
+- RPC `/height/` siết digits-only như explorer (đã làm ở F56, giữ nguyên).
+
+**Đã rà và không phát hiện lỗi mới:** ML-DSA/SLH-DSA wrapper kiểm tra cỡ
+khóa/chữ ký chính xác trước khi gọi thư viện; token RPC so sánh hằng số
+thời gian sau kiểm tra độ dài; deny-list/trust-file phân tách rõ; các
+đường parse mạng đều có trần kích thước (đã fuzz ở F57).
+
+**Release Candidate (unsigned — chưa có khóa GPG của chủ sở hữu):**
+Windows `aurelia.exe` SHA256 `9ca1df9d…` (kèm `libsodium.dll`), Linux
+`aurelia` (artifact CI) SHA256 `727c9bea…` — chi tiết + dependency manifest
++ cách build lại ở `docs/RELEASE_CANDIDATE_F61.md`. Thêm
+`scripts/make_release_linux.sh`, `ops/seed-node.env.example`,
+`ops/monitoring.md`. Unit sau F61: **3508 checks PASS**. Linux CI đợt này:
+xem run mới nhất của commit F61.

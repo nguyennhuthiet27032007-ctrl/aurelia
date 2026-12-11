@@ -347,3 +347,10 @@
 - T-101 Operator guide + linux release script (F60): **DONE (tài liệu)** —
   docs/TESTNET_OPERATOR_GUIDE.md, scripts/make_release_linux.sh (bash -n OK);
   mở Public Testnet vẫn chờ phê duyệt tham số (T-75).
+
+- T-102 Rà soát bảo mật tiền-audit (F61): **DONE (tự rà soát, không phải
+  independent audit)** — sửa wallet pubkey-size validation + mutex cho
+  trust/identity file đa luồng; các đường còn lại giữ nguyên.
+- T-103 Release Candidate (F61): **DONE (unsigned)** — Windows `9ca1df9d…`,
+  Linux `727c9bea…` (CI artifact), docs/RELEASE_CANDIDATE_F61.md +
+  ops/seed-node.env.example + ops/monitoring.md. Ký GPG chờ khóa của owner.

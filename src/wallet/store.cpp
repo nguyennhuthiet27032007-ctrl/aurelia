@@ -5,6 +5,7 @@
 #include <sstream>
 #include <sodium.h>
 
+#include "crypto/signature.h"
 #include "util/bytes.h"
 
 namespace aurelia {
@@ -86,6 +87,14 @@ static bool parse_wallet_stream(std::istream& in, WalletKey& key, std::string& e
     }
     if (!signature_algorithm_known(loaded.algorithm)) {
         err = "wallet algorithm unknown";
+        return false;
+    }
+    // Exact public-key size for the algorithm (F61 audit): prevents loading
+    // wallets whose truncated/extended keys would fail later at signing
+    // time or, worse, derive a locking script nobody can spend from.
+    if (loaded.algorithm == SignatureAlgorithm::kNone ||
+        loaded.keypair.public_key.size() != signature_public_key_size(loaded.algorithm)) {
+        err = "wallet public key size mismatch for algorithm";
         return false;
     }
     Bytes expected_locking = locking_script_for_key(loaded);

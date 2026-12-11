@@ -712,6 +712,27 @@ static void test_wallet_store() {
     CHECK(loaded.keypair.public_key == key->keypair.public_key);
     CHECK(loaded.keypair.secret_key == key->keypair.secret_key);
     std::remove(path);
+    // F61: a wallet file with a truncated public key is rejected at load
+    // (exact-size validation per algorithm), not deferred to signing time.
+    {
+        auto k2 = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+        CHECK(k2.has_value());
+        CHECK(save_wallet(*k2, path, err));
+        std::ifstream in(path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        const size_t pub_pos = text.find("pub=");
+        CHECK(pub_pos != std::string::npos);
+        const size_t line_end = text.find('\n', pub_pos);
+        CHECK(line_end != std::string::npos);
+        text.erase(line_end - 20, 20); // truncate pubkey hex by 10 bytes
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+        out.close();
+        WalletKey bad;
+        CHECK(!load_wallet(path, bad, err));
+        std::remove(path);
+    }
 }
 
 static void test_wallet_encrypted() {

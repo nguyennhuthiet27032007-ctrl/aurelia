@@ -47,3 +47,5 @@ aurelia_chain*.txt
 aurelia-tx-signed.txt
 aurelia-mnemonic.txt
 *_mnemonic.txt
+dist/
+dist-linux/
