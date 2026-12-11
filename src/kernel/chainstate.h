@@ -66,6 +66,12 @@ private:
     static void disconnect_entry(const Entry& entry, CoinsView& view);
     std::vector<uint64_t> timestamps_to(const Hash512& block_hash) const;
     uint64_t median_time_past_for(const Hash512& parent_hash) const;
+    // Consensus difficulty enforcement (F64-01): the only target a block at
+    // `height` on this parent's branch may carry. Mirrors the miner's
+    // next_target_for_height along the block's own branch; falls back to
+    // the parent target when the retarget anchor is not indexed (pruned /
+    // snapshot-seeded chain), exactly like the miner's fallback.
+    Target expected_target_for(const Entry& parent, uint32_t height) const;
 
     ConsensusParams params_;
     std::map<Hash512, Entry> index_;

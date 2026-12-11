@@ -1,34 +1,56 @@
 # Security Policy
 
 Aurelia is pre-release software. Do not send real funds or rely on balances.
+**No independent security audit has been completed** — internal review
+registers (`docs/SECURITY_REVIEW.md`, `docs/SECURITY_AUDIT_F64.md`) are not
+a substitute.
 
-## Reporting
+## Reporting a vulnerability
 
-Report suspected vulnerabilities privately to the repository maintainers first.
-Include:
+Report suspected vulnerabilities **privately** to the maintainers. Do not
+open public issues or pull requests describing unpatched vulnerabilities.
 
-- affected component and commit/hash;
-- reproduction steps or payload;
-- impact assessment (consensus, crypto, wallet, network, storage);
-- whether the issue is exploitable by a remote peer, miner, or local user.
+Preferred channel: GitHub private vulnerability reporting on this
+repository (Security tab → "Report a vulnerability") when enabled;
+otherwise contact the maintainers privately via the repository owner.
 
-Do not open public issues for unpatched critical vulnerabilities.
+Please include (template: `audit/FINDING_TEMPLATE.md`):
+
+- affected component and exact commit;
+- reproduction steps or payload bytes;
+- impact assessment (consensus, crypto, wallet, network, storage, RPC, build);
+- exploiter position: remote peer, miner, RPC client, or local user;
+- your suggested severity (Critical/High/Medium/Low/Informational —
+  definitions in `docs/VULNERABILITY_MANAGEMENT_F64.md` §2).
+
+Handling follows `docs/VULNERABILITY_MANAGEMENT_F64.md`: private intake →
+triage/classification → confirmation → patched release with regression
+test → verification → coordinated disclosure.
 
 ## Scope
 
-In scope: consensus validation, serialization, UTXO handling, signature verification,
-mining/chainwork, wallet key handling, P2P/RPC when implemented, build/release process.
+**In scope:** consensus validation, serialization, UTXO/chainstate,
+signature verification (incl. ML-DSA-65/SLH-DSA wrappers), mining/chainwork
+and difficulty enforcement, wallet key handling and store formats, AUTH2/P2P,
+RPC server (TLS/token/rate limits), storage/crash consistency, genesis
+parameter tooling, and the build/release process.
 
-Out of scope: social engineering, physical access, attacks requiring compromised
-end-user devices, and issues already documented as known limitations in `README.md`.
+**Out of scope:** social engineering, physical access, attacks requiring a
+already-compromised operator machine, and issues already documented as
+known limitations (`docs/SECURITY_AUDIT_F64.md` F64-07/F64-08,
+`docs/SECURITY_REVIEW.md` §3) unless you have new evidence they are worse
+than documented.
 
-## Current known limitations
+## Current accurate posture (updated F64)
 
-- No independent audit has been completed.
-- ML-DSA/SLH-DSA backends are not integrated; mainnet params reject legacy signatures.
-- Regtest permits Ed25519-legacy signatures for development only.
-- Chainstate keeps per-index UTXO views in memory; production storage is pending.
-- P2P is a single-peer MVP without authentication, rate limits, or header sync.
-- RPC is observer-only HTTP without authentication/TLS; do not expose it publicly.
-- `wallet/store` plaintext mode is regtest-only; encrypted mode exists but
-  passwords are passed as CLI args for MVP (not secure entry).
+- P2P: AUTH2 (ML-DSA-65) handshake is mandatory since protocol v2;
+  TOFU/strict pinning; TLS transport is optional defense-in-depth.
+- RPC: observer-only HTTP **with TLS required by default**, optional bearer
+  token (constant-time), per-class rate limits and IP bans. Do not expose
+  without TLS/token and a reverse proxy.
+- Wallet: encrypted store (`newenc`, Argon2id) exists; password entry via
+  hidden prompt/`-`, never argv in scripts. Plaintext mode is regtest-only.
+- Signatures: ML-DSA-65 primary; Ed25519-legacy accepted only where network
+  params allow it (regtest). Mainnet/testnet params reject legacy.
+- Releases are currently **unsigned** (no official GPG key provisioned yet);
+  verify downloads with SHA256SUMS (`scripts/verify_release.sh`).

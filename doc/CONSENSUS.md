@@ -35,17 +35,24 @@ A block is valid only if all of the following hold:
 1. `header.version == 1`.
 2. `header.tx_count == transactions.size()` and `1 <= transactions.size() <= 100000`.
 3. `header.target != 0` and `target <= pow_limit`.
-4. `SHA3-512(domain || header) <= target` where the hash is interpreted as a
+4. `header.target` equals the branch-expected target (F64-01): the parent
+   target, except at retarget heights (`h % 2016 == 0`) where it must equal
+   the AUR-DIFF-1 recomputation from the anchor block. Enforced in
+   `ChainState::accept_block` (`expected_target_for`); when the anchor is
+   not indexed (pruned/snapshot-seeded chain) the parent target is expected,
+   mirroring the miner's fallback. This makes difficulty a consensus rule,
+   not miner policy.
+5. `SHA3-512(domain || header) <= target` where the hash is interpreted as a
    512-bit unsigned integer.
-5. `header.timestamp > median_time_past(parent)` and
+6. `header.timestamp > median_time_past(parent)` and
    `header.timestamp <= now + 7200`.
-6. `header.merkle_root == merkle_root(txids)`.
-7. Exactly one coinbase transaction exists and it is first.
-8. Every non-coinbase transaction has valid inputs, no duplicate inputs, no
+7. `header.merkle_root == merkle_root(txids)`.
+8. Exactly one coinbase transaction exists and it is first.
+9. Every non-coinbase transaction has valid inputs, no duplicate inputs, no
    double spend inside the block, no immature coinbase spend, `SIGHASH_ALL`,
    p2sig-parseable output scripts, and valid signatures under the locking-script rules.
-9. Coinbase outputs are `<= subsidy(height) + fees(block)`.
-10. The resulting UTXO set is consistent and total issued value never exceeds
+10. Coinbase outputs are `<= subsidy(height) + fees(block)`.
+11. The resulting UTXO set is consistent and total issued value never exceeds
     the emission schedule.
 
 ## Difficulty

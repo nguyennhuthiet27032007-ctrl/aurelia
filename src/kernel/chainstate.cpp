@@ -115,6 +115,31 @@ bool ChainState::forget_block(const Hash512& hash) {
     return index_.erase(hash) > 0;
 }
 
+Target ChainState::expected_target_for(const Entry& parent, uint32_t height) const {
+    const uint32_t interval = params_.difficulty_interval_blocks;
+    if (interval == 0 || height < interval || height % interval != 0) {
+        return parent.block.header.target;
+    }
+    // Anchor is `interval` blocks below this height; parent sits at
+    // height-1, so walk (interval-1) parent links from the parent entry.
+    const Entry* cur = &parent;
+    const uint32_t steps = interval - 1;
+    for (uint32_t i = 0; i < steps; ++i) {
+        auto it = index_.find(cur->parent);
+        if (it == index_.end()) {
+            // Anchor not indexed (pruned / snapshot-seeded chain): cannot
+            // recompute the retarget; mirror the miner's fallback.
+            return parent.block.header.target;
+        }
+        cur = &it->second;
+    }
+    if (cur->height != height - interval) {
+        return parent.block.header.target;
+    }
+    return retarget_target(params_, cur->block.header.target, cur->block.header.timestamp,
+                           parent.block.header.timestamp);
+}
+
 uint64_t ChainState::median_time_past_for(const Hash512& parent_hash) const {
     // median_time_past only consumes the last mtp_blocks timestamps, so walk
     // at most that many ancestors instead of the whole chain (which made
@@ -201,6 +226,15 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
         return false;
     }
     uint32_t height = parent_it->second.height + 1;
+    // Difficulty is a consensus rule, not miner policy (F64-01): the block
+    // must carry exactly the target the retarget schedule prescribes for
+    // its branch. Without this check any miner could ignore retargeting
+    // forever and mine at pow_limit. Enforced before both the fast path
+    // and the reorganization path below.
+    if (!(block.header.target == expected_target_for(parent_it->second, height))) {
+        err = "block target does not match expected difficulty target";
+        return false;
+    }
     uint64_t mtp = median_time_past_for(block.header.previous_hash);
     // now == 0 means "use the local clock". Callers must not pass a synthetic
     // time derived from the block itself: that would disable the

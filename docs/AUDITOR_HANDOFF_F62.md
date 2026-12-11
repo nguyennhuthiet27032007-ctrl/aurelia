@@ -133,6 +133,17 @@ token constant-time, rate-limit theo lớp endpoint, trần 64 handler đồng t
   (F56), 48620450521/48620550497 (F57), 48676440085 (F58–F60), 48679105196 (F61).
 - Soak: 600s (F57, epilogue hội tụ PASS), 900s (F58–F60, 4 storage cùng
   height 459/tip/digest sau epilogue tự động).
+- **F65 consensus-upgrade review (2026-12-11):** compatibility of F64-01
+  proven for reference-miner history across retarget boundaries (unit
+  fixtures + live two-binary cross-version smoke, digests equal both
+  directions); **snapshot-anchor divergence found (F65-01)**: a
+  snapshot-seeded node whose retarget anchor is below the snapshot falls
+  back to the parent target and permanently disagrees with a full node at
+  the boundary — owner decision pending (retain headers / fail closed /
+  resync rule). Full analysis: `docs/CONSENSUS_UPGRADE_REVIEW_F65.md`.
+  F64-01 is a consensus tightening, not a plain bug fix; recommended
+  merge before any testnet genesis freeze. Auditor priority: re-derive
+  the §4 equivalence/divergence boundary independently.
 - Reproducibility: Windows rebuild độc lập tại F62 cho SHA256 trùng khớp
   `9ca1df9d…` (xem `docs/RELEASE_CANDIDATE_F62.md`).
 - **F63 pre-merge review (2026-12-11):** rà soát đối kháng toàn bộ diff
