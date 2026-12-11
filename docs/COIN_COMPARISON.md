@@ -206,3 +206,15 @@ green; live smoke PASS (parallel path exercised).
   Measured (50 ms RTT proxy, 190-block tx chain): 14,98 s sequential
   → 5,26 s single-conn pipeline → **2,32 s parallel×4** (×8 no gain).
   Bitcoin Core parity on parallelism; cross-peer spreading remaining.
+
+## F78 update (cross-peer parallel download, branch f78-cross-peer)
+
+Full report: `docs/F78_CROSS_PEER_REPORT.md`. Suite 12.025 checks
+green; live smoke PASS (book-endpoint workers exercised).
+
+- **Sync download spreads across peers:** extra workers connect to
+  book/env endpoints (not just the primary), retire at their own tip,
+  and every block stays hash-pinned to the primary's validated
+  headers (fallback path now hash-checked too). Measured with a
+  slowed primary + fast secondary: 2,34 s → **1,71 s** (190-block
+  tx chain, identical tip). Bitcoin Core parity on this axis.

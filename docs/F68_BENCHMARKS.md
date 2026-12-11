@@ -152,3 +152,8 @@ F66 campaign — lower bounds):
 - Sync (proxy, 190-block tx chain): parallel=0 5,26 s; parallel=4
   (default) **2,32 s**; parallel=8 2,71 s. Same tip all runs.
   Suite: 12.025 checks, 0 failures.
+
+## F78 addendum (branch f78-cross-peer)
+
+- Sync (proxy on primary only, 190-block tx chain): all-slow workers
+  2,34 s; extras to fast secondary 1,71 s. Suite: 12.025 checks.
