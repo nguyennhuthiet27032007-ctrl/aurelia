@@ -28,6 +28,7 @@ public:
         uint64_t min_fee_per_kb = 0;
         uint64_t median_fee_per_kb = 0;
         uint64_t max_fee_per_kb = 0;
+        uint64_t base_fee_per_kb = 0; // F72 dynamic base fee (policy)
     };
     FeeStats fee_stats(const CoinsView& view) const;
     // F68 fee estimation: fee-per-KB rate at which `target_blocks` worth
@@ -46,6 +47,14 @@ public:
     static constexpr uint64_t kMinFeePerKbUnderLoad = 10000;
     bool fee_admissible(const Transaction& tx, const CoinsView& view,
                         size_t total_bytes, std::string& err) const;
+    // F72 dynamic base fee (mempool policy only, NOT consensus): an
+    // EIP-1559-style per-weight-KB floor that rises (max +12.5%) when
+    // connected blocks exceed half the weight ceiling and decays
+    // (max -12.5%) below it. Admission rejects txs priced under the
+    // current base fee; the estimator never reports below it. Fees
+    // themselves still accrue entirely to the miner (nothing burned).
+    void on_block_connected(size_t weight_used, size_t weight_max);
+    uint64_t base_fee_per_kb() const { return base_fee_per_kb_; }
     // F68 RBF-lite: if every conflicting input belongs to one mempool
     // transaction, return its txid (single-conflict replacement case).
     // Nullopt when there is no conflict or conflicts span multiple txs.
@@ -70,6 +79,12 @@ public:
     std::vector<Transaction> transactions() const;
     // Txids only (no transaction copies) for inventory announcements.
     std::vector<Hash256> txids() const;
+    // F72: ancestor-feerate package selection (Bitcoin Core BlockAssembler
+    // analogue): repeatedly mines the highest fee-per-weight package
+    // (tx + its unselected mempool ancestors), so a low-fee parent with
+    // a high-fee child (CPFP) is picked as one package. Scoring walks at
+    // most 128 ancestors per tx (append uses the full closure), bounding
+    // adversarial deep-chain cost. Returned order is parent-before-child.
     std::vector<Transaction> select_for_block(const CoinsView& view, size_t max_count) const;
     void clear();
     size_t size() const { return txs_.size(); }
@@ -85,6 +100,7 @@ private:
     std::map<Hash256, Transaction> tx_orphans_;
     std::map<Hash256, std::chrono::steady_clock::time_point> orphan_added_at_;
     size_t orphan_bytes_ = 0;
+    uint64_t base_fee_per_kb_ = 0; // F72; seeded from kMinFeePerKbUnderLoad on first full block
 };
 
 } // namespace aurelia

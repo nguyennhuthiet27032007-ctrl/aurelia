@@ -285,6 +285,14 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
     for (const auto& tx : block.transactions) {
         if (!tx.is_coinbase()) mempool_.remove(tx.txid());
     }
+    // F72: dynamic base fee follows the tip's block weight utilization.
+    auto note_connected = [&](const Block& b) {
+        if (chain_.tip_hash() != b.header.hash()) return;
+        size_t w = 0;
+        for (const auto& tx : b.transactions) w += tx.weight();
+        mempool_.on_block_connected(w, chain_.params().max_block_weight);
+    };
+    note_connected(block);
     // Retry orphans that may now connect (bounded passes over the pool).
     bool progressed = true;
     while (progressed) {
@@ -297,6 +305,7 @@ bool NodeContext::accept_block(const Block& block, uint64_t now, std::string& er
                 for (const auto& tx : it->transactions) {
                     if (!tx.is_coinbase()) mempool_.remove(tx.txid());
                 }
+                note_connected(*it);
                 it = orphans_.erase(it);
                 progressed = true;
             } else {

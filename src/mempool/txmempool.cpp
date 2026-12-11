@@ -158,42 +158,176 @@ std::vector<Transaction> TxMempool::transactions() const {
 }
 
 std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size_t max_count) const {
-    std::vector<Transaction> out;
-    CoinsView simulated = view;
-    std::set<OutPoint> used;
-    std::set<Hash256> chosen;
-    // F68: multi-pass selection so chained spends are package-mined in the
-    // same block regardless of txid map order (single pass could skip a
-    // child whose txid sorts before its parent's).
-    bool progressed = true;
-    while (progressed && out.size() < max_count) {
-        progressed = false;
-        for (const auto& [id, tx] : txs_) {
-            if (out.size() >= max_count) break;
-            if (chosen.count(id)) continue;
-            bool ok = true;
-            for (const auto& in : tx.inputs) {
-                if (used.count(in.previous) || !simulated.contains(in.previous)) {
+    // F72 ancestor-feerate package selection (replaces the F68 multi-pass
+    // map-order walk). Each round picks the remaining tx whose package
+    // (itself + unselected mempool ancestors) has the highest
+    // fee-per-weight, and appends the whole package parent-first. This
+    // is the CPFP mechanism: a low-fee parent is pulled in by its
+    // high-fee child. Scoring uses at most 128 nearest ancestors per tx
+    // (append uses the full closure), bounding deep-chain cost.
+    // Signature validity is NOT re-checked here; block validation remains
+    // authoritative, exactly as before.
+    struct Info {
+        unsigned __int128 fee = 0;
+        unsigned __int128 pkg_fee = 0;
+        size_t weight = 1;
+        size_t pkg_weight = 1;
+        std::vector<Hash256> parents;    // direct mempool parents, deduped
+        std::vector<Hash256> scored_anc; // <=128 nearest ancestors
+        bool blocked = false;            // unresolvable input / overspend / blocked ancestor
+    };
+    constexpr size_t kMaxScoredAncestors = 128;
+    std::map<Hash256, Info> info;
+    for (const auto& [id, tx] : txs_) {
+        Info ni;
+        ni.weight = tx.weight() ? tx.weight() : 1;
+        unsigned __int128 in_sum = 0;
+        unsigned __int128 out_sum = 0;
+        bool ok = true;
+        std::set<Hash256> parents;
+        for (const auto& in : tx.inputs) {
+            auto pit = txs_.find(in.previous.txid);
+            if (pit != txs_.end()) {
+                parents.insert(in.previous.txid);
+                if (in.previous.index < pit->second.outputs.size()) {
+                    in_sum += pit->second.outputs[in.previous.index].value;
+                } else {
                     ok = false;
+                }
+            } else if (const Coin* c = view.get(in.previous)) {
+                in_sum += c->value;
+            } else {
+                ok = false;
+            }
+        }
+        for (const auto& out : tx.outputs) out_sum += out.value;
+        ni.blocked = !ok || out_sum > in_sum;
+        ni.fee = ni.blocked ? 0 : (in_sum - out_sum);
+        ni.parents.assign(parents.begin(), parents.end());
+        info.emplace(id, std::move(ni));
+    }
+    // Kahn topo order; blocked propagation and scored-ancestor lists
+    // (parents processed before children).
+    std::map<Hash256, size_t> indeg;
+    std::map<Hash256, std::vector<Hash256>> children;
+    for (const auto& [id, ni] : info) {
+        indeg[id] = ni.parents.size();
+        for (const Hash256& p : ni.parents) children[p].push_back(id);
+    }
+    std::set<Hash256> ready;
+    for (const auto& [id, d] : indeg) {
+        if (d == 0) ready.insert(id);
+    }
+    while (!ready.empty()) {
+        const Hash256 cur = *ready.begin();
+        ready.erase(ready.begin());
+        Info& ni = info[cur];
+        {
+            std::set<Hash256> seen;
+            std::vector<Hash256> anc;
+            for (const Hash256& p : ni.parents) {
+                if (anc.size() >= kMaxScoredAncestors) break;
+                if (seen.insert(p).second) anc.push_back(p);
+                for (const Hash256& a : info[p].scored_anc) {
+                    if (anc.size() >= kMaxScoredAncestors) break;
+                    if (seen.insert(a).second) anc.push_back(a);
+                }
+            }
+            ni.scored_anc = std::move(anc);
+        }
+        if (!ni.blocked) {
+            for (const Hash256& p : ni.parents) {
+                if (info[p].blocked) {
+                    ni.blocked = true;
                     break;
                 }
             }
-            if (!ok) continue;
-            for (const auto& in : tx.inputs) used.insert(in.previous);
-            // Apply without signature re-check; caller must validate before acceptance.
-            const Hash256 txid = tx.txid();
-            for (const auto& in : tx.inputs) simulated.spend(in.previous);
-            for (size_t i = 0; i < tx.outputs.size(); ++i) {
-                Coin coin;
-                coin.value = tx.outputs[i].value;
-                coin.locking_script = tx.outputs[i].locking_script;
-                coin.height = 0;
-                coin.coinbase = false;
-                simulated.add(OutPoint{txid, static_cast<uint32_t>(i)}, coin);
+        }
+        ni.pkg_fee = ni.fee;
+        ni.pkg_weight = ni.weight;
+        for (const Hash256& a : ni.scored_anc) {
+            ni.pkg_fee += info[a].fee;
+            ni.pkg_weight += info[a].weight;
+        }
+        for (const Hash256& ch : children[cur]) {
+            if (--indeg[ch] == 0) ready.insert(ch);
+        }
+    }
+    for (auto& [id, ni] : info) {
+        if (indeg[id] > 0) ni.blocked = true; // in/behind a dependency cycle
+    }
+    auto better = [&](const Hash256& a, const Hash256& b) {
+        const Info& A = info.at(a);
+        const Info& B = info.at(b);
+        const unsigned __int128 lhs = A.pkg_fee * B.pkg_weight;
+        const unsigned __int128 rhs = B.pkg_fee * A.pkg_weight;
+        if (lhs != rhs) return lhs > rhs;
+        if (A.pkg_fee != B.pkg_fee) return A.pkg_fee > B.pkg_fee;
+        return a < b;
+    };
+    std::vector<Transaction> out;
+    std::set<Hash256> selected;
+    std::set<Hash256> remaining;
+    for (const auto& [id, ni] : info) {
+        if (!ni.blocked) remaining.insert(id);
+    }
+    while (out.size() < max_count && !remaining.empty()) {
+        Hash256 best;
+        bool have = false;
+        for (const Hash256& id : remaining) {
+            if (!have || better(id, best)) {
+                best = id;
+                have = true;
             }
-            chosen.insert(id);
-            out.push_back(tx);
-            progressed = true;
+        }
+        // Full ancestor closure of `best`, parents first (iterative DFS).
+        std::vector<Hash256> pkg;
+        {
+            std::set<Hash256> seen;
+            std::vector<std::pair<Hash256, bool>> stack;
+            stack.emplace_back(best, false);
+            while (!stack.empty()) {
+                auto [cur, expanded] = stack.back();
+                stack.pop_back();
+                if (selected.count(cur)) continue;
+                if (expanded) {
+                    pkg.push_back(cur);
+                    continue;
+                }
+                if (!seen.insert(cur).second) continue;
+                stack.emplace_back(cur, true);
+                for (const Hash256& p : info[cur].parents) {
+                    if (!selected.count(p)) stack.emplace_back(p, false);
+                }
+            }
+        }
+        bool pkg_blocked = false;
+        for (const Hash256& x : pkg) {
+            if (info[x].blocked) {
+                pkg_blocked = true;
+                break;
+            }
+        }
+        // Packages are atomic: never split one (a child without its
+        // parent would not validate), and never mine a blocked package.
+        if (pkg_blocked || out.size() + pkg.size() > max_count) {
+            remaining.erase(best);
+            continue;
+        }
+        const std::set<Hash256> pkgset(pkg.begin(), pkg.end());
+        for (const Hash256& id : pkg) {
+            out.push_back(txs_.at(id));
+            selected.insert(id);
+            remaining.erase(id);
+        }
+        for (const Hash256& id : remaining) {
+            Info& ni = info[id];
+            for (const Hash256& a : ni.scored_anc) {
+                if (pkgset.count(a)) {
+                    ni.pkg_fee -= info[a].fee;
+                    ni.pkg_weight -= info[a].weight;
+                }
+            }
         }
     }
     return out;
@@ -215,7 +349,8 @@ std::optional<Hash256> TxMempool::find_conflict(const Transaction& tx) const {
 
 bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
                                size_t total_bytes, std::string& err) const {
-    if (total_bytes <= kFeeLoadBytes) return true;
+    const bool load_rule = total_bytes > kFeeLoadBytes;
+    if (!load_rule && base_fee_per_kb_ == 0) return true;
     unsigned __int128 in_sum = 0;
     for (const auto& in : tx.inputs) {
         const Coin* coin = view.get(in.previous);
@@ -229,11 +364,42 @@ bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
     // F69: fee rates are per weight-KB (block space is priced in weight).
     const size_t w = tx.weight();
     const unsigned __int128 per_kb = w ? fee * 1024 / w : fee;
-    if (per_kb < kMinFeePerKbUnderLoad) {
+    // F72 dynamic base fee floor (policy only).
+    if (base_fee_per_kb_ > 0 && per_kb < base_fee_per_kb_) {
+        err = "fee below current base fee";
+        return false;
+    }
+    if (load_rule && per_kb < kMinFeePerKbUnderLoad) {
         err = "fee too low under mempool load";
         return false;
     }
     return true;
+}
+
+void TxMempool::on_block_connected(size_t weight_used, size_t weight_max) {
+    if (weight_max == 0) return;
+    const size_t target = weight_max / 2;
+    if (weight_used > target) {
+        if (base_fee_per_kb_ == 0) {
+            base_fee_per_kb_ = kMinFeePerKbUnderLoad; // seed on first sustained fullness
+            return;
+        }
+        const size_t over = weight_used - target;
+        uint64_t delta =
+            static_cast<uint64_t>((unsigned __int128)base_fee_per_kb_ * over / target / 8);
+        const uint64_t cap = base_fee_per_kb_ / 8 + 1; // max +12.5% per block
+        if (delta == 0) delta = 1;
+        if (delta > cap) delta = cap;
+        base_fee_per_kb_ += delta;
+    } else if (weight_used < target && base_fee_per_kb_ > 0) {
+        const size_t under = target - weight_used;
+        uint64_t delta =
+            static_cast<uint64_t>((unsigned __int128)base_fee_per_kb_ * under / target / 8);
+        const uint64_t cap = base_fee_per_kb_ / 8 + 1; // max -12.5% per block
+        if (delta == 0) delta = 1;
+        if (delta > cap) delta = cap;
+        base_fee_per_kb_ = delta >= base_fee_per_kb_ ? 0 : base_fee_per_kb_ - delta;
+    }
 }
 
 uint64_t TxMempool::estimate_fee_per_kb(const CoinsView& view, size_t target_blocks,
@@ -262,7 +428,7 @@ uint64_t TxMempool::estimate_fee_per_kb(const CoinsView& view, size_t target_blo
         const uint64_t per_kb = static_cast<uint64_t>((in_sum - out_sum) * 1024 / bytes);
         priced.push_back({per_kb, bytes});
     }
-    if (priced.empty()) return 0;
+    if (priced.empty()) return base_fee_per_kb_; // F72: estimator never below base fee
     std::sort(priced.begin(), priced.end(),
               [](const auto& a, const auto& b) { return a.first > b.first; });
     const size_t budget = target_blocks * block_budget_bytes;
@@ -273,11 +439,12 @@ uint64_t TxMempool::estimate_fee_per_kb(const CoinsView& view, size_t target_blo
         estimate = rate;
         if (accumulated >= budget) break;
     }
-    return estimate;
+    return estimate < base_fee_per_kb_ ? base_fee_per_kb_ : estimate;
 }
 
 TxMempool::FeeStats TxMempool::fee_stats(const CoinsView& view) const {
     FeeStats stats;
+    stats.base_fee_per_kb = base_fee_per_kb_;
     std::vector<uint64_t> rates;
     rates.reserve(txs_.size());
     for (const auto& [txid, tx] : txs_) {

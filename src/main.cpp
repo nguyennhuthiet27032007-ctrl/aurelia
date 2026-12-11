@@ -1141,9 +1141,27 @@ static std::vector<Transaction> select_mining_txs(NodeContext& node, const Conse
     std::vector<Transaction> out;
     const size_t budget = params.max_block_weight * 9 / 10;
     size_t total = 0;
+    // F72: selection is package-ordered (parents before children); a tx
+    // that does not fit — or whose mempool parent was skipped — poisons
+    // its outputs so descendants are skipped too rather than producing
+    // an invalid template.
+    std::set<OutPoint> dead_outputs;
     for (const auto& tx : selected) {
-        const size_t sz = tx.weight(); // F69: budget is in weight units
-        if (total + sz > budget) continue;
+        bool parent_skipped = false;
+        for (const auto& in : tx.inputs) {
+            if (dead_outputs.count(in.previous)) {
+                parent_skipped = true;
+                break;
+            }
+        }
+        const size_t sz = tx.weight(); // budget is in weight units
+        if (parent_skipped || total + sz > budget) {
+            const Hash256 txid = tx.txid();
+            for (size_t i = 0; i < tx.outputs.size(); ++i) {
+                dead_outputs.insert(OutPoint{txid, static_cast<uint32_t>(i)});
+            }
+            continue;
+        }
         total += sz;
         out.push_back(tx);
     }

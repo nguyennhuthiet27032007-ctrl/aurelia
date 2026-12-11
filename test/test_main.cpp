@@ -3017,6 +3017,93 @@ static void test_f71_gpu_miner() {
     }
 }
 
+// F72: ancestor-feerate package selection (CPFP) + dynamic base fee.
+static void test_f72_fee_market() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob);
+    CoinsView view;
+    Coin c1{1000000, alice->locking_script, 1, false};
+    OutPoint p1;
+    p1.txid.fill(0x11);
+    p1.index = 0;
+    view.add(p1, c1);
+    Coin c2{1000000, alice->locking_script, 1, false};
+    OutPoint p2;
+    p2.txid.fill(0x22);
+    p2.index = 0;
+    view.add(p2, c2);
+    auto mk = [&](const OutPoint& prev, uint64_t out_value, const Bytes& script) {
+        Transaction t;
+        t.version = kTxVersion1;
+        t.chain_id = params().chain_id;
+        TxInput in;
+        in.previous = prev;
+        t.inputs.push_back(in);
+        TxOutput o;
+        o.value = out_value;
+        o.locking_script = script;
+        t.outputs.push_back(o);
+        return t;
+    };
+    // Measure unsigned weights (value-independent), then tune fees:
+    // parent ~free, child pays heavily (CPFP), standalone pays medium.
+    const size_t wP = mk(p1, 999999, bob->locking_script).weight();
+    Transaction probe_parent = mk(p1, 999999, bob->locking_script);
+    const size_t wC = mk(OutPoint{probe_parent.txid(), 0}, 1, alice->locking_script).weight();
+    const size_t wM = mk(p2, 999999, bob->locking_script).weight();
+    const uint64_t fee_parent = 100;
+    const uint64_t fee_child = 300 * wC;
+    const uint64_t fee_mid = 100 * wM;
+    Transaction parent = mk(p1, 1000000 - fee_parent, bob->locking_script);
+    Transaction child = mk(OutPoint{parent.txid(), 0}, (1000000 - fee_parent) - fee_child,
+                           alice->locking_script);
+    Transaction mid = mk(p2, 1000000 - fee_mid, bob->locking_script);
+    CHECK(parent.weight() == wP && child.weight() == wC && mid.weight() == wM);
+    TxMempool pool;
+    std::string err;
+    CHECK(pool.add(mid, err));
+    CHECK(pool.add(child, err));
+    CHECK(pool.add(parent, err));
+    // Package (parent+child) feerate beats the standalone tx: the whole
+    // package is mined first, parent before child (CPFP).
+    auto sel = pool.select_for_block(view, 10);
+    CHECK(sel.size() == 3);
+    if (sel.size() == 3) {
+        CHECK(sel[0].txid() == parent.txid());
+        CHECK(sel[1].txid() == child.txid());
+        CHECK(sel[2].txid() == mid.txid());
+    }
+    // Packages are atomic: with room for 1, the 2-tx package is skipped
+    // whole and the fitting standalone tx is selected instead.
+    auto sel1 = pool.select_for_block(view, 1);
+    CHECK(sel1.size() == 1 && sel1[0].txid() == mid.txid());
+
+    // Dynamic base fee: seeded by full blocks, decays on empty ones,
+    // floors admission + estimation while active.
+    TxMempool pool2;
+    CHECK(pool2.base_fee_per_kb() == 0);
+    Transaction low = mk(p1, 999999, bob->locking_script); // fee 1
+    CHECK(pool2.fee_admissible(low, view, 1000, err));
+    pool2.on_block_connected(1000000, 1000000);
+    const uint64_t b1 = pool2.base_fee_per_kb();
+    CHECK(b1 == TxMempool::kMinFeePerKbUnderLoad);
+    pool2.on_block_connected(1000000, 1000000);
+    CHECK(pool2.base_fee_per_kb() > b1);
+    CHECK(!pool2.fee_admissible(low, view, 1000, err));
+    CHECK(err.find("base fee") != std::string::npos);
+    const uint64_t b2 = pool2.base_fee_per_kb();
+    pool2.on_block_connected(0, 1000000);
+    CHECK(pool2.base_fee_per_kb() < b2);
+    for (int i = 0; i < 200; ++i) pool2.on_block_connected(0, 1000000);
+    CHECK(pool2.base_fee_per_kb() == 0);
+    CHECK(pool2.fee_admissible(low, view, 1000, err));
+    pool2.on_block_connected(1000000, 1000000); // re-seed
+    CHECK(pool2.base_fee_per_kb() > 0);
+    CHECK(pool2.estimate_fee_per_kb(view, 6, 1000000) == pool2.base_fee_per_kb());
+    CHECK(pool2.fee_stats(view).base_fee_per_kb == pool2.base_fee_per_kb());
+}
+
 // F68: chained spends whose parent is mempool-only are parked as orphans
 // and promoted when the parent confirms in a block.
 // F68 RBF-lite: higher-fee conflicting transaction replaces the mempool
@@ -4395,6 +4482,7 @@ int main() {
     test_f69_pq_capacity();
     test_f70_revealed_keys();
     test_f71_gpu_miner();
+    test_f72_fee_market();
     test_tx_orphan_pool();
     test_package_mining_selection();
     test_mempool_rbf();
