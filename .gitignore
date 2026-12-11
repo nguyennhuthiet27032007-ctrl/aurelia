@@ -53,3 +53,6 @@ aurelia-mnemonic.txt
 *_mnemonic.txt
 dist/
 dist-linux/
+
+# F66 campaign runtime data (evidence summaries are committed under docs/)
+artifacts/adversarial/*/nodes/
