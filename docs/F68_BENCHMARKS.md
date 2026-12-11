@@ -104,3 +104,10 @@ F66 campaign — lower bounds):
   capacity @16 MiWU 2.960 → **4.518 tx/block**.
 - PowSearcher re-measured 4,04M H/s/core this run (host variance;
   F69 measured 3,30M). Suite: 11.973 checks, 0 failures.
+
+## F71 addendum (branch f71-gpu-miner, RTX 2050 this host)
+
+- GPU OpenCL PoW: **265,1 MH/s** (50M-attempt full scan, all-zero
+  target) vs PowSearcher 3,37M H/s/core this run. Kernel is
+  1-permutation/attempt via host-absorbed prefix state; not yet
+  register-optimized. Suite: 11.979 checks, 0 failures.

@@ -99,3 +99,21 @@ green; live smoke PASS.
 - Still behind, unchanged: dollar security budget at small cap, no
   privacy/smart-contracts/liquidity, no independent audit, no public
   network; owner-gated genesis/testnet/GPG decisions untouched.
+
+## F71 update (GPU mining, branch f71-gpu-miner)
+
+Full report: `docs/F71_GPU_MINER_REPORT.md`. Suite 11.979 checks green
+(GPU checks run on this host, skipped in GPU-less CI); live smoke PASS.
+
+- **Mining hardware:** OpenCL GPU miner (runtime-loaded, no SDK)
+  measured on this host's RTX 2050: **265 MH/s** vs CPU PowSearcher
+  3,37 MH/s/core (~54 MH/s whole-machine class). Found nonces are
+  re-verified canonically; AURELIA_GPU=0 disables.
+- Bitcoin GPUs were obsoleted by SHA-256 ASICs (~2013); Ethereum GPU
+  mining ended at the Merge. SHA3-512 has no commercial ASIC today, so
+  CPU/GPU is the accessible tier at Aurelia's launch — a temporary
+  window (as with every PoW chain), explicitly not claimed as
+  permanent ASIC resistance.
+- Still behind, unchanged: dollar security budget, throughput vs
+  ETH/SOL, no privacy/smart-contracts/liquidity, no independent
+  audit, no public network.
