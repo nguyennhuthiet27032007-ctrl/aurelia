@@ -857,6 +857,51 @@ bool peer_identity_ban_append(const Bytes& public_key, std::string& err) {
     return true;
 }
 
+bool decode_auth2_pubkey_message(const Bytes& payload, Bytes& public_key_out, std::string& err) {
+    try {
+        Reader r(payload);
+        const uint16_t alg = r.u16();
+        const size_t plen = r.compact_size();
+        if (alg != static_cast<uint16_t>(SignatureAlgorithm::kMlDsa65)) {
+            err = "auth2: unsupported identity algorithm";
+            return false;
+        }
+        if (plen != signature_public_key_size(SignatureAlgorithm::kMlDsa65)) {
+            err = "auth2: bad pubkey size";
+            return false;
+        }
+        public_key_out = r.bytes(plen);
+        if (!r.empty()) {
+            err = "auth2: trailing bytes in pubkey message";
+            return false;
+        }
+    } catch (const SerializeError&) {
+        err = "auth2: malformed pubkey message";
+        return false;
+    }
+    return true;
+}
+
+bool decode_auth2_sig_message(const Bytes& payload, Bytes& signature_out, std::string& err) {
+    try {
+        Reader r(payload);
+        const size_t slen = r.compact_size();
+        if (slen != signature_size(SignatureAlgorithm::kMlDsa65)) {
+            err = "auth2: bad signature size";
+            return false;
+        }
+        signature_out = r.bytes(slen);
+        if (!r.empty()) {
+            err = "auth2: trailing bytes in signature message";
+            return false;
+        }
+    } catch (const SerializeError&) {
+        err = "auth2: malformed signature message";
+        return false;
+    }
+    return true;
+}
+
 bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload& remote,
                    std::string& err, Bytes* remote_pubkey_out) {
     // Bind the connection to the local network's framing magic BEFORE any
@@ -923,27 +968,7 @@ bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload&
                 err = "expected auth2 pubkey";
                 return false;
             }
-            try {
-                Reader r(m.payload);
-                const uint16_t alg = r.u16();
-                const size_t plen = r.compact_size();
-                if (alg != static_cast<uint16_t>(SignatureAlgorithm::kMlDsa65)) {
-                    err = "auth2: unsupported identity algorithm";
-                    return false;
-                }
-                if (plen != signature_public_key_size(SignatureAlgorithm::kMlDsa65)) {
-                    err = "auth2: bad pubkey size";
-                    return false;
-                }
-                remote_pub = r.bytes(plen);
-                if (!r.empty()) {
-                    err = "auth2: trailing bytes in pubkey message";
-                    return false;
-                }
-            } catch (const SerializeError&) {
-                err = "auth2: malformed pubkey message";
-                return false;
-            }
+            if (!decode_auth2_pubkey_message(m.payload, remote_pub, err)) return false;
         }
         if (!peer_trust_check(trust_file, remote_pub, mode, err)) return false;
         if (remote_pubkey_out) *remote_pubkey_out = remote_pub;
@@ -986,22 +1011,7 @@ bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload&
                 err = "expected auth2 signature";
                 return false;
             }
-            try {
-                Reader r(m.payload);
-                const size_t slen = r.compact_size();
-                if (slen != signature_size(SignatureAlgorithm::kMlDsa65)) {
-                    err = "auth2: bad signature size";
-                    return false;
-                }
-                remote_sig = r.bytes(slen);
-                if (!r.empty()) {
-                    err = "auth2: trailing bytes in signature message";
-                    return false;
-                }
-            } catch (const SerializeError&) {
-                err = "auth2: malformed signature message";
-                return false;
-            }
+            if (!decode_auth2_sig_message(m.payload, remote_sig, err)) return false;
         }
         if (!signature_verify(SignatureAlgorithm::kMlDsa65, remote_pub, challenge, remote_sig)) {
             err = "auth2: signature verification failed";

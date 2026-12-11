@@ -1,12 +1,19 @@
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "coins/sparse_merkle.h"
+#include "consensus/params.h"
+#include "kernel/chainstate.h"
+#include "net/net.h"
 #include "net/protocol.h"
 #include "node/snapshot_manifest.h"
 #include "primitives/block.h"
 #include "primitives/transaction.h"
+#include "rpc/server.h"
+#include "wallet/store.h"
 
 using namespace aurelia;
 
@@ -46,9 +53,48 @@ static void exercise(const Bytes& bytes) {
     (void)smt.deserialize_proof(bytes, proof, err);
     SnapshotManifest manifest;
     (void)parse_snapshot_manifest(bytes, manifest, err);
+    // F66 additions (mirror of fuzz_deserialize.cpp).
+    {
+        WalletKey wallet;
+        (void)parse_wallet_bytes(bytes, wallet, err);
+    }
+    {
+        Bytes decoded;
+        (void)decode_auth2_pubkey_message(bytes, decoded, err);
+        (void)decode_auth2_sig_message(bytes, decoded, err);
+    }
+    {
+        RpcRequestHead head;
+        (void)parse_rpc_request_head(std::string(bytes.begin(), bytes.end()), head);
+    }
+    {
+        ChainState chain(regtest_params());
+        std::string cerr;
+        if (chain.initialize(cerr)) {
+            Block candidate;
+            if (candidate.deserialize(bytes)) {
+                std::string aerr;
+                (void)chain.accept_block(candidate, 2000000000ULL, aerr);
+            }
+        }
+    }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    // Optional corpus replay: argv[1] = directory of seed files, each fed
+    // through exercise() once before the mutation loop (F66 corpus).
+    if (argc > 1) {
+        std::error_code ec;
+        int corpus_files = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(argv[1], ec)) {
+            if (!entry.is_regular_file()) continue;
+            std::ifstream in(entry.path(), std::ios::binary);
+            Bytes bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            exercise(bytes);
+            ++corpus_files;
+        }
+        std::printf("corpus files replayed=%d\n", corpus_files);
+    }
     Bytes valid = [] {
         Transaction tx;
         tx.version = 1;

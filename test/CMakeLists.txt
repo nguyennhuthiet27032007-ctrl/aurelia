@@ -6,3 +6,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fuzz/fuzz_deserialize_standalone.cpp")
     add_executable(aurelia_fuzz_deserialize ../fuzz/fuzz_deserialize_standalone.cpp)
     target_link_libraries(aurelia_fuzz_deserialize PRIVATE aurelia_core)
 endif()
+
+# Adversarial peer for the F66 campaign: real AUTH2 client injecting crafted
+# blocks into a live serve node. Built only with tests on.
+add_executable(aurelia_adversarial_peer adversarial_peer.cpp)
+target_link_libraries(aurelia_adversarial_peer PRIVATE aurelia_core)

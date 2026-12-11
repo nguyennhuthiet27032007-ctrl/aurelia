@@ -70,6 +70,20 @@ static bool find_header_value(const std::string& headers, const char* name, std:
     return false;
 }
 
+bool parse_rpc_request_head(const std::string& headers, RpcRequestHead& out) {
+    out = RpcRequestHead{};
+    std::istringstream iss(headers);
+    std::string request_line;
+    if (!std::getline(iss, request_line)) return false;
+    std::istringstream rl(request_line);
+    std::string version;
+    if (!(rl >> out.method >> out.target >> version)) return false;
+    const size_t q = out.target.find('?');
+    if (q != std::string::npos) out.target = out.target.substr(0, q);
+    (void)find_header_value(headers, "authorization", out.authorization);
+    return !out.method.empty() && !out.target.empty();
+}
+
 static void endpoint_limit(const std::string& target, std::string& cls, double& burst,
                            double& refill) {
     // Per-endpoint-class limits: storage-scanning endpoints (tx/block/height
@@ -588,14 +602,12 @@ void RpcServer::handle_client(TcpConnection& conn) {
         (void)send_http(conn, 400, "{\"error\":\"bad request\"}", err);
         return;
     }
-        std::istringstream iss(headers);
-        std::string request_line;
-        std::getline(iss, request_line);
-        std::istringstream rl(request_line);
-        std::string method, target, version;
-        rl >> method >> target >> version;
-        size_t q = target.find('?');
-        if (q != std::string::npos) target = target.substr(0, q);
+        RpcRequestHead head;
+        std::string method, target;
+        if (parse_rpc_request_head(headers, head)) {
+            method = head.method;
+            target = head.target;
+        }
         const std::string peer_key = conn.peer_address();
         if (is_banned(peer_key)) {
             (void)send_http_typed(conn, 429, "{\"error\":\"ip temporarily banned\"}", "application/json",
@@ -617,9 +629,8 @@ void RpcServer::handle_client(TcpConnection& conn) {
         // request must carry "Authorization: Bearer <token>". Unset keeps the
         // legacy open-observer behavior for local regtest only.
         if (const char* token_env = std::getenv("AURELIA_RPC_TOKEN"); token_env && *token_env) {
-            std::string auth;
-            bool ok = find_header_value(headers, "authorization", auth) &&
-                      auth.rfind("Bearer ", 0) == 0;
+            const std::string auth = head.authorization;
+            bool ok = auth.rfind("Bearer ", 0) == 0;
             const std::string provided = ok ? auth.substr(7) : std::string();
             const std::string expected(token_env);
             ok = ok && provided.size() == expected.size() &&

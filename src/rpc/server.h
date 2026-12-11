@@ -13,6 +13,15 @@ namespace aurelia {
 class TcpConnection;
 class NodeContext;
 
+// Parsed HTTP request head (F66: extracted from handle_client so the fuzz
+// harness can exercise the parser). Target has any query string stripped.
+struct RpcRequestHead {
+    std::string method;
+    std::string target;
+    std::string authorization;
+};
+bool parse_rpc_request_head(const std::string& headers, RpcRequestHead& out);
+
 // Minimal observer-only HTTP RPC server for the MVP node. It exposes chain
 // state and never accepts consensus-affecting commands. Each connection runs
 // on its own thread; chain-state reads are serialized with the node mutex so

@@ -18,5 +18,8 @@ bool load_wallet_encrypted(const std::string& path, const std::string& password,
 bool is_encrypted_wallet_file(const std::string& path);
 bool load_wallet_auto(const std::string& path, const std::string& password,
                       WalletKey& key, std::string& err);
+// In-memory variant of the plaintext parser (same validation path), added
+// for fuzzing (F66): parse_wallet_stream over an in-memory buffer.
+bool parse_wallet_bytes(const Bytes& data, WalletKey& key, std::string& err);
 
 } // namespace aurelia

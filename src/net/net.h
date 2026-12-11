@@ -84,6 +84,11 @@ bool send_net_message(TcpConnection& conn, NetMessageType type, const Bytes& pay
 bool recv_net_message(TcpConnection& conn, NetMessageType expected, NetMessage& out, std::string& err);
 bool perform_hello(TcpConnection& conn, const HelloPayload& local, HelloPayload& remote,
                    std::string& err, Bytes* remote_pubkey_out = nullptr);
+// AUTH2 phase message parsers (extracted from perform_hello in F66 so the
+// fuzz harness can exercise them). Exact-size + no-trailing-bytes rules
+// identical to the inline versions they replaced.
+bool decode_auth2_pubkey_message(const Bytes& payload, Bytes& public_key_out, std::string& err);
+bool decode_auth2_sig_message(const Bytes& payload, Bytes& signature_out, std::string& err);
 
 // Peer authentication mode from env AURELIA_PEER_AUTH_MODE:
 //   1 = tofu (ML-DSA-65 signed handshake; unknown identity keys are pinned

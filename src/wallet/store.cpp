@@ -287,4 +287,10 @@ bool load_wallet_auto(const std::string& path, const std::string& password,
     return load_wallet(path, key, err);
 }
 
+bool parse_wallet_bytes(const Bytes& data, WalletKey& key, std::string& err) {
+    const std::string text(data.begin(), data.end());
+    std::istringstream stream(text);
+    return parse_wallet_stream(stream, key, err);
+}
+
 } // namespace aurelia
