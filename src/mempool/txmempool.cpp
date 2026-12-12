@@ -1,5 +1,8 @@
 #include "mempool/txmempool.h"
 
+#include "consensus/validation.h"
+#include "crypto/ring.h"
+
 #include <algorithm>
 
 namespace aurelia {
@@ -371,6 +374,53 @@ std::optional<Hash256> TxMempool::find_conflict(const Transaction& tx) const {
         }
     }
     return found;
+}
+
+size_t TxMempool::revalidate(const ConsensusParams& params, const CoinsView& tip_view,
+                               uint32_t spend_height, const RevealedKeys* revealed,
+                               const std::set<Bytes>* spent_key_images) {
+    CoinsView simulated = tip_view;
+    std::set<Bytes> running_images =
+        spent_key_images ? *spent_key_images : std::set<Bytes>{};
+    std::set<Hash256> remaining;
+    for (const auto& [id, tx] : txs_) remaining.insert(id);
+    size_t evicted = 0;
+    // Multi-pass: a chained child may be visited before its parent in
+    // map order; retry until a full pass makes no progress, then evict
+    // whatever is left (its inputs can never validate this round).
+    bool progress = true;
+    while (progress && !remaining.empty()) {
+        progress = false;
+        for (auto it = remaining.begin(); it != remaining.end();) {
+            const Transaction* txp = get(*it);
+            if (!txp) {
+                it = remaining.erase(it);
+                continue;
+            }
+            Transaction tx = *txp;
+            std::string err;
+            std::set<Bytes> tx_images;
+            if (!validate_transaction(params, tx, simulated, spend_height, err, revealed,
+                                      &running_images)) {
+                ++it;
+                continue;
+            }
+            for (const auto& in : tx.inputs) {
+                if (in.sig_hash_type != kSigHashRing) continue;
+                RingProofInfo proof;
+                if (parse_ring_proof(in.signature, proof)) {
+                    running_images.insert(proof.key_image);
+                }
+            }
+            apply_transaction(simulated, tx, spend_height);
+            it = remaining.erase(it);
+            progress = true;
+        }
+    }
+    for (const auto& txid : remaining) {
+        if (remove(txid)) ++evicted;
+    }
+    return evicted;
 }
 
 bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,

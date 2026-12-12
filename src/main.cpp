@@ -42,6 +42,7 @@
 #include "net/net.h"
 #include "node/blockstorage.h"
 #include "node/context.h"
+#include "node/doctor.h"
 #include "rpc/server.h"
 #include "wallet/store.h"
 #include "wallet/wallet.h"
@@ -162,6 +163,45 @@ static int cmd_utxodigest(const std::string& storage_path) {
               << "utxos=" << node.chain().utxo().size() << "\n"
               << "digest=" << utxo_digest_hex(node.chain().utxo()) << "\n";
     return 0;
+}
+
+// F85: storage self-diagnosis (and optional snapshot repair from replay).
+static int cmd_doctor(const std::string& storage_path, bool repair) {
+    std::error_code ec;
+    if (!std::filesystem::exists(storage_path, ec)) {
+        std::cerr << "doctor: storage path does not exist: " << storage_path << "\n";
+        return 2;
+    }
+    DoctorReport rep = diagnose_storage(storage_path, active_params(), repair);
+    if (!rep.opened) {
+        std::cerr << "doctor: cannot open storage: " << rep.repair_err << "\n";
+        return 2;
+    }
+    std::cout << "doctor: blocks=" << rep.stored_blocks << "\n";
+    if (!rep.snapshot_present) {
+        std::cout << "doctor: snapshot=absent\n";
+    } else if (!rep.snapshot_loads) {
+        std::cout << "doctor: snapshot=corrupt (" << rep.snapshot_err << ")\n";
+    } else {
+        std::cout << "doctor: snapshot=ok height=" << rep.snapshot_height << "\n";
+    }
+    if (rep.replay_ok) {
+        std::cout << "doctor: replay=ok height=" << rep.replay_height << "\n";
+    } else {
+        std::cout << "doctor: replay=failed (" << rep.replay_err << ")\n";
+    }
+    if (rep.snapshot_loads && rep.replay_ok) {
+        std::cout << "doctor: snapshot_vs_replay=" << (rep.snapshot_matches_replay ? "match" : "MISMATCH") << "\n";
+    }
+    std::cout << "doctor: canonical_index=" << (rep.canonical_index_ok ? "ok" : "check") << "\n";
+    if (rep.repaired) {
+        std::cout << "doctor: snapshot repaired from replay\n";
+    } else if (repair && !rep.repair_err.empty()) {
+        std::cout << "doctor: repair failed: " << rep.repair_err << "\n";
+    }
+    const bool healthy = rep.healthy() || rep.repaired;
+    std::cout << "doctor: " << (healthy ? "healthy" : "UNHEALTHY") << "\n";
+    return healthy ? 0 : 1;
 }
 
 static int cmd_stats(const std::string& storage_path) {
@@ -3660,6 +3700,14 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::string cmd = argv[1];
+    if (cmd == "doctor") {
+        if (argc < 3) {
+            print_usage(argv[0]);
+            return 2;
+        }
+        const bool repair = argc >= 4 && std::string(argv[3]) == "--repair";
+        return cmd_doctor(argv[2], repair);
+    }
     if (cmd == "stats") {
         std::string storage = argc >= 3 ? argv[2] : "";
         return cmd_stats(storage);

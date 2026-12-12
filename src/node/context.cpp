@@ -1,4 +1,5 @@
 #include "node/context.h"
+#include <iostream>
 
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +30,34 @@ namespace aurelia {
 
 NodeContext::NodeContext(const ConsensusParams& params) : chain_(params) {}
 
+NodeContext::~NodeContext() {
+    stop_janitor_.store(true);
+    if (janitor_thread_.joinable()) janitor_thread_.join();
+}
+
+void NodeContext::start_janitor() {
+    if (janitor_thread_.joinable()) return;
+    stop_janitor_.store(false);
+    janitor_thread_ = std::thread([this] { janitor_loop(); });
+}
+
+void NodeContext::janitor_loop() {
+    while (!stop_janitor_.load()) {
+        for (int i = 0; i < 30 && !stop_janitor_.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+        }
+        if (stop_janitor_.load()) break;
+        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        size_t evicted =
+            mempool_.purge_expired(std::chrono::steady_clock::now() - std::chrono::hours(1));
+        evicted += mempool_.revalidate(chain_.params(), chain_.utxo(), chain_.height() + 1,
+                                       &chain_.revealed_keys(), &chain_.spent_key_images());
+        if (evicted > 0) {
+            std::cerr << "mempool janitor: evicted " << evicted << " stale transaction(s)\n";
+        }
+    }
+}
+
 bool NodeContext::initialize(std::string& err) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (!chain_.initialize(err)) return false;
@@ -40,6 +69,7 @@ bool NodeContext::initialize(std::string& err) {
     mmr_tip_ = chain_.tip_hash();
     mmr_has_tip_ = true;
     mmr_path_.clear();
+    start_janitor();
     return true;
 }
 
@@ -255,6 +285,7 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
             smt_->rebuild(chain_.utxo());
         }
     }
+    start_janitor();
     return true;
 }
 

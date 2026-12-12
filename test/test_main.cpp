@@ -40,6 +40,7 @@
 #include <stdexcept>
 #include <thread>
 #include "node/context.h"
+#include "node/doctor.h"
 #include "primitives/block.h"
 #include "primitives/merkle.h"
 #include "primitives/transaction.h"
@@ -4200,6 +4201,139 @@ static void test_parallel_block_validation() {
 // sum(in) == sum(out) + excess*H with fee 0 and no plaintext values.
 // F84: ring signatures (MLSAG) for sender anonymity on v4 CT coins,
 // plus the spent-key-image registry rejection.
+// F85: self-repair — doctor diagnosis/repair and mempool revalidation.
+static void test_f85_doctor_and_revalidate() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice.has_value());
+    // --- doctor on a healthy storage, then snapshot repair -----------------
+    {
+        const char* path = "build/test_f85_doctor.aub";
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+        {
+            NodeContext node(params());
+            std::string err;
+            CHECK(node.initialize_with_storage(path, err));
+            for (int i = 0; i < 3; ++i) {
+                Block block;
+                CHECK(mine_block(params(), node.chain(), alice->locking_script, {},
+                                 timestamp_for(node.chain(), node.chain().height() + 1), 0,
+                                 1000000, block, err));
+                CHECK(node.accept_block_persist(block, kNow, err));
+            }
+            CHECK(node.chain().height() == 3);
+        }
+        DoctorReport rep = diagnose_storage(path, params(), false);
+        CHECK(rep.opened);
+        CHECK(rep.replay_ok);
+        CHECK(rep.replay_height == 3);
+        CHECK(rep.stored_blocks == 3);
+        CHECK(!rep.snapshot_present);
+        CHECK(rep.healthy());
+        // Repair writes the missing snapshot from replay.
+        DoctorReport rep2 = diagnose_storage(path, params(), true);
+        CHECK(rep2.repaired);
+        DoctorReport rep3 = diagnose_storage(path, params(), false);
+        CHECK(rep3.snapshot_loads);
+        CHECK(rep3.snapshot_matches_replay);
+        CHECK(rep3.healthy());
+        // Forge a mismatched snapshot (empty UTXO at the tip index):
+        // doctor must detect it and repair must restore consistency.
+        {
+            BlockStorage st;
+            std::string err;
+            CHECK(st.open(path, true, err, params().chain_id));
+            CoinsView empty_view;
+            CHECK(st.store_utxo_snapshot(2, make_genesis(params()).header, BigUInt(0),
+                                         empty_view, RevealedKeys{},
+                                         std::set<Bytes>{}, err));
+        }
+        DoctorReport bad = diagnose_storage(path, params(), false);
+        CHECK(bad.snapshot_loads);
+        CHECK(!bad.snapshot_matches_replay);
+        CHECK(!bad.healthy());
+        DoctorReport fixed = diagnose_storage(path, params(), true);
+        CHECK(fixed.repaired);
+        CHECK(fixed.snapshot_matches_replay);
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    // --- mempool revalidate: chained txs survive, spent ones are evicted ---
+    {
+        ChainState chain(params());
+        std::string err;
+        CHECK(chain.initialize(err));
+        struct Mature {
+            Coin coin;
+            OutPoint prev;
+        };
+        std::vector<Mature> mature;
+        for (uint32_t h = 1; h <= 120; ++h) {
+            Block b;
+            CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, h),
+                             0, 1000000, b, err));
+            CHECK(accept(chain, b, &err));
+            if (h <= 2 && !b.transactions.empty()) {
+                const TxOutput& co = b.transactions[0].outputs[0];
+                Coin coin;
+                coin.value = co.value;
+                coin.locking_script = co.locking_script;
+                coin.height = h;
+                coin.coinbase = true;
+                mature.push_back({coin, OutPoint{b.transactions[0].txid(), 0}});
+            }
+        }
+        CHECK(mature.size() == 2);
+        TxMempool pool;
+        Transaction tx1;
+        tx1.version = kTxVersion1;
+        tx1.chain_id = params().chain_id;
+        TxInput in1;
+        in1.previous = mature[0].prev;
+        tx1.inputs.push_back(in1);
+        TxOutput o1;
+        o1.value = mature[0].coin.value - 1000;
+        o1.locking_script = alice->locking_script;
+        tx1.outputs.push_back(o1);
+        CHECK(sign_transaction_input(params(), tx1, 0, mature[0].coin, alice->keypair));
+        CHECK(pool.add(tx1, err));
+        // Chained child spending tx1's output.
+        Coin c1;
+        c1.value = o1.value;
+        c1.locking_script = alice->locking_script;
+        c1.height = chain.height() + 1;
+        c1.coinbase = false;
+        Transaction tx2;
+        tx2.version = kTxVersion1;
+        tx2.chain_id = params().chain_id;
+        TxInput in2;
+        in2.previous = OutPoint{tx1.txid(), 0};
+        tx2.inputs.push_back(in2);
+        TxOutput o2;
+        o2.value = o1.value - 500;
+        o2.locking_script = alice->locking_script;
+        tx2.outputs.push_back(o2);
+        CHECK(sign_transaction_input(params(), tx2, 0, c1, alice->keypair));
+        CHECK(pool.add(tx2, err));
+        // Both valid against the overlay: nothing evicted.
+        CHECK(pool.revalidate(params(), chain.utxo(), chain.height() + 1,
+                              &chain.revealed_keys(), &chain.spent_key_images()) == 0);
+        CHECK(pool.size() == 2);
+        // Confirm tx1 on-chain: tx1 is now stale and evicted; tx2's input
+        // is now a chain UTXO so the child survives on its own.
+        Block b1;
+        CHECK(mine_block(params(), chain, alice->locking_script, {tx1},
+                         timestamp_for(chain, chain.height() + 1), 0, 1000000, b1, err));
+        CHECK(accept(chain, b1, &err));
+        CHECK(pool.revalidate(params(), chain.utxo(), chain.height() + 1,
+                              &chain.revealed_keys(), &chain.spent_key_images()) == 1);
+        CHECK(pool.size() == 1);
+        CHECK(pool.get(tx2.txid()) != nullptr);
+    }
+}
+
 static void test_f84_ring_signatures() {
     // --- MLSAG unit: sign/verify at several positions, key-image stability --
     {
@@ -5695,6 +5829,7 @@ int main() {
     test_f82_anon_transactions();
     test_f83_confidential_transactions();
     test_f84_ring_signatures();
+    test_f85_doctor_and_revalidate();
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();

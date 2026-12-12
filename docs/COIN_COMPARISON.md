@@ -306,3 +306,15 @@ Full report: `docs/F84_RING_AND_FEES_REPORT.md`. Suite 14.931 checks.
   recipient and amount; graph edges are hidden for ring spends.
 - **CT fees:** explicit fee in the CT balance equation, honored by
   validation, miner and mempool (wallet via `AURELIA_SEND_FEE`).
+
+## F85 update (self-healing core + v1.0.0-rc1 prep, main)
+
+Full report: `docs/F85_SELF_REPAIR_REPORT.md`. Suite 15.210 checks.
+
+- `aurelia doctor` diagnoses snapshot/index integrity against a full
+  replay and can rewrite the snapshot from replayed state.
+- Mempool janitor thread revalidates/evicts stale txs every 30 s;
+  validation pool self-probes once and falls back to sequential
+  execution if unhealthy.
+- Version bumped to 1.0.0-rc1; testnet launch runbook prepared
+  (parameters still PROPOSED pending owner freeze approval).

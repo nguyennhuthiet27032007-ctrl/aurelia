@@ -4,6 +4,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <string>
 
 #include "coins/sparse_merkle.h"
@@ -18,6 +19,7 @@ namespace aurelia {
 class NodeContext {
 public:
     explicit NodeContext(const ConsensusParams& params = mainnet_params());
+    ~NodeContext();
 
     bool initialize(std::string& err);
     bool initialize_with_storage(const std::string& path, std::string& err);
@@ -122,6 +124,12 @@ private:
     std::string smt_path_; // <storage>.smt when storage-backed
     std::string storage_path_; // as passed to initialize_with_storage
     std::unique_ptr<SparseMerkleTree> smt_;
+    // F85 self-repair janitor: periodically purges expired mempool
+    // entries and revalidates the rest against the live tip.
+    void start_janitor();
+    void janitor_loop();
+    std::thread janitor_thread_;
+    std::atomic<bool> stop_janitor_{false};
 };
 
 // Deterministic SHA3-256 digest (hex) over the canonicalized UTXO set:

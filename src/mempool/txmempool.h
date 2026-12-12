@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include "consensus/params.h"
+#include "consensus/validation.h" // RevealedKeys
 #include <map>
 #include <optional>
 #include <set>
@@ -75,6 +77,13 @@ public:
     // Removes entries admitted before `cutoff`; returns how many were removed.
     // Called automatically by add() with a 1-hour age limit.
     size_t purge_expired(std::chrono::steady_clock::time_point cutoff);
+    // F85 self-repair: revalidate every entry against the current tip
+    // view (applying survivors in turn so chained spends stay valid),
+    // evicting entries that no longer validate (inputs spent by
+    // confirmed blocks, spent key images, ...). Returns eviction count.
+    size_t revalidate(const ConsensusParams& params, const CoinsView& tip_view,
+                      uint32_t spend_height, const RevealedKeys* revealed,
+                      const std::set<Bytes>* spent_key_images);
     const Transaction* get(const Hash256& txid) const;
     std::vector<Transaction> transactions() const;
     // Txids only (no transaction copies) for inventory announcements.

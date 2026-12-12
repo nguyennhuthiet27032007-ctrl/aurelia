@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -521,7 +522,14 @@ public:
     unsigned size() const { return n_; }
 
     void parallel_for(size_t count, const std::function<void(size_t)>& fn) {
-        if (count <= 1 || n_ == 1) {
+        if (count <= 1 || n_ == 1 || broken_.load(std::memory_order_relaxed)) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        // F85 self-test: probe the pool once; on failure degrade to
+        // sequential execution permanently (node stays correct, slower).
+        std::call_once(probe_flag_, [this] { probe(); });
+        if (broken_.load(std::memory_order_relaxed)) {
             for (size_t i = 0; i < count; ++i) fn(i);
             return;
         }
@@ -561,7 +569,34 @@ private:
             task();
         }
     }
+    void probe() {
+        struct ProbeState {
+            std::mutex mtx;
+            std::condition_variable cv;
+            int remaining = 4;
+        };
+        auto state = std::make_shared<ProbeState>();
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (int i = 0; i < 4; ++i) {
+                queue_.push([state] {
+                    std::lock_guard<std::mutex> lk2(state->mtx);
+                    if (--state->remaining == 0) state->cv.notify_one();
+                });
+            }
+        }
+        cv_.notify_all();
+        std::unique_lock<std::mutex> lk(state->mtx);
+        if (!state->cv.wait_for(lk, std::chrono::seconds(5),
+                                [&] { return state->remaining == 0; })) {
+            broken_.store(true, std::memory_order_relaxed);
+            std::fprintf(stderr,
+                         "validation pool self-test failed; falling back to sequential\n");
+        }
+    }
     const unsigned n_;
+    std::once_flag probe_flag_;
+    std::atomic<bool> broken_{false};
     std::vector<std::thread> threads_;
     std::mutex mtx_;
     std::condition_variable cv_;
