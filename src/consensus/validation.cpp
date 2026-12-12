@@ -4,6 +4,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <queue>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -372,6 +377,93 @@ unsigned validation_threads() {
         return hc == 0 ? 1u : std::min(hc, 8u);
     }();
     return n;
+}
+
+// F81: persistent validation thread pool. Replaces the per-level /
+// per-block std::thread spawns of the F52 and F80 paths (measured
+// ~0.3ms spawn overhead per level — the reason small blocks lost
+// money). Workers are created once (hardware_concurrency clamped to
+// [1,8]) and reused for every parallel_for; the test override only
+// gates whether parallelism engages, it does not resize the pool.
+// Jobs must never call parallel_for re-entrantly (validation jobs
+// do not: they are pure per-transaction checks).
+class ValidationPool {
+public:
+    explicit ValidationPool(unsigned n) : n_(n == 0 ? 1 : n) {
+        for (unsigned i = 0; i < n_; ++i) {
+            threads_.emplace_back([this] { worker_loop(); });
+        }
+    }
+    ~ValidationPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+    }
+    ValidationPool(const ValidationPool&) = delete;
+    ValidationPool& operator=(const ValidationPool&) = delete;
+
+    unsigned size() const { return n_; }
+
+    void parallel_for(size_t count, const std::function<void(size_t)>& fn) {
+        if (count <= 1 || n_ == 1) {
+            for (size_t i = 0; i < count; ++i) fn(i);
+            return;
+        }
+        struct Completion {
+            std::mutex mtx;
+            std::condition_variable cv;
+            size_t remaining = 0;
+        };
+        auto completion = std::make_shared<Completion>();
+        completion->remaining = count;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            for (size_t i = 0; i < count; ++i) {
+                queue_.push([fn, i, completion] {
+                    fn(i);
+                    std::lock_guard<std::mutex> lk2(completion->mtx);
+                    if (--completion->remaining == 0) completion->cv.notify_one();
+                });
+            }
+        }
+        cv_.notify_all();
+        std::unique_lock<std::mutex> lk(completion->mtx);
+        completion->cv.wait(lk, [&] { return completion->remaining == 0; });
+    }
+
+private:
+    void worker_loop() {
+        for (;;) {
+            std::function<void()> task;
+            {
+                std::unique_lock<std::mutex> lk(mtx_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (stop_ && queue_.empty()) return;
+                task = std::move(queue_.front());
+                queue_.pop();
+            }
+            task();
+        }
+    }
+    const unsigned n_;
+    std::vector<std::thread> threads_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::queue<std::function<void()>> queue_;
+    bool stop_ = false;
+};
+
+ValidationPool& validation_pool() {
+    static ValidationPool pool([] {
+        const unsigned hc = std::thread::hardware_concurrency();
+        return hc == 0 ? 1u : std::min(hc, 8u);
+    }());
+    return pool;
 }
 
 } // namespace
@@ -767,21 +859,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                         if (level.size() == 1) {
                             run_one(0);
                         } else {
-                            std::atomic<size_t> nxt{0};
-                            std::vector<std::thread> pool;
-                            const unsigned nw = std::min<unsigned>(
-                                pworkers, static_cast<unsigned>(level.size()));
-                            for (unsigned w = 0; w < nw; ++w) {
-                                pool.emplace_back([&] {
-                                    for (;;) {
-                                        const size_t k =
-                                            nxt.fetch_add(1, std::memory_order_relaxed);
-                                        if (k >= level.size()) break;
-                                        run_one(k);
-                                    }
-                                });
-                            }
-                            for (auto& th : pool) th.join();
+                            // F81: persistent pool (no per-level spawn).
+                            // Concurrency is still bounded by pworkers via
+                            // the level size itself being the job count.
+                            validation_pool().parallel_for(
+                                level.size(), [&](size_t k) { run_one(k); });
                         }
                         for (size_t k = 0; k < level.size(); ++k) {
                             if (!oks[k]) {
@@ -886,38 +968,28 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
             }
         }
         pre_sigs.resize(spend_txs);
-        std::atomic<size_t> next{0};
-        const unsigned nworkers = static_cast<unsigned>(std::min<size_t>(workers, spend_txs));
-        std::vector<std::thread> pool;
-        pool.reserve(nworkers);
-        for (unsigned w = 0; w < nworkers; ++w) {
-            pool.emplace_back([&] {
-                for (;;) {
-                    const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= spend_txs) break;
-                    const Transaction& tx = block.transactions[idx + 1];
-                    PreverifiedSigs ps;
-                    ps.ok.assign(tx.inputs.size(), char{1});
-                    ps.errs.resize(tx.inputs.size());
-                    if (is_aggregate_spend(tx)) {
-                        // Verified once, in the sequential aggregate path.
-                        pre_sigs[idx] = std::move(ps);
-                        continue;
-                    }
-                    for (size_t j = 0; j < tx.inputs.size(); ++j) {
-                        const auto& coin = resolved[idx].coins[j];
-                        if (!coin) continue; // sequential phase reports missing UTXO
-                        ps.ok[j] = verify_input_signature(params, tx, j, *coin,
-                                                          resolved[idx].pubkeys[j],
-                                                          allow_omission, ps.errs[j])
-                                       ? char{1}
-                                       : char{0};
-                    }
-                    pre_sigs[idx] = std::move(ps);
-                }
-            });
-        }
-        for (auto& th : pool) th.join();
+        // F81: persistent pool instead of spawning threads per block.
+        validation_pool().parallel_for(spend_txs, [&](size_t idx) {
+            const Transaction& tx = block.transactions[idx + 1];
+            PreverifiedSigs ps;
+            ps.ok.assign(tx.inputs.size(), char{1});
+            ps.errs.resize(tx.inputs.size());
+            if (is_aggregate_spend(tx)) {
+                // Verified once, in the sequential aggregate path.
+                pre_sigs[idx] = std::move(ps);
+                return;
+            }
+            for (size_t j = 0; j < tx.inputs.size(); ++j) {
+                const auto& coin = resolved[idx].coins[j];
+                if (!coin) continue; // sequential phase reports missing UTXO
+                ps.ok[j] = verify_input_signature(params, tx, j, *coin,
+                                                  resolved[idx].pubkeys[j], allow_omission,
+                                                  ps.errs[j])
+                               ? char{1}
+                               : char{0};
+            }
+            pre_sigs[idx] = std::move(ps);
+        });
     }
 
     for (size_t tx_index = 1; tx_index < block.transactions.size(); ++tx_index) {

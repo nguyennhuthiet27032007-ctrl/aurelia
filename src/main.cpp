@@ -36,6 +36,7 @@
 #include "mining/miner.h"
 #include "net/iblt.h"
 #include "net/sync_tuning.h"
+#include "net/sync_scheduler.h"
 #include "net/net.h"
 #include "node/blockstorage.h"
 #include "node/context.h"
@@ -2557,7 +2558,27 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
             std::vector<Block> blocks;
             if (!fetch_block_range(conn, node, remote, book, headers, start, start, batch_end,
                                    pipeline, blocks, err)) {
-                return false;
+                // F81: one reconnect-retry on a fresh connection -- a failed
+                // range fetch may have desynced the old connection's stream,
+                // so retrying on the same connection would not be aligned.
+                std::string rerr;
+                bool retried = false;
+                conn.close();
+                if (conn.connect_to(host, port, rerr)) {
+                    HelloPayload remote2;
+                    HelloPayload hello2 = make_hello(node);
+                    if (book) hello2.version = 7;
+                    if (perform_hello(conn, hello2, remote2, rerr) &&
+                        remote2.chain_id == params.chain_id) {
+                        remote = remote2;
+                        retried = fetch_block_range(conn, node, remote, book, headers, start,
+                                                    start, batch_end, pipeline, blocks, err);
+                    }
+                }
+                if (!retried) {
+                    if (err.empty()) err = rerr;
+                    return false;
+                }
             }
             for (size_t i = 0; i < blocks.size(); ++i) {
                 if (accept_one(blocks[i], start + i) != 0) return false;
@@ -2571,26 +2592,38 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
             std::mutex mtx;
             std::condition_variable cv;
             std::map<uint64_t, ChunkResult> buffered;
-            std::atomic<uint64_t> next_h{start};
-            std::atomic<bool> failed{false};
-            std::string first_err;
+            // F81: chunk failures retry on another connection (bounded
+            // attempts) instead of aborting the round (F79 S6). A failed
+            // connection is assumed desynced and retires; the chunk is
+            // requeued for a live worker.
+            SyncChunkScheduler sched;
+            if (const char* ae = std::getenv("AURELIA_SYNC_CHUNK_ATTEMPTS")) {
+                const long v = std::strtol(ae, nullptr, 10);
+                if (v >= 1 && v <= 10) sched.max_attempts = static_cast<int>(v);
+            }
+            std::string first_err; // guarded by mtx
             auto fetch_worker = [&](TcpConnection& wconn, const HelloPayload& wremote,
                                     const std::string& book_key) {
-                while (!failed.load(std::memory_order_relaxed)) {
+                for (;;) {
                     uint64_t h0 = 0;
                     {
                         std::unique_lock<std::mutex> lk(mtx);
                         cv.wait(lk, [&] {
-                            return failed.load(std::memory_order_relaxed) ||
-                                   buffered.size() < 3 || next_h.load(std::memory_order_relaxed) > batch_end;
+                            return sched.aborted || sched.done() ||
+                                   sched.claimable(buffered.size() < 3);
                         });
-                        if (failed.load(std::memory_order_relaxed)) return;
-                        h0 = next_h.load(std::memory_order_relaxed);
-                        if (h0 > batch_end) return;
-                        // F78: a shorter foreign peer retires at its tip;
-                        // taller workers (incl. the primary) take over.
-                        if (h0 > wremote.height) return;
-                        next_h.store(std::min(batch_end + 1, h0 + 16), std::memory_order_relaxed);
+                        if (sched.aborted || sched.done()) return;
+                        if (!sched.claim(h0, buffered.size() < 3)) continue;
+                        if (h0 > wremote.height) {
+                            // F78 height cap: this (foreign) worker is shorter
+                            // than the chunk start. Hand the chunk back for a
+                            // taller worker and retire. (Pre-F81 code returned
+                            // after claiming, losing the chunk entirely.)
+                            sched.chunk_handed_back(h0);
+                            sched.worker_retired();
+                            cv.notify_all();
+                            return;
+                        }
                     }
                     const uint64_t h1 = std::min(batch_end, h0 + 15);
                     std::vector<Block> blocks;
@@ -2604,19 +2637,22 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                         if (q == 0.0) q = 0.5;
                         q = ok ? std::min(1.0, q + 0.05) : std::max(0.0, q - 0.25);
                     }
-                    {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        if (!ok && !failed.load(std::memory_order_relaxed)) {
-                            first_err = werr;
-                            failed.store(true, std::memory_order_relaxed);
-                        }
+                    if (ok && blocks.empty()) werr = "empty chunk response";
+                    std::lock_guard<std::mutex> lk(mtx);
+                    if (ok && !blocks.empty()) {
+                        sched.chunk_succeeded(h0);
                         ChunkResult res;
-                        res.ok = ok;
+                        res.ok = true;
                         res.blocks = std::move(blocks);
-                        res.err = werr;
                         buffered[h0] = std::move(res);
+                        cv.notify_all();
+                    } else {
+                        if (first_err.empty()) first_err = werr;
+                        sched.chunk_failed(h0);
+                        sched.worker_retired();
+                        cv.notify_all();
+                        return; // connection assumed desynced; do not reuse
                     }
-                    cv.notify_all();
                 }
             };
             struct WorkerConn {
@@ -2625,7 +2661,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                 std::string book_key; // endpoint_key for quality scoring (F79)
             };
             std::vector<std::unique_ptr<WorkerConn>> extra_conns;
-            // F78: candidate extra endpoints — AURELIA_SYNC_EXTRA_PEERS
+            // F78: candidate extra endpoints -- AURELIA_SYNC_EXTRA_PEERS
             // (comma-separated host:port) first, then the address book,
             // then the primary endpoint (same-peer parallel fetch).
             std::vector<std::pair<std::string, uint16_t>> extra_endpoints;
@@ -2695,6 +2731,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                 wc->book_key = endpoint_key(ehost, eport);
                 extra_conns.push_back(std::move(wc));
             }
+            sched.init(start, batch_end, 1 + static_cast<int>(extra_conns.size()));
             std::vector<std::thread> workers;
             workers.emplace_back([&] { fetch_worker(conn, remote, ""); });
             for (auto& wc : extra_conns) {
@@ -2708,8 +2745,7 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                 {
                     std::unique_lock<std::mutex> lk(mtx);
                     cv.wait(lk, [&] {
-                        return failed.load(std::memory_order_relaxed) ||
-                               buffered.count(accept_h) > 0;
+                        return sched.aborted || buffered.count(accept_h) > 0;
                     });
                     auto it = buffered.find(accept_h);
                     if (it == buffered.end()) {
@@ -2720,11 +2756,6 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                     buffered.erase(it);
                 }
                 cv.notify_all();
-                if (!res.ok || res.blocks.empty()) {
-                    err = res.err.empty() ? std::string("parallel fetch failed") : res.err;
-                    sync_failed = true;
-                    break;
-                }
                 for (auto& b : res.blocks) {
                     if (accept_one(b, accept_h) != 0) {
                         sync_failed = true;
@@ -2733,16 +2764,16 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
                     ++accept_h;
                 }
             }
-            failed.store(true, std::memory_order_relaxed);
-            cv.notify_all();
-            for (auto& t : workers) t.join();
-            if (sync_failed) {
-                if (err.empty()) {
-                    std::lock_guard<std::mutex> lk(mtx);
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                sched.aborted = true;
+                if (sync_failed && err.empty()) {
                     err = first_err.empty() ? std::string("parallel fetch failed") : first_err;
                 }
-                return false;
             }
+            cv.notify_all();
+            for (auto& t : workers) t.join();
+            if (sync_failed) return false;
         }
         if (headers.size() < 2000) break;
     }
@@ -2852,21 +2883,29 @@ static bool sync_from_peer(const std::string& host, uint16_t port, NodeContext& 
 
 
 // ---------------------------------------------------------------------------
-// F79 mining-pool relay (v1: job distribution + full-solution submit, no
-// share accounting). poolserve holds a node + wallet, builds templates
+// F79 mining-pool relay (job distribution + full-solution submit); F81
+// adds share accounting: miners also submit low-difficulty shares
+// (share target = block target << 16 bits, kPoolShare) and the pool
+// counts them per connection. poolserve holds a node + wallet, builds templates
 // from its mempool, and broadcasts them to connected poolmine workers
 // under a dedicated framing magic. Workers search (GPU when available,
 // CPU PowSearcher otherwise) and submit winning nonces; the pool
 // re-verifies PoW and accepts through the normal persist path, so a
 // worker can waste work but never inject an invalid block. The pool
 // channel is unauthenticated in v1 — run it on a trusted network; the
-// PoW check is the security boundary for block validity.
+// PoW check is the security boundary for block validity. A share counts
+// only if its reconstructed header meets the share target; a share meeting
+// the block target is treated exactly like a block submit.
 // ---------------------------------------------------------------------------
 constexpr uint32_t kPoolMagic = 0x4C4F4F50u; // "POOL" framing domain
 
 struct PoolMinerConn {
     std::unique_ptr<TcpConnection> conn;
     std::mutex send_mtx;
+    // F81 share accounting; touched only by this miner's thread.
+    uint64_t shares_accepted = 0;
+    uint64_t shares_rejected = 0;
+    uint64_t blocks_accepted = 0;
 };
 
 struct PoolServeState {
@@ -2941,7 +2980,7 @@ static int cmd_poolserve(uint16_t port, const std::string& storage_path,
     }
     pool_make_job(*st);
     std::cout << "poolserve: listening port=" << port << " height=" << st->node.chain_height()
-              << " (pool relay v1, unauthenticated — trusted network only)\n";
+              << " (pool relay v2 shares, unauthenticated — trusted network only)\n";
     while (!g_shutdown) {
         auto miner = std::make_shared<PoolMinerConn>();
         miner->conn = std::make_unique<TcpConnection>();
@@ -2972,7 +3011,8 @@ static int cmd_poolserve(uint16_t port, const std::string& storage_path,
                 NetMessage msg;
                 std::string rerr;
                 if (!miner->conn->recv_message(msg, rerr)) break;
-                if (msg.type != NetMessageType::kPoolSubmit) continue;
+                const bool is_share = msg.type == NetMessageType::kPoolShare;
+                if (!is_share && msg.type != NetMessageType::kPoolSubmit) continue;
                 uint64_t height = 0;
                 uint64_t nonce = 0;
                 bool okp = msg.payload.size() == 16;
@@ -2985,7 +3025,10 @@ static int cmd_poolserve(uint16_t port, const std::string& storage_path,
                         okp = false;
                     }
                 }
-                bool accepted = false;
+                // F81: ack codes 1 = block accepted, 2 = share accepted,
+                // 0 = rejected. A share meeting the block target takes the
+                // exact block-submit path.
+                uint8_t ack_code = 0;
                 if (okp) {
                     Block job;
                     uint64_t job_h = 0;
@@ -2996,24 +3039,37 @@ static int cmd_poolserve(uint16_t port, const std::string& storage_path,
                     }
                     if (height == job_h) {
                         job.header.nonce = nonce;
-                        if (hash_meets_target(job.header.hash(), job.header.target)) {
+                        const Hash512 h = job.header.hash();
+                        if (hash_meets_target(h, job.header.target)) {
                             std::string aerr;
-                            accepted = st->node.accept_block_persist(job, 0, aerr);
-                            if (accepted) {
+                            if (st->node.accept_block_persist(job, 0, aerr)) {
+                                ack_code = 1;
+                                ++miner->blocks_accepted;
                                 std::cout << "poolserve: accepted block height=" << height
                                           << " nonce=" << nonce << "\n";
+                            }
+                        } else if (is_share && meets_share_target(h, job.header.target)) {
+                            ack_code = 2;
+                            ++miner->shares_accepted;
+                            if (miner->shares_accepted % 100 == 0) {
+                                std::cout << "poolserve: miner shares=" << miner->shares_accepted
+                                          << " blocks=" << miner->blocks_accepted << "\n";
                             }
                         }
                     }
                 }
+                if (ack_code == 0 && is_share) ++miner->shares_rejected;
                 {
                     std::lock_guard<std::mutex> slk(miner->send_mtx);
                     std::string serr;
-                    Bytes ack{static_cast<uint8_t>(accepted ? 1 : 0)};
+                    Bytes ack{ack_code};
                     (void)send_net_message(*miner->conn, NetMessageType::kPoolAck, ack, serr);
                 }
-                if (accepted) pool_make_job(*st);
+                if (ack_code == 1) pool_make_job(*st);
             }
+            std::cout << "poolserve: miner disconnect shares=" << miner->shares_accepted
+                      << " blocks=" << miner->blocks_accepted
+                      << " rejected=" << miner->shares_rejected << "\n";
             {
                 std::lock_guard<std::mutex> lk(st->miners_mtx);
                 auto& v = st->miners;
@@ -3032,6 +3088,10 @@ static int cmd_poolmine(const std::string& host, uint16_t port) {
         return 1;
     }
     conn.set_network_magic(kPoolMagic);
+    // F81: share counter + rate-limit window are session-scoped (not per
+    // job), so the 1-per-2s limit holds across job switches.
+    uint64_t accepted_shares = 0;
+    auto last_share = std::chrono::steady_clock::now() - std::chrono::seconds(2);
     std::cout << "poolmine: connected " << host << ":" << port
               << (gpu_miner_available() ? " (GPU search)" : " (CPU search)") << "\n";
     while (!g_shutdown) {
@@ -3053,10 +3113,54 @@ static int cmd_poolmine(const std::string& host, uint16_t port) {
             okp = false;
         }
         if (!okp || job.transactions.empty()) continue;
+        // F81 share submission: at most one share per 2s window, checked
+        // at chunk boundaries (GPU) or per nonce (CPU). The ack read is
+        // blocking (one message): 2 = share counted, 1 = it was a block,
+        // 0 = rejected. Shares never delay block submission: block
+        // candidates are always checked first.
+        const Target share_target = share_target_for(job.header.target);
+        auto share_rate_ok = [&] {
+            return std::chrono::steady_clock::now() - last_share >= std::chrono::seconds(2);
+        };
+        auto submit_share = [&](uint64_t n) -> int {
+            Writer w;
+            w.u64(height);
+            w.u64(n);
+            if (!send_net_message(conn, NetMessageType::kPoolShare, w.take(), err)) return -1;
+            last_share = std::chrono::steady_clock::now();
+            NetMessage ack;
+            if (!conn.recv_message(ack, err)) return -1;
+            if (ack.type != NetMessageType::kPoolAck || ack.payload.empty()) return 0;
+            return ack.payload[0];
+        };
         uint64_t nonce = 0;
         bool found = false;
+        bool block_via_share = false;
         if (gpu_miner_available()) {
             for (uint64_t off = 0;; off += (1ull << 24)) {
+                // Share scan first when the rate window allows: GPU chunks
+                // are huge (16M nonces), so a block-first scan of the whole
+                // chunk would almost always find the block before any share
+                // candidate is ever considered.
+                if (share_rate_ok()) {
+                    uint64_t snonce = 0;
+                    if (gpu_search_range_for_target(job.header, share_target, off,
+                                                    1ull << 24, nullptr, &snonce)) {
+                        const int ack = submit_share(snonce);
+                        if (ack < 0) return 1;
+                        if (ack == 2) {
+                            ++accepted_shares;
+                            if (accepted_shares % 100 == 0) {
+                                std::cout << "poolmine: shares=" << accepted_shares << "\n";
+                            }
+                        } else if (ack == 1) {
+                            nonce = snonce;
+                            found = true;
+                            block_via_share = true;
+                            break;
+                        }
+                    }
+                }
                 if (gpu_search_range(job.header, off, 1ull << 24, nullptr, &nonce)) {
                     found = true;
                     break;
@@ -3070,9 +3174,32 @@ static int cmd_poolmine(const std::string& host, uint16_t port) {
                     found = true;
                     break;
                 }
+                if (share_rate_ok() && ps.try_nonce_with_target(n, share_target)) {
+                    const int ack = submit_share(n);
+                    if (ack < 0) return 1;
+                    if (ack == 2) {
+                        ++accepted_shares;
+                        if (accepted_shares % 100 == 0) {
+                            std::cout << "poolmine: shares=" << accepted_shares << "\n";
+                        }
+                        continue;
+                    }
+                    if (ack == 1) { // share turned out to be a block
+                        nonce = n;
+                        found = true;
+                        block_via_share = true;
+                        break;
+                    }
+                    // ack 0: rejected share; keep searching
+                }
             }
         }
         if (!found) continue;
+        if (block_via_share) {
+            std::cout << "poolmine: submitted height=" << height << " nonce=" << nonce
+                      << " result=accepted (via share)\n";
+            continue;
+        }
         Writer w;
         w.u64(height);
         w.u64(nonce);

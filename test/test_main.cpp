@@ -25,6 +25,7 @@
 #include "mempool/txmempool.h"
 #include "net/iblt.h"
 #include "net/sync_tuning.h"
+#include "net/sync_scheduler.h"
 #include "net/protocol.h"
 #include "node/blockstorage.h"
 #include "rpc/server.h"
@@ -2983,6 +2984,161 @@ static void test_f70_revealed_keys() {
 
 // F71: GPU PoW search agreement with the canonical CPU hash. Skipped
 // (vacuously) on hosts without a usable OpenCL GPU — CI included.
+// F81: pool share accounting helpers — share_target_for byte mapping,
+// meets_share_target boundary, PowSearcher/GPU target override equivalence.
+static void test_f81_pool_shares() {
+    // share_target_for: max target -> first 62 bytes 0xff, last two zero.
+    {
+        Target st = share_target_for(max_target());
+        for (size_t i = 0; i < 62; ++i) CHECK(st[i] == 0xff);
+        CHECK(st[62] == 0 && st[63] == 0);
+    }
+    // Zero stays zero.
+    {
+        Target z{};
+        CHECK(share_target_for(z) == z);
+    }
+    // Mid target with known bytes shifts left 16 bits: byte i <- old i+2.
+    {
+        Target t{};
+        for (size_t i = 0; i < t.size(); ++i) t[i] = static_cast<uint8_t>(i);
+        Target st = share_target_for(t);
+        for (size_t i = 0; i + 2 < st.size(); ++i) CHECK(st[i] == t[i + 2]);
+        CHECK(st[62] == 0 && st[63] == 0);
+    }
+    // Boundary: hash == share target meets; share target + 1 does not.
+    {
+        Target block_t{};
+        for (size_t i = 0; i < block_t.size(); ++i)
+            block_t[i] = static_cast<uint8_t>(0x10 + i);
+        Hash512 at = share_target_for(block_t);
+        CHECK(meets_share_target(at, block_t));
+        Hash512 above = at;
+        for (int i = 63; i >= 0; --i) {
+            if (above[static_cast<size_t>(i)] < 0xff) {
+                ++above[static_cast<size_t>(i)];
+                break;
+            }
+            above[static_cast<size_t>(i)] = 0;
+        }
+        CHECK(!meets_share_target(above, block_t));
+        // And a hash exactly at the block target does NOT meet the share
+        // target (shares are strictly harder than the boundary above? no:
+        // share target >= block target after <<16 except wrap; here the
+        // block target's top bytes make share_target > block target, so a
+        // hash at the block target DOES meet the share target).
+        CHECK(meets_share_target(block_t, block_t));
+    }
+    // PowSearcher::try_nonce_with_target must equal the canonical verdict.
+    {
+        BlockHeader h;
+        h.version = kBlockVersion1;
+        h.previous_hash.fill(0x33);
+        h.merkle_root.fill(0x44);
+        h.timestamp = 123456789;
+        h.tx_count = 1;
+        h.target = max_target();
+        h.target[0] = 0x0f;
+        h.target[1] = 0x00;
+        h.target[2] = 0x00;
+        PowSearcher ps(h);
+        const Target share_t = share_target_for(h.target);
+        for (uint64_t n = 0; n < 500; ++n) {
+            BlockHeader hn = h;
+            hn.nonce = n;
+            const Hash512 dig = hn.hash();
+            CHECK(ps.try_nonce_with_target(n, share_t) ==
+                  hash_meets_target(dig, share_t));
+            CHECK(ps.try_nonce_with_target(n, h.target) ==
+                  hash_meets_target(dig, h.target));
+            CHECK(ps.try_nonce(n) == ps.try_nonce_with_target(n, h.target));
+        }
+    }
+    // GPU override search (when a GPU is present): found nonce must meet
+    // the compare target canonically under the ORIGINAL header.
+    if (gpu_miner_available()) {
+        BlockHeader h;
+        h.version = kBlockVersion1;
+        h.previous_hash.fill(0x55);
+        h.merkle_root.fill(0x66);
+        h.timestamp = 987654321;
+        h.tx_count = 1;
+        h.target.fill(0xff);
+        h.target[0] = 0x00;
+        h.target[1] = 0x00; // ~2M attempts expected
+        const Target share_t = share_target_for(h.target);
+        uint64_t fn = 0;
+        const bool found = gpu_search_range_for_target(h, share_t, 0, 8000000, nullptr, &fn);
+        if (found) {
+            BlockHeader hn = h;
+            hn.nonce = fn;
+            CHECK(hash_meets_target(hn.hash(), share_t));
+            CHECK(hn.target == h.target);
+        }
+    }
+}
+
+// F81: SyncChunkScheduler retry semantics (claim order, retry priority,
+// attempt exhaustion, hand-back, worker retirement, done).
+static void test_f81_sync_scheduler() {
+    SyncChunkScheduler sch;
+    sch.init(100, 199, 2); // chunks start 100,116,...,196
+    uint64_t h0 = 0;
+    CHECK(sch.claim(h0, true) && h0 == 100);
+    CHECK(sch.claim(h0, true) && h0 == 116);
+    // Fail chunk 100 once: requeued, no abort; next claim retries it first.
+    CHECK(!sch.chunk_failed(100));
+    CHECK(sch.claim(h0, true) && h0 == 100);
+    // Hand-back (foreign height cap) does not consume an attempt.
+    sch.chunk_handed_back(100);
+    CHECK(sch.claim(h0, true) && h0 == 100);
+    sch.chunk_succeeded(100);
+    sch.chunk_succeeded(116);
+    CHECK(sch.failures.empty());
+    // Claim rest; retries exhausted at max_attempts (3) aborts the round.
+    CHECK(sch.claim(h0, true) && h0 == 132);
+    CHECK(!sch.chunk_failed(132));
+    CHECK(sch.claim(h0, true) && h0 == 132);
+    CHECK(!sch.chunk_failed(132));
+    CHECK(sch.claim(h0, true) && h0 == 132);
+    CHECK(sch.chunk_failed(132));
+    CHECK(sch.aborted);
+    CHECK(!sch.claim(h0, true));
+
+    // Worker retirement: last live worker retiring with work outstanding aborts.
+    SyncChunkScheduler sch2;
+    sch2.init(0, 47, 2);
+    CHECK(sch2.claim(h0, true) && h0 == 0);
+    CHECK(!sch2.chunk_failed(0)); // requeued for the other worker
+    sch2.worker_retired();        // 1 live remains
+    CHECK(!sch2.aborted);
+    sch2.worker_retired();        // 0 live, chunk 0 retry + rest outstanding
+    CHECK(sch2.aborted);
+
+    // done() only when everything claimed and settled.
+    SyncChunkScheduler sch3;
+    sch3.init(0, 31, 1); // chunks 0, 16
+    CHECK(!sch3.done());
+    CHECK(sch3.claim(h0, true) && h0 == 0);
+    CHECK(!sch3.done());
+    sch3.chunk_succeeded(0);
+    CHECK(!sch3.done());
+    CHECK(sch3.claim(h0, true) && h0 == 16);
+    sch3.chunk_succeeded(16);
+    CHECK(sch3.done());
+    CHECK(!sch3.claim(h0, true));
+    // Buffer-bound gating: allow_new=false blocks fresh claims but not retries.
+    SyncChunkScheduler sch4;
+    sch4.init(0, 31, 2);
+    CHECK(sch4.claim(h0, true) && h0 == 0);
+    CHECK(!sch4.chunk_failed(0));
+    CHECK(sch4.claimable(false));
+    CHECK(sch4.claim(h0, false) && h0 == 0);
+    sch4.chunk_succeeded(0);
+    CHECK(!sch4.claimable(false)); // next chunk 16 exists but allow_new=false
+    CHECK(sch4.claimable(true));
+}
+
 static void test_f71_gpu_miner() {
     if (!gpu_miner_available()) return;
     BlockHeader h;
@@ -4784,6 +4940,8 @@ int main() {
     test_f69_pq_capacity();
     test_f70_revealed_keys();
     test_f71_gpu_miner();
+    test_f81_pool_shares();
+    test_f81_sync_scheduler();
     test_f72_fee_market();
     test_f73_iblt();
     test_tx_orphan_pool();

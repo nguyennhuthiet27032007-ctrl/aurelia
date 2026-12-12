@@ -79,15 +79,16 @@ enum class NetMessageType : uint16_t {
     kSketchReq = 26,
     kSketch = 27,
     kSketchBack = 28,
-    // Mining-pool relay (F79): poolserve/poolmine framing lives under a
-    // DIFFERENT network magic (see main.cpp kPoolMagic), so these types
-    // never collide with peer traffic. Job payload: u64 height ||
-    // encode_block_payload(template). Submit payload: u64 height ||
-    // u64 nonce. Ack payload: u8 (1 accepted / 0 rejected). v1 has no
-    // share accounting — full solutions only.
+    // Mining-pool relay (F79, shares F81): poolserve/poolmine framing
+    // lives under a DIFFERENT network magic (see main.cpp kPoolMagic),
+    // so these types never collide with peer traffic. Job payload:
+    // u64 height || encode_block_payload(template). Submit/share
+    // payload: u64 height || u64 nonce. Ack payload: u8 (1 = block
+    // accepted, 2 = share accepted (F81), 0 = rejected).
     kPoolJob = 40,
     kPoolSubmit = 41,
     kPoolAck = 42,
+    kPoolShare = 43,
 };
 
 struct NetMessage {

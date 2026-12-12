@@ -628,15 +628,16 @@ struct GpuCtx {
 
 bool launch_search(GpuCtx& g, const BlockHeader& tmpl, uint64_t begin, uint64_t count,
                    const std::atomic<bool>* abort_flag, uint64_t* found_nonce,
-                   uint64_t* tried_out) {
+                   const Target* compare_target, uint64_t* tried_out) {
     uint64_t state[25];
     prefix_state(tmpl, state);
     cl_int err = CL_SUCCESS;
     cl_mem state_buf = g.create_buffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
                                        sizeof(state), state, &err);
     if (!state_buf) return false;
+    const Target& cmp_target = compare_target ? *compare_target : tmpl.target;
     cl_mem target_buf = g.create_buffer(g.ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, 64,
-                                        const_cast<uint8_t*>(tmpl.target.data()), &err);
+                                        const_cast<uint8_t*>(cmp_target.data()), &err);
     if (!target_buf) {
         g.release_mem(state_buf);
         return false;
@@ -831,7 +832,7 @@ std::unique_ptr<GpuCtx> build_ctx() {
         th.target[0] = 0x00;
         th.target[1] = 0x00;
         uint64_t found_nonce = 0;
-        const bool found = launch_search(*g, th, 0, 2000000, nullptr, &found_nonce, nullptr);
+        const bool found = launch_search(*g, th, 0, 2000000, nullptr, &found_nonce, nullptr, nullptr);
         bool canon_ok = false;
         if (found) {
             BlockHeader hn = th;
@@ -873,7 +874,17 @@ bool gpu_search_range(const BlockHeader& tmpl, uint64_t begin, uint64_t count,
                       const std::atomic<bool>* abort_flag, uint64_t* found_nonce) {
     GpuCtx* g = gpu_ctx();
     if (!g) return false;
-    return launch_search(*g, tmpl, begin, count, abort_flag, found_nonce, nullptr);
+    return launch_search(*g, tmpl, begin, count, abort_flag, found_nonce, nullptr, nullptr);
+}
+
+bool gpu_search_range_for_target(const BlockHeader& tmpl, const Target& compare_target,
+                                 uint64_t begin, uint64_t count,
+                                 const std::atomic<bool>* abort_flag,
+                                 uint64_t* found_nonce) {
+    GpuCtx* g = gpu_ctx();
+    if (!g) return false;
+    return launch_search(*g, tmpl, begin, count, abort_flag, found_nonce, &compare_target,
+                         nullptr);
 }
 
 } // namespace aurelia
@@ -885,6 +896,10 @@ bool gpu_miner_available() { return false; }
 const char* gpu_miner_device_name() { return ""; }
 bool gpu_search_range(const BlockHeader&, uint64_t, uint64_t, const std::atomic<bool>*,
                       uint64_t*) {
+    return false;
+}
+bool gpu_search_range_for_target(const BlockHeader&, const Target&, uint64_t, uint64_t,
+                                 const std::atomic<bool>*, uint64_t*) {
     return false;
 }
 } // namespace aurelia

@@ -116,13 +116,27 @@ PowSearcher::PowSearcher(const BlockHeader& tmpl)
     impl_->hasher.reset(prefix.data(), prefix.size());
 }
 
-bool PowSearcher::try_nonce(uint64_t nonce) {
+Target share_target_for(const Target& block_target) {
+    Target t{};
+    for (size_t i = 0; i + 2 < t.size(); ++i) t[i] = block_target[i + 2];
+    return t; // t[62], t[63] stay zero
+}
+
+bool meets_share_target(const Hash512& hash, const Target& block_target) {
+    return compare_target_hash(hash, share_target_for(block_target)) <= 0;
+}
+
+bool PowSearcher::try_nonce_with_target(uint64_t nonce, const Target& target) {
     uint8_t suffix[12];
     for (int i = 0; i < 8; ++i) suffix[i] = static_cast<uint8_t>(nonce >> (8 * i));
     const uint32_t tc = header_.tx_count;
     for (int i = 0; i < 4; ++i) suffix[8 + i] = static_cast<uint8_t>(tc >> (8 * i));
     const Hash512 digest = impl_->hasher.digest_with_suffix(suffix, sizeof(suffix));
-    return hash_meets_target(digest, header_.target);
+    return hash_meets_target(digest, target);
+}
+
+bool PowSearcher::try_nonce(uint64_t nonce) {
+    return try_nonce_with_target(nonce, header_.target);
 }
 
 bool mine_block(const ConsensusParams& params, ChainState& chain,

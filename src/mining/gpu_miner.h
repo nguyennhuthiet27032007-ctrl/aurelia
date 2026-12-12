@@ -26,4 +26,13 @@ const char* gpu_miner_device_name();
 bool gpu_search_range(const BlockHeader& tmpl, uint64_t begin, uint64_t count,
                       const std::atomic<bool>* abort_flag, uint64_t* found_nonce);
 
+// F81: same scan, but the canonical hash is compared against an
+// explicit target (e.g. the pool share target) instead of
+// tmpl.target. The hashed prefix still comes from tmpl verbatim, so
+// found nonces remain valid for the original header.
+bool gpu_search_range_for_target(const BlockHeader& tmpl, const Target& compare_target,
+                                 uint64_t begin, uint64_t count,
+                                 const std::atomic<bool>* abort_flag,
+                                 uint64_t* found_nonce);
+
 } // namespace aurelia
