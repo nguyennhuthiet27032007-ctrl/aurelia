@@ -94,12 +94,32 @@ DoctorReport diagnose_storage(const std::string& storage_path, const ConsensusPa
                                             scratch.tip_chainwork(), scratch.utxo(),
                                             scratch.revealed_keys(), scratch.spent_key_images(),
                                             serr)) {
-                rep.repaired = true;
-                rep.snapshot_present = true;
-                rep.snapshot_loads = true;
-                rep.snapshot_matches_replay = true;
-                rep.snapshot_height = scratch.height();
-                rep.snapshot_err.clear();
+                // F86 safe-repair invariant: never trust the just-written
+                // snapshot. Reload it and require exact equality with the
+                // replayed state before reporting success; on mismatch the
+                // previous snapshot remains the loader's fallback.
+                uint64_t vi = 0;
+                BlockHeader vh;
+                BigUInt vw;
+                CoinsView vutxo;
+                RevealedKeys vrevealed;
+                std::set<Bytes> vimages;
+                std::string verr;
+                const bool verified =
+                    storage.load_utxo_snapshot(vi, vh, vw, vutxo, vrevealed, vimages, verr) &&
+                    vh.hash() == scratch.tip().header.hash() && coins_equal(vutxo, scratch.utxo()) &&
+                    vrevealed == scratch.revealed_keys() && vimages == scratch.spent_key_images();
+                if (!verified) {
+                    rep.repair_err = "post-repair verification failed: " +
+                                     (verr.empty() ? std::string("state mismatch") : verr);
+                } else {
+                    rep.repaired = true;
+                    rep.snapshot_present = true;
+                    rep.snapshot_loads = true;
+                    rep.snapshot_matches_replay = true;
+                    rep.snapshot_height = scratch.height();
+                    rep.snapshot_err.clear();
+                }
             } else {
                 rep.repair_err = serr;
             }

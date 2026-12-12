@@ -318,3 +318,16 @@ Full report: `docs/F85_SELF_REPAIR_REPORT.md`. Suite 15.210 checks.
   execution if unhealthy.
 - Version bumped to 1.0.0-rc1; testnet launch runbook prepared
   (parameters still PROPOSED pending owner freeze approval).
+
+## F86 update (self-defense + safe self-upgrade, main)
+
+Full report: `docs/F86_SELF_DEFENSE_REPORT.md`. Suite 15.226 checks.
+
+- Startup self-repair: manifest mismatch discards the snapshot and
+  replays history (fail-closed only when bodies are pruned);
+  doctor repairs are reload-verified before being trusted.
+- Invalid-block spam now strikes toward IP bans; peer/dial/miner
+  threads sit behind exception firewalls.
+- `scripts/self_upgrade.sh`: checksum (+optional GPG) verified,
+  downgrade-refusing, backup/swap/smoke-test/rollback binary
+  upgrades; storage never touched. `aurelia version` added.

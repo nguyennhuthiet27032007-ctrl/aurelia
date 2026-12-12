@@ -3556,7 +3556,8 @@ static void test_snapshot_manifest_startup_gate() {
         CHECK(node.initialize_with_storage(path, err));
         CHECK(node.chain().height() == 3);
     }
-    // Height tampered + checksum recomputed: reopen must refuse.
+    // Height tampered + checksum recomputed: F86 self-repair discards the
+    // snapshot and replays full history instead of refusing to start.
     {
         std::string text = good_manifest;
         const size_t hpos = text.find("height=");
@@ -3570,16 +3571,17 @@ static void test_snapshot_manifest_startup_gate() {
         out << body + "checksum=" + hex_encode(sum) + "\n";
         out.close();
         NodeContext node(params());
-        CHECK(!node.initialize_with_storage(path, err));
-        CHECK(err.find("manifest") != std::string::npos);
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
     }
-    // Unparseable manifest: reopen must refuse.
+    // Unparseable manifest: self-repair replays history and starts.
     {
         std::ofstream out(mpath, std::ios::binary | std::ios::trunc);
         out << "height=99\n";
         out.close();
         NodeContext node(params());
-        CHECK(!node.initialize_with_storage(path, err));
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
     }
     // Manifest removed entirely: documented remedy path — startup trusts
     // the LevelDB snapshot alone and succeeds.
@@ -4202,6 +4204,65 @@ static void test_parallel_block_validation() {
 // F84: ring signatures (MLSAG) for sender anonymity on v4 CT coins,
 // plus the spent-key-image registry rejection.
 // F85: self-repair — doctor diagnosis/repair and mempool revalidation.
+// F86: safe self-repair at startup — a corrupt/stale snapshot manifest
+// must not brick the node: with bodies retained it discards the
+// snapshot and replays full history instead of trusting it.
+static void test_f86_manifest_self_repair() {
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice.has_value());
+    const char* path = "build/test_f86_manifest.aub";
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::remove(std::string(path) + ".snapshot", ec);
+        std::filesystem::remove(std::string(path) + ".mmr", ec);
+        std::filesystem::remove(std::string(path) + ".smt", ec);
+    }
+    Hash512 tip_before;
+    {
+        NodeContext node(params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+        for (int i = 0; i < 3; ++i) {
+            Block block;
+            CHECK(mine_block(params(), node.chain(), alice->locking_script, {},
+                             timestamp_for(node.chain(), node.chain().height() + 1), 0, 1000000,
+                             block, err));
+            CHECK(node.accept_block_persist(block, kNow, err));
+        }
+        CHECK(node.snapshot_tip(err));
+        tip_before = node.chain().tip_hash();
+    }
+    // Corrupt the manifest sidecar (flip bytes in the middle).
+    {
+        const std::string mpath = std::string(path) + ".snapshot";
+        std::ifstream in(mpath, std::ios::binary);
+        CHECK(in.good());
+        std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        CHECK(bytes.size() > 32);
+        bytes[bytes.size() / 2] ^= 0xff;
+        std::ofstream out(mpath, std::ios::binary | std::ios::trunc);
+        out << bytes;
+    }
+    // Startup self-repairs: initialization succeeds via full replay and
+    // lands on exactly the same tip.
+    {
+        NodeContext node(params());
+        std::string err;
+        CHECK(node.initialize_with_storage(path, err));
+        CHECK(node.chain().height() == 3);
+        CHECK(node.chain().tip_hash() == tip_before);
+        CHECK(node.chain().utxo().size() == 3);
+    }
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::remove(std::string(path) + ".snapshot", ec);
+        std::filesystem::remove(std::string(path) + ".mmr", ec);
+        std::filesystem::remove(std::string(path) + ".smt", ec);
+    }
+}
+
 static void test_f85_doctor_and_revalidate() {
     auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
     CHECK(alice.has_value());
@@ -5830,6 +5891,7 @@ int main() {
     test_f83_confidential_transactions();
     test_f84_ring_signatures();
     test_f85_doctor_and_revalidate();
+    test_f86_manifest_self_repair();
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();

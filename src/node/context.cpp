@@ -84,7 +84,7 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
     RevealedKeys snap_revealed;
     std::set<Bytes> snap_key_images;
     std::string snap_err;
-    const bool have_snapshot = storage_.load_utxo_snapshot(snap_index, snap_header, snap_work,
+    bool have_snapshot = storage_.load_utxo_snapshot(snap_index, snap_header, snap_work,
                                                            snap_utxo, snap_revealed, snap_key_images,
                                                            snap_err);
     uint64_t skip_through = 0;
@@ -112,49 +112,82 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
             std::error_code mec;
             if (std::filesystem::exists(mpath, mec)) {
                 SnapshotManifest mf;
-                if (!read_snapshot_manifest_file(mpath, mf, err)) return false;
+                std::string merr;
+                bool manifest_bad = false;
+                std::string bad_field;
                 auto mmismatch = [&](const char* field) {
-                    err = std::string("snapshot manifest mismatch on field: ") + field;
+                    if (!manifest_bad) {
+                        manifest_bad = true;
+                        bad_field = field;
+                    }
                     return false;
                 };
-                if (mf.network_name != chain_.params().network_name)
-                    return mmismatch("network");
-                if (mf.chain_id != chain_.params().chain_id) return mmismatch("chain_id");
-                if (mf.height != snap_index + 1) return mmismatch("height");
-                if (mf.block_hash != tip_block.header.hash()) return mmismatch("block_hash");
-                if (mf.utxo_count != snap_utxo.size()) return mmismatch("utxo_count");
-                // MMR root is append-order dependent (incremental maintenance
-                // vs map-order rebuild differ), so compare against the
-                // persisted .mmr accumulator written alongside the snapshot
-                // (same source as the manifest), when present and loadable.
-                // SMT roots are order-independent (canonical key tree), so a
-                // rebuild from the snapshot UTXO set is a sound comparison.
-                {
+                if (!read_snapshot_manifest_file(mpath, mf, merr)) {
+                    manifest_bad = true;
+                    bad_field = "unparseable";
+                }
+                if (!manifest_bad && mf.network_name != chain_.params().network_name)
+                    mmismatch("network");
+                if (!manifest_bad && mf.chain_id != chain_.params().chain_id) mmismatch("chain_id");
+                if (!manifest_bad && mf.height != snap_index + 1) mmismatch("height");
+                if (!manifest_bad && mf.block_hash != tip_block.header.hash()) mmismatch("block_hash");
+                if (!manifest_bad && mf.utxo_count != snap_utxo.size()) mmismatch("utxo_count");
+                if (!manifest_bad) {
                     const std::string mmr_path = path + ".mmr";
                     std::error_code mec2;
                     if (std::filesystem::exists(mmr_path, mec2)) {
                         UtxoAccumulator persisted;
-                        std::string merr;
-                        if (persisted.load_from_file(mmr_path, merr) &&
+                        std::string merr2;
+                        if (persisted.load_from_file(mmr_path, merr2) &&
                             persisted.utxo_root() != mf.mmr_utxo_root) {
-                            return mmismatch("mmr_utxo_root");
+                            mmismatch("mmr_utxo_root");
                         }
                     }
                 }
-                if (snap_utxo.size() <= 100000) {
+                if (!manifest_bad && snap_utxo.size() <= 100000) {
                     SparseMerkleTree tmp_smt;
                     tmp_smt.rebuild(snap_utxo);
-                    if (tmp_smt.root() != mf.smt_root) return mmismatch("smt_root");
+                    if (tmp_smt.root() != mf.smt_root) mmismatch("smt_root");
+                }
+                if (manifest_bad) {
+                    // F86 self-repair: a stale/forged manifest must not brick
+                    // the node. With bodies retained, discard the snapshot
+                    // and replay full history below (the snapshot's own
+                    // checksum may be intact while its sidecar is not, and
+                    // vice versa). With pruned bodies there is nothing safe
+                    // to replay from, so fail closed as before.
+                    if (prune_through != 0) {
+                        err = "snapshot manifest mismatch on field: " + bad_field +
+                              " (block bodies pruned; cannot self-repair)";
+                        return false;
+                    }
+                    std::cerr << "warning: snapshot manifest mismatch on field: " << bad_field
+                              << "; discarding snapshot and replaying full history (self-repair)\n";
+                    err.clear();
+                    have_snapshot = false;
                 }
             }
         }
-        if (!chain_.initialize_from_snapshot(static_cast<uint32_t>(snap_index + 1), tip_block,
-                                              snap_work, std::move(snap_utxo),
-                                              std::move(snap_revealed), err, &snap_key_images)) {
-            return false;
+        if (have_snapshot) {
+            if (!chain_.initialize_from_snapshot(static_cast<uint32_t>(snap_index + 1), tip_block,
+                                                  snap_work, std::move(snap_utxo),
+                                                  std::move(snap_revealed), err,
+                                                  &snap_key_images)) {
+                return false;
+            }
+            skip_through = snap_index;
+            have_skip = true;
+        } else {
+            if (prune_through != 0 && !snap_err.empty()) {
+                err = "UTXO snapshot corrupt and block bodies pruned: " + snap_err;
+                return false;
+            }
+            if (prune_through != 0) {
+                err = "block bodies pruned without UTXO snapshot";
+                return false;
+            }
+            if (!chain_.initialize(err)) return false;
         }
-        skip_through = snap_index;
-        have_skip = true;
     } else {
         if (prune_through != 0 && !snap_err.empty()) {
             err = "UTXO snapshot corrupt and block bodies pruned: " + snap_err;

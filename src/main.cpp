@@ -145,7 +145,9 @@ static void print_usage(const char* argv0) {
               << "  " << argv0 << " poolserve <port> <storage> <wallet> [password]\n"
               << "  " << argv0 << " poolmine <host> <port>\n"
               << "  " << argv0 << " snapshot export <storage> <outdir>\n"
-              << "  " << argv0 << " snapshot import <bundle_dir> <storage>\n";
+              << "  " << argv0 << " snapshot import <bundle_dir> <storage>\n"
+              << "  " << argv0 << " doctor <storage> [--repair]\n"
+              << "  " << argv0 << " version\n";
 }
 
 static int cmd_utxodigest(const std::string& storage_path) {
@@ -527,7 +529,17 @@ static void book_spawn_dial(const std::shared_ptr<PeerBookState>& book, const st
         book->states[entry] = PeerState::Connecting;
         ++book->outbound;
     }
-    std::thread([book, host, sport]() { dial_peer_loop(book, host, sport); }).detach();
+    std::thread([book, host, sport]() {
+        // F86 exception firewall (see serve loop): a throwing sync round
+        // must never take the process down; the loop re-dials shortly.
+        try {
+            dial_peer_loop(book, host, sport);
+        } catch (const std::exception& e) {
+            std::cerr << "dial loop exception (" << host << "): " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "dial loop unknown exception (" << host << ")\n";
+        }
+    }).detach();
 }
 
 // Adds "host:port" to the book if new/valid, optionally persists immediately
@@ -757,6 +769,9 @@ static void handle_peer(TcpConnection& conn, const ConsensusParams& params, Node
             if (!node.accept_block_persist(block, now, err)) {
                 if (err.find("duplicate") != std::string::npos) continue;
                 std::cerr << "reject block: " << err << "\n";
+                // F86: repeated invalid blocks count toward an IP ban --
+                // disconnect-only let an attacker reconnect and resend.
+                ip_note_handshake_failure(conn.peer_address());
                 break;
             }
             std::cout << "height=" << node.chain_height() << "\n";
@@ -1244,7 +1259,17 @@ static int cmd_serve(uint16_t port_arg, const std::string& storage_path) {
             continue;
         }
         std::thread([conn, &params, node_ptr, book, peer_ip]() {
-            handle_peer(*conn, params, *node_ptr, book);
+            // F86 exception firewall: no exception from untrusted peer
+            // traffic may escape a peer thread (process stability).
+            try {
+                handle_peer(*conn, params, *node_ptr, book);
+            } catch (const std::exception& e) {
+                std::cerr << "peer handler exception (" << peer_ip << "): " << e.what() << "\n";
+                ip_note_handshake_failure(peer_ip);
+            } catch (...) {
+                std::cerr << "peer handler unknown exception (" << peer_ip << ")\n";
+                ip_note_handshake_failure(peer_ip);
+            }
             conn->close();
             delete conn;
             ip_release(peer_ip);
@@ -3245,6 +3270,7 @@ static int cmd_poolserve(uint16_t port, const std::string& storage_path,
             continue;
         }
         std::thread([st, miner]() {
+          try {
             miner->conn->set_network_magic(kPoolMagic);
             {
                 std::lock_guard<std::mutex> lk(st->miners_mtx);
@@ -3330,6 +3356,11 @@ static int cmd_poolserve(uint16_t port, const std::string& storage_path,
                 auto& v = st->miners;
                 v.erase(std::remove(v.begin(), v.end(), miner), v.end());
             }
+          } catch (const std::exception& e) {
+            std::cerr << "poolserve miner thread exception: " << e.what() << "\n";
+          } catch (...) {
+            std::cerr << "poolserve miner thread unknown exception\n";
+          }
         }).detach();
     }
     return 0;
@@ -3700,6 +3731,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::string cmd = argv[1];
+    if (cmd == "version") {
+        std::cout << "aurelia " << app_version() << "\n";
+        return 0;
+    }
     if (cmd == "doctor") {
         if (argc < 3) {
             print_usage(argv[0]);
