@@ -4209,7 +4209,8 @@ static void test_f83_confidential_transactions() {
         CHECK(pedersen_commit(100, r1) != pedersen_commit(101, r1));
         CHECK(ct_public_commitment(0) == Bytes(33, 0));
         for (uint64_t v : {0ULL, 1ULL, 5ULL, 1000000ULL, (1ULL << 63),
-                           std::numeric_limits<uint64_t>::max()}) {
+                           static_cast<unsigned long long>(
+                               std::numeric_limits<uint64_t>::max())}) {
             Bytes cval, proof;
             Bytes r = ct_random_scalar();
             CHECK(ct_create_range_proof(v, r, cval, proof));
