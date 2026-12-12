@@ -1,4 +1,5 @@
 #include "mining/miner.h"
+#include "script/script.h"
 
 #include <atomic>
 #include <climits>
@@ -48,12 +49,24 @@ static uint64_t fees_for_txs(const CoinsView& view, const std::vector<Transactio
     for (const auto& tx : txs) {
         unsigned __int128 in_sum = 0;
         unsigned __int128 out_sum = 0;
+        // F83: confidential txs pay no plaintext fee; counting their
+        // zeroed CT output values would invent phantom fees here and
+        // produce blocks consensus rejects (validate_block skips CT fees).
+        bool ct_tx = false;
         for (const auto& in : tx.inputs) {
             const Coin* coin = simulated.get(in.previous);
-            if (coin) in_sum += coin->value;
+            if (coin) {
+                in_sum += coin->value;
+                ct_tx = ct_tx || (!coin->locking_script.empty() &&
+                                  coin->locking_script[0] == kScriptVersionConfidential);
+            }
         }
-        for (const auto& out : tx.outputs) out_sum += out.value;
-        if (in_sum > out_sum) fees += in_sum - out_sum;
+        for (const auto& out : tx.outputs) {
+            out_sum += out.value;
+            ct_tx = ct_tx || (!out.locking_script.empty() &&
+                              out.locking_script[0] == kScriptVersionConfidential);
+        }
+        if (!ct_tx && in_sum > out_sum) fees += in_sum - out_sum;
         Hash256 txid = tx.txid();
         for (const auto& in : tx.inputs) simulated.spend(in.previous);
         for (size_t i = 0; i < tx.outputs.size(); ++i) {

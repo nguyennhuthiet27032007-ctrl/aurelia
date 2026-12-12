@@ -17,19 +17,31 @@ Bytes make_p2sig_locking_script_commitment(SignatureAlgorithm alg, const Bytes& 
     return w.take();
 }
 
-Bytes make_anon_locking_script(SignatureAlgorithm alg, const Bytes& commitment,
-                               const Bytes& payload) {
+namespace {
+Bytes make_versioned_locking_script(uint8_t version, SignatureAlgorithm alg,
+                                    const Bytes& commitment, const Bytes& payload) {
     if (commitment.size() != kScriptCommitmentLen || payload.empty() ||
         !signature_algorithm_known(alg)) {
         return {};
     }
     Writer w;
-    w.u8(kScriptVersionAnon);
+    w.u8(version);
     w.u16(static_cast<uint16_t>(alg));
     w.u8(kScriptCommitmentLen);
     w.bytes(commitment);
     w.bytes(payload);
     return w.take();
+}
+} // namespace
+
+Bytes make_anon_locking_script(SignatureAlgorithm alg, const Bytes& commitment,
+                               const Bytes& payload) {
+    return make_versioned_locking_script(kScriptVersionAnon, alg, commitment, payload);
+}
+
+Bytes make_ct_locking_script(SignatureAlgorithm alg, const Bytes& commitment,
+                             const Bytes& payload) {
+    return make_versioned_locking_script(kScriptVersionConfidential, alg, commitment, payload);
 }
 
 bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out) {
@@ -39,22 +51,26 @@ bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out) {
     try {
         Reader r(script);
         const uint8_t version = r.u8();
-        if (version != kScriptVersionP2Sig && version != kScriptVersionAnon) return false;
+        if (version != kScriptVersionP2Sig && version != kScriptVersionAnon &&
+            version != kScriptVersionConfidential) {
+            return false;
+        }
         uint16_t alg = r.u16();
         uint8_t len = r.u8();
         if (!signature_algorithm_known(static_cast<SignatureAlgorithm>(alg))) return false;
         if (len != kScriptCommitmentLen) return false;
         Bytes commitment = r.bytes(len);
         Bytes payload;
-        if (version == kScriptVersionAnon) {
-            if (r.remaining() < 1) return false; // payload is mandatory in v2
+        if (version == kScriptVersionAnon || version == kScriptVersionConfidential) {
+            if (r.remaining() < 1) return false; // payload is mandatory in v2/v3
             payload = r.bytes(r.remaining());
         } else if (r.remaining() != 0) {
             return false;
         }
         out.algorithm = static_cast<SignatureAlgorithm>(alg);
         out.commitment = std::move(commitment);
-        out.anonymous = version == kScriptVersionAnon;
+        out.anonymous = version != kScriptVersionP2Sig;
+        out.confidential = version == kScriptVersionConfidential;
         out.payload = std::move(payload);
         return r.empty();
     } catch (const SerializeError&) {
@@ -71,4 +87,18 @@ bool locking_script_matches_key(const Bytes& locking_script, SignatureAlgorithm 
     return expected == parsed.commitment;
 }
 
+
+bool parse_ct_payload(const Bytes& payload, CtPayloadParts& out) {
+    // Layout: value_commitment(33) || proof_len u16le || range_proof || sealed
+    if (payload.size() < 33 + 2) return false;
+    out.value_commitment.assign(payload.begin(), payload.begin() + 33);
+    const size_t proof_len =
+        static_cast<size_t>(payload[33]) | (static_cast<size_t>(payload[34]) << 8);
+    if (payload.size() < 33 + 2 + proof_len + 1) return false;
+    out.range_proof.assign(payload.begin() + 35, payload.begin() + 35 + proof_len);
+    out.sealed.assign(payload.begin() + 35 + proof_len, payload.end());
+    return !out.sealed.empty();
+}
+
 } // namespace aurelia
+

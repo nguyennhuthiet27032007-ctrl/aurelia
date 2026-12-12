@@ -45,6 +45,13 @@ struct Transaction {
     std::vector<TxInput> inputs;
     std::vector<TxOutput> outputs;
     uint32_t lock_time = 0;
+    // F83: confidential-tx balance witness — 32-byte excess blinding
+    // scalar x with sum(in_commitments) == sum(out_commitments) + x*H.
+    // Empty for non-confidential txs (never serialized then, so public
+    // transaction bytes are unchanged). Serialized as a trailing
+    // witness-section suffix; covered by weight, excluded from txid
+    // (x is uniquely determined by the commitments, see validation).
+    Bytes ct_excess;
 
     bool is_coinbase() const;
     Bytes serialize_no_witness() const;

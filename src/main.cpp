@@ -33,6 +33,7 @@
 #include "init.h"
 #include "kernel/chainstate.h"
 #include "mining/gpu_miner.h"
+#include "crypto/ct.h"
 #include "mining/miner.h"
 #include "net/iblt.h"
 #include "net/sync_tuning.h"
@@ -1618,42 +1619,74 @@ static int cmd_wallet_info(const std::string& path, const std::string& password)
 }
 
 static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, const Bytes& to_locking,
-                                 uint64_t amount, Transaction& tx_out, std::string& err) {
+                                 const Bytes* pay_ct_blinding, uint64_t amount,
+                                 Transaction& tx_out, std::string& err) {
     const ConsensusParams& params = node.chain().params();
     uint32_t spend_height = node.chain().height() + 1;
-    // F82: spendable candidates = long-term wallet coins + anonymous
-    // one-time coins owned by this wallet (scanned via sealed payloads).
+    // F82/F83: spendable candidates = long-term wallet coins + anonymous
+    // coins (v2 public-value and v3 confidential) owned by this wallet.
     struct SelCoin {
         OutPoint op;
         Coin coin;
         KeyPair key;
         bool anon = false;
+        bool confidential = false;
+        uint64_t effective_value = 0; // ct_value for CT coins, else coin.value
+        Bytes blinding;               // CT input blinding (empty for public)
     };
     std::vector<SelCoin> candidates;
     for (const auto& [op, c] : node.chain().utxo().coins()) {
-        if (c.locking_script != wallet.locking_script || c.value == 0) continue;
-        if (c.coinbase && spend_height - c.height < params.coinbase_maturity_blocks) continue;
-        candidates.push_back(SelCoin{op, c, wallet.keypair, false});
+        if (c.locking_script == wallet.locking_script && c.value != 0 &&
+            !(c.coinbase && spend_height - c.height < params.coinbase_maturity_blocks)) {
+            SelCoin sc;
+            sc.op = op;
+            sc.coin = c;
+            sc.key = wallet.keypair;
+            sc.effective_value = c.value;
+            candidates.push_back(std::move(sc));
+        }
     }
     for (auto& ac : scan_anon_coins(node.chain().utxo(), wallet)) {
-        if (ac.coin.value == 0) continue;
+        const uint64_t eff = ac.confidential ? ac.ct_value : ac.coin.value;
+        if (eff == 0) continue;
         if (ac.coin.coinbase &&
             spend_height - ac.coin.height < params.coinbase_maturity_blocks) {
             continue;
         }
         KeyPair kp = keypair_from_ed25519_seed(ac.one_time_seed);
         if (kp.algorithm == SignatureAlgorithm::kNone) continue;
-        candidates.push_back(SelCoin{ac.prev, ac.coin, std::move(kp), true});
+        SelCoin sc;
+        sc.op = ac.prev;
+        sc.coin = ac.coin;
+        sc.key = std::move(kp);
+        sc.anon = true;
+        sc.confidential = ac.confidential;
+        sc.effective_value = eff;
+        sc.blinding = ac.blinding;
+        candidates.push_back(std::move(sc));
     }
     std::vector<SelCoin> selected;
     unsigned __int128 total = 0;
     for (auto& sc : candidates) {
+        const uint64_t eff = sc.effective_value;
         selected.push_back(std::move(sc));
-        total += selected.back().coin.value;
+        total += eff;
         if (total > amount) break;
     }
     if (selected.empty() || total < amount) {
         err = "insufficient spendable wallet balance";
+        return false;
+    }
+    // F83: confidential mode when the payment or any input is CT. The
+    // plaintext value field of CT outputs is 0 on chain.
+    ParsedLockingScript pay_parsed;
+    const bool pay_ct =
+        parse_p2sig_locking_script(to_locking, pay_parsed) && pay_parsed.confidential;
+    bool inputs_ct = false;
+    for (const auto& sc : selected) inputs_ct = inputs_ct || sc.confidential;
+    const bool ct_mode = pay_ct || inputs_ct;
+    if (pay_ct && (!pay_ct_blinding || pay_ct_blinding->size() != 32)) {
+        err = "internal: missing CT blinding for confidential payment";
         return false;
     }
     Transaction tx;
@@ -1666,20 +1699,49 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         tx.inputs.push_back(in);
     }
     TxOutput pay;
-    pay.value = amount;
+    pay.value = pay_ct ? 0 : amount;
     pay.locking_script = to_locking;
     tx.outputs.push_back(pay);
     uint64_t change_value = static_cast<uint64_t>(total) - amount;
+    Bytes change_blinding;
+    bool change_ct = false;
     if (change_value > 0) {
         TxOutput change;
-        change.value = change_value;
-        change.locking_script = wallet.locking_script;
-        tx.outputs.push_back(change);
+        // In CT mode, hide the change too: pay it to a fresh one-time
+        // CT output sealed to ourselves (recoverable via anon scan).
+        if (ct_mode) {
+            Bytes self_pub;
+            Bytes change_script;
+            if (wallet_curve25519_pubkey(wallet, self_pub)) {
+                change_script =
+                    make_ct_payment_script(self_pub, change_value, &change_blinding);
+            }
+            if (!change_script.empty()) {
+                change_ct = true;
+                change.value = 0;
+                change.locking_script = std::move(change_script);
+            }
+        }
+        if (!change_ct) {
+            change.value = change_value;
+            change.locking_script = wallet.locking_script;
+        }
+        tx.outputs.push_back(std::move(change));
     }
-    // F69 aggregate signing only when every input is a normal same-key
-    // coin (anonymous one-time coins have distinct scripts/keys and are
-    // signed per-input below, revealing only their one-time pubkeys).
-    bool all_normal = true;
+    if (ct_mode) {
+        std::vector<Bytes> in_b;
+        std::vector<Bytes> out_b;
+        for (const auto& sc : selected) in_b.push_back(sc.confidential ? sc.blinding : Bytes{});
+        out_b.push_back(pay_ct ? *pay_ct_blinding : Bytes{});
+        if (change_value > 0) out_b.push_back(change_ct ? change_blinding : Bytes{});
+        tx.ct_excess = ct_excess_for(in_b, out_b);
+        if (tx.ct_excess.size() != 32) {
+            err = "confidential excess computation failed";
+            return false;
+        }
+    }
+    // Aggregate signing only for all-normal public inputs (never CT).
+    bool all_normal = !ct_mode;
     for (const auto& sc : selected) all_normal = all_normal && !sc.anon;
     bool signed_ok = false;
     if (selected.size() > 1 && all_normal) {
@@ -1691,8 +1753,6 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
     } else {
         signed_ok = true;
         for (size_t i = 0; i < selected.size(); ++i) {
-            // F70 omission applies to the long-term key only; one-time
-            // keys are always revealed (they are unlinkable by design).
             const RevealedKeys* rev =
                 selected[i].anon ? nullptr : &node.chain().revealed_keys();
             if (!sign_transaction_input(params, tx, i, selected[i].coin, selected[i].key,
@@ -1727,11 +1787,12 @@ static int cmd_wallet_send(const std::string& wallet_path, const std::string& to
     Bytes to_commitment;
     Bytes to_locking;
     Bytes anon_curve_pub;
+    Bytes pay_blinding;
     if (decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
         to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
     } else if (decode_anon_address(to_address, active_params().address_prefix,
                                    anon_curve_pub)) {
-        to_locking = make_anon_payment_script(anon_curve_pub);
+        to_locking = make_ct_payment_script(anon_curve_pub, amount, &pay_blinding);
         if (to_locking.empty()) {
             std::cerr << "cannot build anonymous recipient script\n";
             return 1;
@@ -1754,7 +1815,7 @@ static int cmd_wallet_send(const std::string& wallet_path, const std::string& to
         return 1;
     }
     Transaction tx;
-    if (!build_signed_payment(node, wallet, to_locking, amount, tx, err)) {
+    if (!build_signed_payment(node, wallet, to_locking, &pay_blinding, amount, tx, err)) {
         std::cerr << err << "\n";
         return 1;
     }
@@ -1797,11 +1858,12 @@ static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::s
     Bytes to_commitment;
     Bytes to_locking;
     Bytes anon_curve_pub;
+    Bytes pay_blinding;
     if (decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
         to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
     } else if (decode_anon_address(to_address, active_params().address_prefix,
                                    anon_curve_pub)) {
-        to_locking = make_anon_payment_script(anon_curve_pub);
+        to_locking = make_ct_payment_script(anon_curve_pub, amount, &pay_blinding);
         if (to_locking.empty()) {
             std::cerr << "cannot build anonymous recipient script\n";
             return 1;
@@ -1824,7 +1886,7 @@ static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::s
         return 1;
     }
     Transaction tx;
-    if (!build_signed_payment(node, wallet, to_locking, amount, tx, err)) {
+    if (!build_signed_payment(node, wallet, to_locking, &pay_blinding, amount, tx, err)) {
         std::cerr << err << "\n";
         return 1;
     }
@@ -1906,7 +1968,7 @@ static int cmd_wallet_balance(const std::string& wallet_path, const std::string&
             spend_height - ac.coin.height < params.coinbase_maturity_blocks) {
             continue;
         }
-        anon_total += ac.coin.value;
+        anon_total += ac.confidential ? ac.ct_value : ac.coin.value;
         ++anon_count;
     }
     std::cout << "address=" << wallet.address << "\nspendable=" << (total + anon_total)

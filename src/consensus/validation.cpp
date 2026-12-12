@@ -1,5 +1,6 @@
 #include "consensus/validation.h"
 #include "consensus/block_dependency_graph.h"
+#include "crypto/ct.h"
 
 #include <algorithm>
 #include <atomic>
@@ -193,6 +194,101 @@ static Bytes resolve_input_pubkey2(const TxInput& in, const Coin& coin,
     return {};
 }
 
+// F83 confidential helpers (payload layout lives in script.cpp).
+static bool script_is_confidential(const Bytes& script) {
+    return !script.empty() && script[0] == kScriptVersionConfidential;
+}
+
+// Commitment of a coin/output: CT value commitment from the script
+// payload, or value*G for public (blinding 0). Empty on malformed CT.
+static Bytes commitment_of_coin(const Coin& coin) {
+    if (script_is_confidential(coin.locking_script)) {
+        ParsedLockingScript parsed;
+        if (!parse_p2sig_locking_script(coin.locking_script, parsed)) return {};
+        CtPayloadParts parts;
+        if (!parse_ct_payload(parsed.payload, parts)) return {};
+        return parts.value_commitment;
+    }
+    return ct_public_commitment(coin.value);
+}
+
+static Bytes commitment_of_output(const TxOutput& out) {
+    if (script_is_confidential(out.locking_script)) {
+        ParsedLockingScript parsed;
+        if (!parse_p2sig_locking_script(out.locking_script, parsed)) return {};
+        CtPayloadParts parts;
+        if (!parse_ct_payload(parsed.payload, parts)) return {};
+        return parts.value_commitment;
+    }
+    return ct_public_commitment(out.value);
+}
+
+template <typename View>
+bool tx_uses_confidential(const Transaction& tx, const View& view) {
+    for (const auto& out : tx.outputs) {
+        if (script_is_confidential(out.locking_script)) return true;
+    }
+    for (const auto& in : tx.inputs) {
+        if (const Coin* coin = view.get(in.previous)) {
+            if (script_is_confidential(coin->locking_script)) return true;
+        }
+    }
+    return false;
+}
+
+// F83 balance gate for confidential txs: every CT output carries a
+// valid range proof, and sum(in) == sum(out) + excess*H. Fee is 0 by
+// construction in CT mode (callers must not credit phantom fees).
+template <typename View>
+bool validate_ct_balance(const Transaction& tx, const View& view, std::string& err) {
+    std::vector<Bytes> in_commits;
+    std::vector<Bytes> out_commits;
+    in_commits.reserve(tx.inputs.size());
+    for (const auto& in : tx.inputs) {
+        const Coin* coin = view.get(in.previous);
+        if (!coin) {
+            err = "confidential input references missing UTXO";
+            return false;
+        }
+        Bytes c = commitment_of_coin(*coin);
+        if (c.size() != kCtPointSize) {
+            err = "confidential input commitment malformed";
+            return false;
+        }
+        in_commits.push_back(std::move(c));
+    }
+    for (const auto& out : tx.outputs) {
+        if (script_is_confidential(out.locking_script)) {
+            ParsedLockingScript parsed;
+            if (!parse_p2sig_locking_script(out.locking_script, parsed)) {
+                err = "confidential output malformed";
+                return false;
+            }
+            CtPayloadParts parts;
+            if (!parse_ct_payload(parsed.payload, parts)) {
+                err = "confidential output malformed";
+                return false;
+            }
+            if (!ct_verify_range_proof(parts.value_commitment, parts.range_proof)) {
+                err = "confidential output range proof invalid";
+                return false;
+            }
+            out_commits.push_back(parts.value_commitment);
+        } else {
+            out_commits.push_back(ct_public_commitment(out.value));
+        }
+    }
+    if (tx.ct_excess.size() != kCtScalarSize) {
+        err = "confidential transaction missing excess blinding";
+        return false;
+    }
+    if (!ct_balance_ok(in_commits, out_commits, tx.ct_excess)) {
+        err = "confidential balance equation failed";
+        return false;
+    }
+    return true;
+}
+
 namespace {
 
 // Per-transaction signature pre-verification results (F52 parallel path).
@@ -335,6 +431,14 @@ bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& t
             err = "output has unsupported locking script";
             return false;
         }
+        if (parsed.confidential) {
+            err = "aggregate spend cannot create confidential outputs";
+            return false;
+        }
+    }
+    if (!coins.empty() && script_is_confidential(coins[0]->locking_script)) {
+        err = "aggregate spend cannot spend confidential coins";
+        return false;
     }
     if (in_sum < out_sum) {
         err = "transaction outputs exceed inputs";
@@ -514,6 +618,7 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
     }
     unsigned __int128 in_sum = 0;
     unsigned __int128 out_sum = 0;
+    bool ct_mode = false; // F83: any CT input/output switches to the balance equation
     for (size_t i = 0; i < tx.inputs.size(); ++i) {
         const OutPoint& prev = tx.inputs[i].previous;
         const Coin* coin = view.get(prev);
@@ -521,6 +626,7 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
             err = "input references missing UTXO";
             return false;
         }
+        if (script_is_confidential(coin->locking_script)) ct_mode = true;
         in_sum += coin->value;
         if (pre && i < pre->ok.size()) {
             // Pre-verified in parallel against this exact coin; consume the
@@ -544,6 +650,7 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
     }
     for (const auto& out : tx.outputs) {
         out_sum += out.value;
+        if (script_is_confidential(out.locking_script)) ct_mode = true;
         if (out.locking_script.empty()) {
             err = "output has empty locking script";
             return false;
@@ -554,14 +661,21 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
             return false;
         }
     }
-    if (in_sum < out_sum) {
-        err = "transaction outputs exceed inputs";
-        return false;
-    }
-    unsigned __int128 fee = in_sum - out_sum;
-    if (fee > std::numeric_limits<uint64_t>::max()) {
-        err = "transaction fee overflow";
-        return false;
+    unsigned __int128 fee = 0;
+    if (ct_mode) {
+        // F83: values are hidden; the Pedersen balance equation plus
+        // per-output range proofs replace the plaintext sums. Fee is 0.
+        if (!validate_ct_balance(tx, view, err)) return false;
+    } else {
+        if (in_sum < out_sum) {
+            err = "transaction outputs exceed inputs";
+            return false;
+        }
+        fee = in_sum - out_sum;
+        if (fee > std::numeric_limits<uint64_t>::max()) {
+            err = "transaction fee overflow";
+            return false;
+        }
     }
     // Coinbase maturity is enforced when an input spends a coinbase coin.
     for (const auto& in : tx.inputs) {
@@ -631,6 +745,10 @@ static bool validate_coinbase(const ConsensusParams& params, const Transaction& 
         ParsedLockingScript parsed;
         if (!parse_p2sig_locking_script(out.locking_script, parsed)) {
             err = "coinbase output has unsupported locking script";
+            return false;
+        }
+        if (parsed.confidential) {
+            err = "coinbase output cannot be confidential";
             return false;
         }
     }
@@ -909,7 +1027,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                                     in_sum += coin->value;
                             }
                             for (const auto& out : tx.outputs) out_sum += out.value;
-                            if (in_sum >= out_sum) fees128 += in_sum - out_sum;
+                            // F83: confidential txs pay no plaintext fee;
+                            // crediting in_sum-out_sum would mint phantom fees.
+                            if (!tx_uses_confidential(tx, work) && in_sum >= out_sum) {
+                                fees128 += in_sum - out_sum;
+                            }
                             apply_tx_overlay(work, tx, height, false);
                         }
                         revealed_work = cur_revealed;
@@ -1010,7 +1132,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
             if (coin) in_sum += coin->value;
         }
         for (const auto& out : tx.outputs) out_sum += out.value;
-        if (in_sum >= out_sum) fees128 += in_sum - out_sum;
+        if (!tx_uses_confidential(tx, work) && in_sum >= out_sum) fees128 += in_sum - out_sum;
         apply_tx_overlay(work, tx, height, false);
     }
 

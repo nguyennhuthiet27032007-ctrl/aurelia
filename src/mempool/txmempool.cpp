@@ -4,6 +4,16 @@
 
 namespace aurelia {
 
+namespace {
+// F83: confidential txs (script v3) carry no plaintext fee; mempool
+// policy treats their fee as 0 instead of deriving phantom fees from
+// the zeroed plaintext values of CT coins/outputs.
+bool script_is_ct(const Bytes& script) {
+    return !script.empty() && script[0] == 0x03; // kScriptVersionConfidential
+}
+} // namespace
+
+
 bool TxMempool::add(const Transaction& tx, std::string& err) {
     purge_expired(std::chrono::steady_clock::now() - std::chrono::hours(1));
     if (tx.is_coinbase()) {
@@ -201,8 +211,24 @@ std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size
             }
         }
         for (const auto& out : tx.outputs) out_sum += out.value;
-        ni.blocked = !ok || out_sum > in_sum;
-        ni.fee = ni.blocked ? 0 : (in_sum - out_sum);
+        bool ct_tx = false;
+        for (const auto& out : tx.outputs) ct_tx = ct_tx || script_is_ct(out.locking_script);
+        if (!ct_tx) {
+            for (const auto& in : tx.inputs) {
+                auto pit0 = txs_.find(in.previous.txid);
+                if (pit0 != txs_.end()) {
+                    if (in.previous.index < pit0->second.outputs.size()) {
+                        ct_tx = script_is_ct(
+                            pit0->second.outputs[in.previous.index].locking_script);
+                    }
+                } else if (const Coin* c = view.get(in.previous)) {
+                    ct_tx = script_is_ct(c->locking_script);
+                }
+                if (ct_tx) break;
+            }
+        }
+        ni.blocked = ct_tx ? !ok : (!ok || out_sum > in_sum);
+        ni.fee = (ct_tx || ni.blocked) ? 0 : (in_sum - out_sum);
         ni.parents.assign(parents.begin(), parents.end());
         info.emplace(id, std::move(ni));
     }
@@ -351,6 +377,15 @@ bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
                                size_t total_bytes, std::string& err) const {
     const bool load_rule = total_bytes > kFeeLoadBytes;
     if (!load_rule && base_fee_per_kb_ == 0) return true;
+    // F83: confidential txs have no plaintext fee to price.
+    for (const auto& out : tx.outputs) {
+        if (script_is_ct(out.locking_script)) return true;
+    }
+    for (const auto& in : tx.inputs) {
+        if (const Coin* c = view.get(in.previous)) {
+            if (script_is_ct(c->locking_script)) return true;
+        }
+    }
     unsigned __int128 in_sum = 0;
     for (const auto& in : tx.inputs) {
         const Coin* coin = view.get(in.previous);

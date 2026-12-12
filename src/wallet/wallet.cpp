@@ -6,6 +6,7 @@
 
 #include "consensus/validation.h"
 #include "crypto/hash.h"
+#include "crypto/ct.h"
 #include "script/script.h"
 
 #include <sodium.h>
@@ -177,6 +178,42 @@ Bytes make_anon_payment_script(const Bytes& recipient_curve25519_pub32) {
     return make_anon_locking_script(SignatureAlgorithm::kEd25519Legacy, commitment, sealed);
 }
 
+Bytes make_ct_payment_script(const Bytes& recipient_curve25519_pub32, uint64_t value,
+                             Bytes* blinding_out) {
+    if (recipient_curve25519_pub32.size() != crypto_box_PUBLICKEYBYTES) return {};
+    unsigned char seed[32];
+    randombytes_buf(seed, sizeof(seed));
+    KeyPair one_time = keypair_from_ed25519_seed(Bytes(seed, seed + 32));
+    if (one_time.algorithm == SignatureAlgorithm::kNone) return {};
+    Bytes blinding = ct_random_scalar();
+    if (blinding.size() != kCtScalarSize) return {};
+    Bytes value_commitment;
+    Bytes proof;
+    if (!ct_create_range_proof(value, blinding, value_commitment, proof)) return {};
+    // Sealed message: seed(32) || value u64le || blinding(32) = 72 bytes.
+    Bytes msg;
+    msg.insert(msg.end(), seed, seed + 32);
+    for (int i = 0; i < 8; ++i) msg.push_back(static_cast<uint8_t>(value >> (8 * i)));
+    msg.insert(msg.end(), blinding.begin(), blinding.end());
+    Bytes sealed(crypto_box_sealbytes() + msg.size(), 0);
+    if (crypto_box_seal(sealed.data(), msg.data(), msg.size(),
+                        recipient_curve25519_pub32.data()) != 0) {
+        return {};
+    }
+    Bytes payload;
+    payload.insert(payload.end(), value_commitment.begin(), value_commitment.end());
+    payload.push_back(static_cast<uint8_t>(proof.size() & 0xff));
+    payload.push_back(static_cast<uint8_t>((proof.size() >> 8) & 0xff));
+    payload.insert(payload.end(), proof.begin(), proof.end());
+    payload.insert(payload.end(), sealed.begin(), sealed.end());
+    Bytes commitment =
+        public_key_commitment(SignatureAlgorithm::kEd25519Legacy, one_time.public_key,
+                              kScriptCommitmentLen);
+    Bytes script = make_ct_locking_script(SignatureAlgorithm::kEd25519Legacy, commitment, payload);
+    if (!script.empty() && blinding_out) *blinding_out = blinding;
+    return script;
+}
+
 std::vector<AnonCoin> scan_anon_coins(const CoinsView& utxo, const WalletKey& wallet) {
     std::vector<AnonCoin> out;
     Bytes curve_sk;
@@ -190,21 +227,48 @@ std::vector<AnonCoin> scan_anon_coins(const CoinsView& utxo, const WalletKey& wa
         if (!parse_p2sig_locking_script(coin.locking_script, parsed) || !parsed.anonymous) {
             continue;
         }
-        if (parsed.payload.size() <= crypto_box_sealbytes()) continue;
-        std::vector<unsigned char> msg(parsed.payload.size());
-        if (crypto_box_seal_open(msg.data(), parsed.payload.data(), parsed.payload.size(),
-                                 curve_pk.data(), curve_sk.data()) != 0) {
+        Bytes sealed;
+        CtPayloadParts parts;
+        if (parsed.confidential) {
+            if (!parse_ct_payload(parsed.payload, parts)) continue;
+            sealed = parts.sealed;
+        } else {
+            sealed = parsed.payload;
+        }
+        if (sealed.size() <= crypto_box_sealbytes()) continue;
+        std::vector<unsigned char> msg(sealed.size());
+        if (crypto_box_seal_open(msg.data(), sealed.data(), sealed.size(), curve_pk.data(),
+                                 curve_sk.data()) != 0) {
             continue;
         }
-        const size_t msg_len = parsed.payload.size() - crypto_box_sealbytes();
-        if (msg_len != 32) continue;
+        const size_t msg_len = sealed.size() - crypto_box_sealbytes();
+        AnonCoin ac;
+        ac.prev = op;
+        ac.coin = coin;
+        if (parsed.confidential) {
+            // v3 message: seed(32) || value u64le || blinding(32)
+            if (msg_len != 72) continue;
+            uint64_t v = 0;
+            for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(msg[32 + i]) << (8 * i);
+            Bytes blinding(msg.begin() + 40, msg.begin() + 72);
+            // The sealed opening must reproduce the on-chain commitment.
+            if (pedersen_commit(v, blinding) != parts.value_commitment) continue;
+            ac.confidential = true;
+            ac.ct_value = v;
+            ac.blinding = blinding;
+        } else {
+            // v2 message: seed(32) only; value is the public coin value.
+            if (msg_len != 32) continue;
+        }
         Bytes seed(msg.begin(), msg.begin() + 32);
         KeyPair kp = keypair_from_ed25519_seed(seed);
         if (kp.algorithm == SignatureAlgorithm::kNone) continue;
         if (!locking_script_matches_key(coin.locking_script, kp.algorithm, kp.public_key)) {
             continue;
         }
-        out.push_back(AnonCoin{op, coin, std::move(seed), kp.public_key});
+        ac.one_time_seed = std::move(seed);
+        ac.one_time_public_key = kp.public_key;
+        out.push_back(std::move(ac));
     }
     return out;
 }
@@ -266,5 +330,6 @@ bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
     Bytes digest_bytes(digest.begin(), digest.end());
     return signature_sign(script.algorithm, key.secret_key, digest_bytes, in0.signature);
 }
+
 
 } // namespace aurelia

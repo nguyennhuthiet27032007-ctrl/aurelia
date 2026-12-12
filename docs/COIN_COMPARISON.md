@@ -283,3 +283,15 @@ Full report: `docs/F82_ANON_TRANSACTIONS_REPORT.md`. Suite 14.286 checks.
   payments unchanged. Amounts remain public; sender linkability
   unchanged (stated plainly in the report — no ring signatures or
   confidential amounts attempted).
+
+## F83 update (confidential amounts in anonymous mode, main)
+
+Full report: `docs/F83_CONFIDENTIAL_ANON_REPORT.md`. Suite 14.617 checks.
+
+- **Anonymous now hides the amount too:** Pedersen commitments +
+  per-output range proofs (script v3); balance equation replaces
+  plaintext sums, fee 0 in CT mode. Sender/recipient keys and values
+  hidden; input-output graph edges remain (ring signatures not
+  attempted — stated plainly).
+- Phantom-fee guards in block validation, miner fee accounting and
+  mempool; coinbase cannot create confidential outputs.

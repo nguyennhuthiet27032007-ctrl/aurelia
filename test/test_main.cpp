@@ -21,6 +21,7 @@
 #include "coins/sparse_merkle.h"
 #include "node/snapshot_manifest.h"
 #include "mining/gpu_miner.h"
+#include "crypto/ct.h"
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
 #include "net/iblt.h"
@@ -4193,6 +4194,317 @@ static void test_parallel_block_validation() {
 // payments are unchanged; anonymous payments pay a v2 script whose
 // commitment is a fresh one-time key, with the seed sealed to the
 // recipient's curve25519 key (converted from their Ed25519 seed).
+// F83: confidential amounts for anonymous payments (Pedersen + range
+// proofs, script v3). Public payments unchanged; CT txs balance via
+// sum(in) == sum(out) + excess*H with fee 0 and no plaintext values.
+static void test_f83_confidential_transactions() {
+    // --- Pedersen / range proof unit -------------------------------------
+    {
+        Bytes r1 = ct_random_scalar();
+        Bytes r2 = ct_random_scalar();
+        CHECK(r1.size() == 32 && r2.size() == 32);
+        CHECK(pedersen_commit(100, r1) == pedersen_commit(100, r1));
+        CHECK(pedersen_commit(100, r1).size() == 33);
+        CHECK(pedersen_commit(100, r1) != pedersen_commit(100, r2));
+        CHECK(pedersen_commit(100, r1) != pedersen_commit(101, r1));
+        CHECK(ct_public_commitment(0) == Bytes(33, 0));
+        for (uint64_t v : {0ULL, 1ULL, 5ULL, 1000000ULL, (1ULL << 63),
+                           std::numeric_limits<uint64_t>::max()}) {
+            Bytes cval, proof;
+            Bytes r = ct_random_scalar();
+            CHECK(ct_create_range_proof(v, r, cval, proof));
+            CHECK(cval == pedersen_commit(v, r));
+            CHECK(proof.size() == kCtRangeProofSize);
+            CHECK(ct_verify_range_proof(cval, proof));
+            // Tampered proof and mismatched commitment both fail.
+            Bytes bad = proof;
+            bad[bad.size() / 2] ^= 0xff;
+            CHECK(!ct_verify_range_proof(cval, bad));
+            if (v != std::numeric_limits<uint64_t>::max()) {
+                CHECK(!ct_verify_range_proof(pedersen_commit(v + 1, r), proof));
+            }
+        }
+        // Balance: public 1000 in -> CT 600 + public 300 out (+100 slack
+        // would break the equation; use exact 1000 = 600 + 300 + excess
+        // over H only when blindings cancel: choose out public 400).
+        {
+            Bytes rout = ct_random_scalar();
+            Bytes cin = ct_public_commitment(1000);
+            Bytes cout_ct = pedersen_commit(600, rout);
+            Bytes cout_pub = ct_public_commitment(400);
+            Bytes excess = ct_excess_for({Bytes{}}, {rout, Bytes{}});
+            CHECK(excess.size() == 32);
+            CHECK(ct_balance_ok({cin}, {cout_ct, cout_pub}, excess));
+            Bytes bad_excess = excess;
+            bad_excess[0] ^= 0x01;
+            CHECK(!ct_balance_ok({cin}, {cout_ct, cout_pub}, bad_excess));
+            // Inflated output (600 -> 700 commitment) breaks the equation.
+            Bytes cout_big = pedersen_commit(700, rout);
+            CHECK(!ct_balance_ok({cin}, {cout_big, cout_pub}, excess));
+        }
+    }
+    // --- wallet CT script + scan -------------------------------------------
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    Bytes bob_curve, alice_curve;
+    CHECK(wallet_curve25519_pubkey(*bob, bob_curve));
+    CHECK(wallet_curve25519_pubkey(*alice, alice_curve));
+    {
+        Bytes blinding;
+        Bytes script = make_ct_payment_script(bob_curve, 777, &blinding);
+        CHECK(!script.empty());
+        CHECK(blinding.size() == 32);
+        ParsedLockingScript parsed;
+        CHECK(parse_p2sig_locking_script(script, parsed));
+        CHECK(parsed.confidential && parsed.anonymous);
+        Coin coin;
+        coin.value = 0; // CT outputs carry 0 plaintext value on chain
+        coin.locking_script = script;
+        coin.height = 7;
+        CoinsView view;
+        OutPoint op{Hash256{0x22}, 0};
+        view.add(op, coin);
+        auto found = scan_anon_coins(view, *bob);
+        CHECK(found.size() == 1);
+        CHECK(found[0].confidential);
+        CHECK(found[0].ct_value == 777);
+        CHECK(found[0].blinding == blinding);
+        CHECK(scan_anon_coins(view, *carol).empty());
+    }
+    // --- end-to-end chain ---------------------------------------------------
+    {
+        ChainState chain(params());
+        std::string err;
+        CHECK(chain.initialize(err));
+        struct Mature {
+            Coin coin;
+            OutPoint prev;
+        };
+        std::vector<Mature> mature;
+        for (uint32_t h = 1; h <= 120; ++h) {
+            Block b;
+            CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, h),
+                             0, 1000000, b, err));
+            CHECK(accept(chain, b, &err));
+            if (h <= 4 && !b.transactions.empty()) {
+                const TxOutput& co = b.transactions[0].outputs[0];
+                Coin coin;
+                coin.value = co.value;
+                coin.locking_script = co.locking_script;
+                coin.height = h;
+                coin.coinbase = true;
+                mature.push_back({coin, OutPoint{b.transactions[0].txid(), 0}});
+            }
+        }
+        CHECK(mature.size() == 4);
+        auto mtp_now = [&] {
+            std::vector<uint64_t> stamps;
+            for (uint32_t h = chain.height(); h > 0 && stamps.size() < 11; --h) {
+                const Block* a = chain.ancestor_at_height(h);
+                if (a) stamps.push_back(a->header.timestamp);
+            }
+            std::sort(stamps.begin(), stamps.end());
+            return stamps.empty() ? 0 : stamps[stamps.size() / 2];
+        };
+        const uint64_t coin_value = mature[0].coin.value;
+        // Alice -> Bob CT 5000, CT change back to Alice (fee 0 in CT mode).
+        Bytes r_pay, r_change;
+        Bytes pay_script = make_ct_payment_script(bob_curve, 5000, &r_pay);
+        const uint64_t change_v = coin_value - 5000;
+        Bytes change_script = make_ct_payment_script(alice_curve, change_v, &r_change);
+        CHECK(!pay_script.empty() && !change_script.empty());
+        Transaction pay;
+        pay.version = kTxVersion1;
+        pay.chain_id = params().chain_id;
+        TxInput in;
+        in.previous = mature[0].prev;
+        pay.inputs.push_back(in);
+        TxOutput o0;
+        o0.value = 0;
+        o0.locking_script = pay_script;
+        pay.outputs.push_back(o0);
+        TxOutput o1;
+        o1.value = 0;
+        o1.locking_script = change_script;
+        pay.outputs.push_back(o1);
+        pay.ct_excess = ct_excess_for({Bytes{}}, {r_pay, r_change});
+        CHECK(pay.ct_excess.size() == 32);
+        CHECK(sign_transaction_input(params(), pay, 0, mature[0].coin, alice->keypair));
+        const uint32_t h1 = chain.height() + 1;
+        Block b1;
+        CHECK(mine_block(params(), chain, alice->locking_script, {pay},
+                         timestamp_for(chain, h1), 0, 1000000, b1, err));
+        CHECK(accept(chain, b1, &err));
+        // On chain the CT coin's plaintext value is 0; Bob scans 5000.
+        const Coin* raw = chain.utxo().get(OutPoint{pay.txid(), 0});
+        CHECK(raw != nullptr && raw->value == 0);
+        auto bob_coins = scan_anon_coins(chain.utxo(), *bob);
+        CHECK(bob_coins.size() == 1 && bob_coins[0].ct_value == 5000);
+        auto alice_coins = scan_anon_coins(chain.utxo(), *alice);
+        CHECK(alice_coins.size() == 1 && alice_coins[0].ct_value == change_v);
+        CHECK(scan_anon_coins(chain.utxo(), *carol).empty());
+        // Bob spends CT -> public 4000 + CT change 1000 to himself.
+        const AnonCoin bob_ct = bob_coins[0];
+        KeyPair one_time = keypair_from_ed25519_seed(bob_ct.one_time_seed);
+        Bytes r_change2;
+        Bytes bob_change_script = make_ct_payment_script(bob_curve, 1000, &r_change2);
+        CHECK(!bob_change_script.empty());
+        Transaction spend;
+        spend.version = kTxVersion1;
+        spend.chain_id = params().chain_id;
+        TxInput sin;
+        sin.previous = bob_ct.prev;
+        spend.inputs.push_back(sin);
+        TxOutput sout;
+        sout.value = 4000;
+        sout.locking_script = bob->locking_script;
+        spend.outputs.push_back(sout);
+        TxOutput schange;
+        schange.value = 0;
+        schange.locking_script = bob_change_script;
+        spend.outputs.push_back(schange);
+        spend.ct_excess = ct_excess_for({bob_ct.blinding}, {Bytes{}, r_change2});
+        CHECK(sign_transaction_input(params(), spend, 0, bob_ct.coin, one_time));
+        const uint32_t h2 = chain.height() + 1;
+        Block b2;
+        CHECK(mine_block(params(), chain, bob->locking_script, {spend},
+                         timestamp_for(chain, h2), 0, 1000000, b2, err));
+        CHECK(accept(chain, b2, &err));
+        const Coin* received = chain.utxo().get(OutPoint{spend.txid(), 0});
+        CHECK(received != nullptr && received->value == 4000);
+        auto bob_after = scan_anon_coins(chain.utxo(), *bob);
+        CHECK(bob_after.size() == 1 && bob_after[0].ct_value == 1000);
+        // Negative: tampered excess blinding is rejected by validate_block.
+        // Spends Bob's remaining live CT change coin (1000) to public.
+        {
+            CHECK(bob_after.size() == 1);
+            const AnonCoin live_ct = bob_after[0];
+            KeyPair live_kp = keypair_from_ed25519_seed(live_ct.one_time_seed);
+            Transaction spend2;
+            spend2.version = kTxVersion1;
+            spend2.chain_id = params().chain_id;
+            TxInput sin2;
+            sin2.previous = live_ct.prev;
+            spend2.inputs.push_back(sin2);
+            TxOutput sout2;
+            sout2.value = live_ct.ct_value;
+            sout2.locking_script = bob->locking_script;
+            spend2.outputs.push_back(sout2);
+            spend2.ct_excess = ct_excess_for({live_ct.blinding}, {});
+            CHECK(sign_transaction_input(params(), spend2, 0, live_ct.coin, live_kp));
+            Transaction evil = spend2;
+            evil.ct_excess[0] ^= 0x01;
+            Block be;
+            CHECK(mine_block(params(), chain, bob->locking_script, {evil},
+                             timestamp_for(chain, chain.height() + 1), 0, 1000000, be, err));
+            CoinsView post;
+            std::string verr;
+            CHECK(!validate_block(params(), be, chain.utxo(), chain.height() + 1, mtp_now(), 0,
+                                  verr, &post));
+            CHECK(verr.find("confidential") != std::string::npos);
+        }
+        // Negative: coinbase claiming phantom CT fees is rejected. Build a
+        // block containing a fresh CT pay tx, then inflate its coinbase by
+        // the (public) input value as if the CT fee were plaintext.
+        {
+            Bytes r3, r4;
+            Bytes ps3 = make_ct_payment_script(bob_curve, 7000, &r3);
+            Bytes cs4 = make_ct_payment_script(alice_curve, mature[1].coin.value - 7000, &r4);
+            Transaction p3;
+            p3.version = kTxVersion1;
+            p3.chain_id = params().chain_id;
+            TxInput in3;
+            in3.previous = mature[1].prev;
+            p3.inputs.push_back(in3);
+            TxOutput q0;
+            q0.value = 0;
+            q0.locking_script = ps3;
+            p3.outputs.push_back(q0);
+            TxOutput q1;
+            q1.value = 0;
+            q1.locking_script = cs4;
+            p3.outputs.push_back(q1);
+            p3.ct_excess = ct_excess_for({Bytes{}}, {r3, r4});
+            CHECK(sign_transaction_input(params(), p3, 0, mature[1].coin, alice->keypair));
+            Block bp;
+            CHECK(mine_block(params(), chain, alice->locking_script, {p3},
+                             timestamp_for(chain, chain.height() + 1), 0, 1000000, bp, err));
+            // Inflate coinbase as a naive fee counter would, then re-seal.
+            bp.transactions[0].outputs[0].value += mature[1].coin.value;
+            std::vector<Hash256> txids;
+            for (const auto& t : bp.transactions) txids.push_back(t.txid());
+            bp.header.merkle_root = merkle_root(txids);
+            bp.header.tx_count = static_cast<uint32_t>(bp.transactions.size());
+            PowSearcher ps(bp.header);
+            bool resealed = false;
+            for (uint64_t n = 0; n < 1000000; ++n) {
+                if (ps.try_nonce(n)) {
+                    bp.header.nonce = n;
+                    resealed = true;
+                    break;
+                }
+            }
+            CHECK(resealed);
+            CoinsView post;
+            std::string verr;
+            CHECK(!validate_block(params(), bp, chain.utxo(), chain.height() + 1, mtp_now(), 0,
+                                  verr, &post));
+            CHECK(verr.find("coinbase") != std::string::npos);
+        }
+        // Negative: a confidential output inside the coinbase is rejected.
+        {
+            Block bc;
+            CHECK(mine_block(params(), chain, alice->locking_script, {},
+                             timestamp_for(chain, chain.height() + 1), 0, 1000000, bc, err));
+            Bytes rr;
+            bc.transactions[0].outputs[0].locking_script =
+                make_ct_payment_script(bob_curve, 1, &rr);
+            std::vector<Hash256> txids;
+            for (const auto& t : bc.transactions) txids.push_back(t.txid());
+            bc.header.merkle_root = merkle_root(txids);
+            PowSearcher ps(bc.header);
+            bool resealed = false;
+            for (uint64_t n = 0; n < 100000; ++n) {
+                if (ps.try_nonce(n)) {
+                    bc.header.nonce = n;
+                    resealed = true;
+                    break;
+                }
+            }
+            CHECK(resealed);
+            CoinsView post;
+            std::string verr;
+            CHECK(!validate_block(params(), bc, chain.utxo(), chain.height() + 1, mtp_now(), 0,
+                                  verr, &post));
+            CHECK(verr.find("confidential") != std::string::npos);
+        }
+        // Negative: aggregate signing must not create confidential outputs.
+        {
+            Bytes r5;
+            Transaction agg;
+            agg.version = kTxVersion1;
+            agg.chain_id = params().chain_id;
+            for (size_t i = 2; i < mature.size(); ++i) {
+                TxInput ain;
+                ain.previous = mature[i].prev;
+                agg.inputs.push_back(ain);
+            }
+            TxOutput aout;
+            aout.value = 0;
+            aout.locking_script = make_ct_payment_script(bob_curve, 1000, &r5);
+            agg.outputs.push_back(aout);
+            std::vector<Coin> coins;
+            for (size_t i = 2; i < mature.size(); ++i) coins.push_back(mature[i].coin);
+            CHECK(sign_transaction_aggregate(params(), agg, coins, alice->keypair));
+            std::string verr;
+            CHECK(!validate_transaction(params(), agg, chain.utxo(), chain.height() + 1, verr));
+            CHECK(verr.find("confidential") != std::string::npos);
+        }
+    }
+}
+
 static void test_f82_anon_transactions() {
     // --- script v2 roundtrip / rejection -----------------------------------
     {
@@ -5148,6 +5460,7 @@ int main() {
     test_parallel_block_validation();
     test_f80_parallel_block_execution();
     test_f82_anon_transactions();
+    test_f83_confidential_transactions();
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();

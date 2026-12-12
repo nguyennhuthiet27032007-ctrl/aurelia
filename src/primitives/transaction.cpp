@@ -58,6 +58,12 @@ Bytes Transaction::serialize_full() const {
         w.compact_size(in.public_key.size());
         w.bytes(in.public_key);
     }
+    // F83: optional confidential excess suffix (absent for public txs,
+    // keeping their full serialization byte-identical to pre-F83).
+    if (!ct_excess.empty()) {
+        w.compact_size(ct_excess.size());
+        w.bytes(ct_excess);
+    }
     return w.take();
 }
 
@@ -95,6 +101,7 @@ bool Transaction::deserialize_no_witness(const Bytes& data) {
         outputs.resize(out_count);
         for (auto& out : outputs) if (!deserialize_output(r, out)) return false;
         lock_time = r.u32();
+        ct_excess.clear();
         return r.empty();
     } catch (const SerializeError&) {
         return false;
@@ -132,6 +139,13 @@ bool Transaction::deserialize_full(const Bytes& data) {
             size_t pk_len = r.compact_size();
             if (pk_len > kMaxTxSize) return false;
             in.public_key = r.bytes(pk_len);
+        }
+        // F83: optional confidential excess suffix (32-byte scalar).
+        ct_excess.clear();
+        if (!r.empty()) {
+            const size_t ex_len = r.compact_size();
+            if (ex_len != 32) return false;
+            ct_excess = r.bytes(ex_len);
         }
         return r.empty();
     } catch (const SerializeError&) {

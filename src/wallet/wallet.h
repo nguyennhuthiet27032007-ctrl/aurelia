@@ -93,12 +93,25 @@ bool wallet_curve25519_secretkey(const WalletKey& wallet, Bytes& out_sk32);
 // payload — the sender cannot spend this output afterwards.
 Bytes make_anon_payment_script(const Bytes& recipient_curve25519_pub32);
 
+// F83: builds a v3 confidential locking script: fresh one-time key +
+// Pedersen value commitment + range proof, with (seed || value ||
+// blinding) sealed to the recipient. The output's plaintext value is
+// 0 on chain. If blinding_out is non-null it receives the output
+// blinding (the sender needs it for the tx excess computation).
+Bytes make_ct_payment_script(const Bytes& recipient_curve25519_pub32, uint64_t value,
+                             Bytes* blinding_out = nullptr);
+
 // An anonymous coin owned by `wallet`, with its one-time seed recovered.
 struct AnonCoin {
     OutPoint prev;
     Coin coin;
     Bytes one_time_seed;       // 32 bytes
     Bytes one_time_public_key; // 32 bytes
+    // F83 confidential fields (confidential==false for v2 coins, whose
+    // value is the public coin.value and blinding is empty/zero).
+    bool confidential = false;
+    uint64_t ct_value = 0;
+    Bytes blinding; // 32 bytes when confidential
 };
 
 // Scans a UTXO view for v2 anonymous outputs this wallet owns (sealed
