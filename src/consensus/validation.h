@@ -31,6 +31,11 @@ bool validate_transaction(const ConsensusParams& params, const Transaction& tx, 
 // Applies a fully validated non-coinbase transaction to a UTXO view.
 void apply_transaction(CoinsView& view, const Transaction& tx, uint32_t height);
 
+// F80: test/ops override for the validation worker count (>=0 forces it,
+// 0 = sequential; -1 = env/hardware default). Used by equivalence tests
+// and benchmarks to compare 1/2/4/8 workers in one process.
+void set_validation_workers_override(int n);
+
 // Validates all transactions in a block and produces the post-block UTXO view.
 // parent_view must be the UTXO set immediately before this block.
 // parent_revealed/post_revealed carry the F70 revealed-key index across

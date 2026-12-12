@@ -4033,6 +4033,180 @@ static void test_parallel_block_validation() {
     for (const auto& m : mature) CHECK(chain.utxo().get(m.prev) == nullptr);
 }
 
+static void test_f80_parallel_block_execution() {
+    // F80: deterministic parallel block execution must be observationally
+    // identical to the sequential reference path for every worker count:
+    // same verdict, same post-state UTXO set, same revealed-key index and
+    // (via fallback on any parallel failure) the canonical error string.
+    // Cases: independent txs, a 4-deep in-block dependency chain, a
+    // cross-level pubkey omission (resolves from an earlier level), a
+    // same-level pubkey omission (preflight rejects -> sequential
+    // fallback), a tampered signature in a chained tx (level failure ->
+    // sequential fallback), and a backward-edge block (consumer before
+    // producer -> invalid under both paths).
+    // Exercise the parallel path on this small block via the env knob
+    // (the production default threshold is 64 spends; see validation.cpp).
+    set_env_portable("AURELIA_PARALLEL_MIN_TXS", "1");
+    ChainState chain(params());
+    std::string err;
+    CHECK(chain.initialize(err));
+    auto w = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(w.has_value());
+    struct Mature {
+        Coin coin;
+        OutPoint prev;
+    };
+    std::vector<Mature> mature;
+    for (uint32_t h = 1; h <= 120; ++h) {
+        Block b;
+        CHECK(mine_block(params(), chain, w->locking_script, {}, timestamp_for(chain, h), 0,
+                         1000000, b, err));
+        CHECK(accept(chain, b, &err));
+        if (h <= 16 && !b.transactions.empty()) {
+            const TxOutput& coinbase_out = b.transactions[0].outputs[0];
+            Coin coin;
+            coin.value = coinbase_out.value;
+            coin.locking_script = coinbase_out.locking_script;
+            coin.height = h;
+            coin.coinbase = true;
+            mature.push_back({coin, OutPoint{b.transactions[0].txid(), 0}});
+        }
+    }
+    CHECK(mature.size() == 16);
+    const uint32_t height = chain.height() + 1;
+    CoinsView parent_view = chain.utxo();
+    std::vector<uint64_t> stamps;
+    for (uint32_t h = chain.height(); h > 0 && stamps.size() < 11; --h) {
+        const Block* a = chain.ancestor_at_height(h);
+        if (a) stamps.push_back(a->header.timestamp);
+    }
+    std::sort(stamps.begin(), stamps.end());
+    const uint64_t mtp = stamps.empty() ? 0 : stamps[stamps.size() / 2];
+
+    auto same_coins = [](const CoinsView& a, const CoinsView& b) {
+        if (a.size() != b.size()) return false;
+        for (const auto& [op, c] : a.coins()) {
+            const Coin* d = b.get(op);
+            if (!d || d->value != c.value || d->locking_script != c.locking_script ||
+                d->height != c.height || d->coinbase != c.coinbase)
+                return false;
+        }
+        return true;
+    };
+    auto validate_workers = [&](const Block& blk, int workers, CoinsView& post,
+                                RevealedKeys& post_r, std::string& verr) {
+        set_validation_workers_override(workers);
+        RevealedKeys parent_r;
+        return validate_block(params(), blk, parent_view, height, mtp, 0, verr, &post, &parent_r,
+                              &post_r);
+    };
+
+    // 8 independent spends + chain of 4 (last one omits its pubkey; the
+    // wallet key was revealed by the chain's earlier levels).
+    std::vector<Transaction> spends;
+    for (size_t i = 0; i < 8; ++i) {
+        spends.push_back(make_transfer(params(), mature[i].coin, mature[i].prev,
+                                       w->locking_script, mature[i].coin.value - 1000,
+                                       w->keypair));
+    }
+    std::vector<Transaction> chain_txs;
+    {
+        Coin cur = mature[8].coin;
+        OutPoint prev = mature[8].prev;
+        for (int i = 0; i < 4; ++i) {
+            const uint64_t amount = cur.value - 1000;
+            Transaction tx = make_transfer(params(), cur, prev, w->locking_script, amount,
+                                           w->keypair);
+            if (i == 3) tx.inputs[0].public_key.clear(); // F70 omission, cross-level
+            chain_txs.push_back(tx);
+            cur.value = amount;
+            cur.height = height;
+            cur.coinbase = false;
+            prev = OutPoint{tx.txid(), 0};
+        }
+    }
+    spends.insert(spends.end(), chain_txs.begin(), chain_txs.end());
+    Block block;
+    CHECK(mine_block(params(), chain, w->locking_script, spends, timestamp_for(chain, height), 0,
+                     1000000, block, err));
+    CHECK(block.transactions.size() == spends.size() + 1);
+
+    CoinsView ref_post;
+    RevealedKeys ref_revealed;
+    std::string verr;
+    CHECK(validate_workers(block, 1, ref_post, ref_revealed, verr));
+    CHECK(!ref_revealed.empty());
+    for (int workers : {2, 4, 8}) {
+        CoinsView post;
+        RevealedKeys post_r;
+        CHECK(validate_workers(block, workers, post, post_r, verr));
+        CHECK(same_coins(post, ref_post));
+        CHECK(post_r == ref_revealed);
+    }
+
+    // Tampered signature in chained tx #3 (block index 11): parallel level
+    // fails, sequential fallback must produce the identical error.
+    Block tampered = block;
+    const size_t tamper_idx = 11;
+    CHECK(tamper_idx < tampered.transactions.size());
+    CHECK(!tampered.transactions[tamper_idx].inputs[0].signature.empty());
+    tampered.transactions[tamper_idx].inputs[0].signature[3] ^= 0xff;
+    CoinsView post1;
+    RevealedKeys post_r1;
+    std::string err1;
+    CoinsView post4;
+    RevealedKeys post_r4;
+    std::string err4;
+    CHECK(!validate_workers(tampered, 1, post1, post_r1, err1));
+    CHECK(!validate_workers(tampered, 4, post4, post_r4, err4));
+    CHECK(err1 == err4);
+    CHECK(err1.find("signature verification failed") != std::string::npos);
+
+    // Same-level omission: second independent tx omits the wallet pubkey
+    // revealed only by the first tx of the same level. Preflight cannot
+    // resolve it from parent/earlier levels, so the parallel path must
+    // fall back and still accept exactly as sequentially.
+    std::vector<Transaction> level_spends;
+    for (size_t i = 0; i < 12; ++i) {
+        Transaction tx = make_transfer(params(), mature[i].coin, mature[i].prev,
+                                       w->locking_script, mature[i].coin.value - 1000,
+                                       w->keypair);
+        if (i == 1) tx.inputs[0].public_key.clear();
+        level_spends.push_back(tx);
+    }
+    Block level_block;
+    CHECK(mine_block(params(), chain, w->locking_script, level_spends,
+                     timestamp_for(chain, height), 0, 1000000, level_block, err));
+    CoinsView lpost1;
+    RevealedKeys lr1;
+    CoinsView lpost4;
+    RevealedKeys lr4;
+    CHECK(validate_workers(level_block, 1, lpost1, lr1, verr));
+    CHECK(validate_workers(level_block, 4, lpost4, lr4, verr));
+    CHECK(same_coins(lpost4, lpost1));
+    CHECK(lr4 == lr1);
+
+    // Backward edge: consumer placed before its producer in block order.
+    std::vector<Transaction> bad_spends;
+    bad_spends.push_back(chain_txs[1]);
+    bad_spends.push_back(chain_txs[0]);
+    bad_spends.insert(bad_spends.end(), spends.begin(), spends.begin() + 8);
+    bad_spends.insert(bad_spends.end(), chain_txs.begin() + 2, chain_txs.end());
+    Block bad_block;
+    CHECK(mine_block(params(), chain, w->locking_script, bad_spends,
+                     timestamp_for(chain, height), 0, 1000000, bad_block, err));
+    CoinsView bpost;
+    RevealedKeys br;
+    std::string berr1;
+    std::string berr4;
+    CHECK(!validate_workers(bad_block, 1, bpost, br, berr1));
+    CHECK(!validate_workers(bad_block, 4, bpost, br, berr4));
+    CHECK(berr1 == berr4);
+
+    set_validation_workers_override(-1);
+    set_env_portable("AURELIA_PARALLEL_MIN_TXS", nullptr);
+}
+
 static void test_network_storage_stamp() {
     // F50: a storage database stamped with one network's chain_id must be
     // refused by a node configured for another network, and accepted again
@@ -4630,6 +4804,7 @@ int main() {
     test_difficulty_vectors();
     test_consensus_edges();
     test_parallel_block_validation();
+    test_f80_parallel_block_execution();
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();

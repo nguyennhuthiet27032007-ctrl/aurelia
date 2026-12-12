@@ -1,4 +1,5 @@
 #include "consensus/validation.h"
+#include "consensus/block_dependency_graph.h"
 
 #include <algorithm>
 #include <atomic>
@@ -169,6 +170,24 @@ static void record_reveal(RevealedKeys& work, const Coin& coin, const Bytes& pub
     work.emplace(parsed.commitment, pubkey); // first reveal wins
 }
 
+// F80: resolution against an immutable base set plus a small per-tx
+// local set (reveals from earlier inputs of the same tx). This avoids
+// copying the whole branch index per transaction, which the parallel
+// executor (concurrent per-tx validation) requires.
+static Bytes resolve_input_pubkey2(const TxInput& in, const Coin& coin,
+                                   const RevealedKeys* base, const RevealedKeys& local) {
+    if (!in.public_key.empty()) return in.public_key;
+    ParsedLockingScript parsed;
+    if (!parse_p2sig_locking_script(coin.locking_script, parsed)) return {};
+    auto it = local.find(parsed.commitment);
+    if (it != local.end()) return it->second;
+    if (base) {
+        it = base->find(parsed.commitment);
+        if (it != base->end()) return it->second;
+    }
+    return {};
+}
+
 namespace {
 
 // Per-transaction signature pre-verification results (F52 parallel path).
@@ -214,8 +233,8 @@ void apply_tx_overlay(OverlayView& view, const Transaction& tx, uint32_t height,
 template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
                                const View& view, uint32_t spend_height, std::string& err,
-                               const PreverifiedSigs* pre, RevealedKeys* work,
-                               bool allow_omission);
+                               const PreverifiedSigs* pre, const RevealedKeys* revealed_base,
+                               RevealedKeys* added_out, bool allow_omission);
 
 // F69 aggregate-spend validation: basic/chain/dup-input checks have
 // already passed in validate_transaction_impl. Resolves every input's
@@ -225,7 +244,9 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
 template <typename View>
 bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& tx,
                              const View& view, uint32_t spend_height, std::string& err,
-                             RevealedKeys* work, bool allow_omission) {
+                             const RevealedKeys* revealed_base, RevealedKeys* added_out,
+                             bool allow_omission) {
+    RevealedKeys local; // F80: per-tx reveals (merged to added_out on success)
     if (tx.inputs.size() < 2) {
         err = "aggregate sighash requires at least two inputs";
         return false;
@@ -280,7 +301,7 @@ bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& t
             return false;
         }
     }
-    const Bytes resolved0 = resolve_input_pubkey(in0, *coins[0], *work);
+    const Bytes resolved0 = resolve_input_pubkey2(in0, *coins[0], revealed_base, local);
     if (resolved0.empty()) {
         err = allow_omission ? "public key not revealed on chain"
                              : "missing public key or signature";
@@ -296,7 +317,7 @@ bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& t
         err = "signature verification failed";
         return false;
     }
-    record_reveal(*work, *coins[0], resolved0);
+    record_reveal(local, *coins[0], resolved0);
     unsigned __int128 out_sum = 0;
     for (const auto& out : tx.outputs) {
         out_sum += out.value;
@@ -325,13 +346,20 @@ bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& t
             return false;
         }
     }
+    if (added_out) {
+        for (const auto& [k, v] : local) added_out->emplace(k, v);
+    }
     return true;
 }
 
 // Worker count for parallel signature pre-verification. Env
 // AURELIA_VALIDATE_THREADS=0 disables parallelism (sequential path);
 // otherwise hardware_concurrency clamped to [1, 8].
+std::atomic<int> g_validation_workers_override{-1};
+
 unsigned validation_threads() {
+    const int ov = g_validation_workers_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return static_cast<unsigned>(std::min(ov, 64));
     static const unsigned n = [] {
         if (const char* e = std::getenv("AURELIA_VALIDATE_THREADS")) {
             try {
@@ -351,11 +379,15 @@ unsigned validation_threads() {
 bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
                           uint32_t spend_height, std::string& err,
                           const RevealedKeys* revealed) {
-    // Standalone validation works on a private copy of the branch index:
-    // reveals from this (unconfirmed) tx never leak into the caller's set.
-    RevealedKeys work = revealed ? *revealed : RevealedKeys{};
-    return validate_transaction_impl(params, tx, view, spend_height, err, nullptr, &work,
-                                     revealed != nullptr);
+    // Standalone validation reads the caller's index immutably; reveals
+    // from this (unconfirmed) tx stay in the per-tx local set and are
+    // discarded (added_out = nullptr), never leaking into the caller's set.
+    return validate_transaction_impl(params, tx, view, spend_height, err, nullptr, revealed,
+                                     nullptr, revealed != nullptr);
+}
+
+void set_validation_workers_override(int n) {
+    g_validation_workers_override.store(n, std::memory_order_relaxed);
 }
 
 namespace {
@@ -363,8 +395,9 @@ namespace {
 template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
                                const View& view, uint32_t spend_height, std::string& err,
-                               const PreverifiedSigs* pre, RevealedKeys* work,
-                               bool allow_omission) {
+                               const PreverifiedSigs* pre, const RevealedKeys* revealed_base,
+                               RevealedKeys* added_out, bool allow_omission) {
+    RevealedKeys local; // F80 per-tx reveals (merged to added_out on success)
     if (!check_tx_basic(tx, err)) return false;
     if (tx.is_coinbase()) {
         err = "coinbase transaction is not valid here";
@@ -384,8 +417,8 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
     if (is_aggregate_spend(tx)) {
         // Aggregate spends verify one signature in this dedicated path;
         // per-input pre-verified verdicts (if any) do not apply.
-        return validate_aggregate_impl(params, tx, view, spend_height, err, work,
-                                       allow_omission);
+        return validate_aggregate_impl(params, tx, view, spend_height, err, revealed_base,
+                                       added_out, allow_omission);
     }
     unsigned __int128 in_sum = 0;
     unsigned __int128 out_sum = 0;
@@ -406,14 +439,15 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
             }
             // F70: keep the working revealed set evolving in sequential
             // order even on the pre-verified path.
-            record_reveal(*work, *coin,
-                          resolve_input_pubkey(tx.inputs[i], *coin, *work));
+            record_reveal(local, *coin,
+                          resolve_input_pubkey2(tx.inputs[i], *coin, revealed_base, local));
         } else {
-            const Bytes resolved = resolve_input_pubkey(tx.inputs[i], *coin, *work);
+            const Bytes resolved =
+                resolve_input_pubkey2(tx.inputs[i], *coin, revealed_base, local);
             if (!verify_input_signature(params, tx, i, *coin, resolved, allow_omission, err)) {
                 return false;
             }
-            record_reveal(*work, *coin, resolved);
+            record_reveal(local, *coin, resolved);
         }
     }
     for (const auto& out : tx.outputs) {
@@ -448,6 +482,9 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
         }
     }
     (void)fee;
+    if (added_out) {
+        for (const auto& [k, v] : local) added_out->emplace(k, v);
+    }
     return true;
 }
 
@@ -612,6 +649,198 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
     const bool allow_omission = parent_revealed != nullptr;
     unsigned __int128 fees128 = 0;
 
+    // F80 deterministic parallel block execution. For blocks whose
+    // dependency graph is clean (no double-spend / duplicate txid /
+    // backward edge / cycle) and whose pubkey omissions resolve from
+    // the parent index or strictly earlier levels, transactions are
+    // validated level-by-level in parallel against an immutable view
+    // (parent UTXO + outputs of completed levels), then committed in
+    // canonical block order. Any anomaly falls through to the F52 +
+    // sequential reference path below, preserving exact semantics.
+    bool parallel_done = false;
+    {
+        const unsigned pworkers = validation_threads();
+        // Default threshold is deliberately high: per-level thread-pool
+        // spawn overhead (~0.3 ms measured) only pays off on large blocks
+        // or with expensive (ML-DSA) signatures. Measured on a 12-tx
+        // Ed25519 block: 0.133 ms sequential vs 0.425 ms at 4 workers.
+        size_t min_txs = 64;
+        if (const char* e = std::getenv("AURELIA_PARALLEL_MIN_TXS")) {
+            try {
+                const long v = std::stol(e);
+                if (v >= 1) min_txs = static_cast<size_t>(std::min<long>(v, 100000));
+            } catch (...) {
+            }
+        }
+        const size_t spend_n = block.transactions.size() - 1;
+        if (pworkers > 1 && parent_revealed != nullptr && spend_n >= min_txs) {
+            BlockDependencyGraph graph = build_dependency_graph(block);
+            if (graph.clean()) {
+                struct TxAnalysis {
+                    std::map<Bytes, Bytes> reveals;
+                    std::vector<Bytes> omitted;
+                };
+                std::vector<TxAnalysis> analysis(spend_n);
+                bool analysis_ok = true;
+                {
+                    OverlayView scratch{&parent_view, {}};
+                    for (size_t i = 1; i < block.transactions.size() && analysis_ok; ++i) {
+                        const Transaction& tx = block.transactions[i];
+                        const bool agg = is_aggregate_spend(tx);
+                        for (size_t j = 0; j < tx.inputs.size(); ++j) {
+                            if (agg && j > 0) continue; // by design empty
+                            const TxInput& in = tx.inputs[j];
+                            const Coin* coin = scratch.get(in.previous);
+                            if (!coin) { analysis_ok = false; break; }
+                            ParsedLockingScript parsed;
+                            if (!parse_p2sig_locking_script(coin->locking_script, parsed)) {
+                                analysis_ok = false;
+                                break;
+                            }
+                            if (!in.public_key.empty()) {
+                                analysis[i - 1].reveals.emplace(parsed.commitment, in.public_key);
+                            } else {
+                                analysis[i - 1].omitted.push_back(parsed.commitment);
+                            }
+                        }
+                        if (analysis_ok) apply_tx_overlay(scratch, tx, height, false);
+                    }
+                }
+                if (analysis_ok) {
+                    // Preflight only: every omitted pubkey must resolve
+                    // from the parent index or strictly earlier levels.
+                    // (The execution loop below maintains its own single
+                    // revealed set, mutated only between levels.)
+                    RevealedKeys cur = *parent_revealed;
+                    for (const auto& level : graph.execution_levels) {
+                        for (uint32_t tx_index : level) {
+                            for (const Bytes& om : analysis[tx_index - 1].omitted) {
+                                if (!cur.count(om)) analysis_ok = false;
+                            }
+                        }
+                        for (uint32_t tx_index : level) {
+                            for (const auto& [k, v] : analysis[tx_index - 1].reveals) cur.emplace(k, v);
+                        }
+                        if (!analysis_ok) break;
+                    }
+                }
+                if (analysis_ok) {
+                    struct LevelView {
+                        const CoinsView* base;
+                        const std::map<OutPoint, Coin>* created;
+                        const Coin* get(const OutPoint& op) const {
+                            auto it = created->find(op);
+                            if (it != created->end()) return &it->second;
+                            return base->get(op);
+                        }
+                    };
+                    std::map<OutPoint, Coin> created;
+                    LevelView lview{&parent_view, &created};
+                    // Single revealed set for the whole execution: workers
+                    // only read it during a level; it is mutated between
+                    // levels (after join) with that level's reveals.
+                    RevealedKeys cur_revealed = *parent_revealed;
+                    bool exec_ok = true;
+                    std::string exec_err;
+                    for (size_t li = 0; li < graph.execution_levels.size() && exec_ok; ++li) {
+                        const auto& level = graph.execution_levels[li];
+                        std::vector<char> oks(level.size(), 1);
+                        std::vector<std::string> errs(level.size());
+                        auto run_one = [&](size_t k) {
+                            const Transaction& tx = block.transactions[level[k]];
+                            std::string terr;
+                            bool ok = false;
+                            try {
+                                ok = validate_transaction_impl(params, tx, lview, height, terr,
+                                                               nullptr, &cur_revealed, nullptr,
+                                                               true);
+                            } catch (...) {
+                                // A throwing worker must never terminate the
+                                // process or publish partial state: record a
+                                // generic failure; the sequential reference
+                                // path re-derives the canonical verdict.
+                                terr = "validation worker exception";
+                            }
+                            oks[k] = ok ? char{1} : char{0};
+                            if (!ok) errs[k] = terr;
+                        };
+                        if (level.size() == 1) {
+                            run_one(0);
+                        } else {
+                            std::atomic<size_t> nxt{0};
+                            std::vector<std::thread> pool;
+                            const unsigned nw = std::min<unsigned>(
+                                pworkers, static_cast<unsigned>(level.size()));
+                            for (unsigned w = 0; w < nw; ++w) {
+                                pool.emplace_back([&] {
+                                    for (;;) {
+                                        const size_t k =
+                                            nxt.fetch_add(1, std::memory_order_relaxed);
+                                        if (k >= level.size()) break;
+                                        run_one(k);
+                                    }
+                                });
+                            }
+                            for (auto& th : pool) th.join();
+                        }
+                        for (size_t k = 0; k < level.size(); ++k) {
+                            if (!oks[k]) {
+                                exec_ok = false;
+                                exec_err = errs[k];
+                                break;
+                            }
+                        }
+                        if (!exec_ok) break;
+                        // Publish this level: outputs become visible to the
+                        // next level, and its revealed keys join the set
+                        // the next level may resolve omissions against.
+                        for (uint32_t tx_index : level) {
+                            const Transaction& tx = block.transactions[tx_index];
+                            const Hash256 txid = tx.txid();
+                            for (size_t oi = 0; oi < tx.outputs.size(); ++oi) {
+                                Coin coin;
+                                coin.value = tx.outputs[oi].value;
+                                coin.locking_script = tx.outputs[oi].locking_script;
+                                coin.height = height;
+                                coin.coinbase = false;
+                                created.emplace(OutPoint{txid, static_cast<uint32_t>(oi)}, coin);
+                            }
+                            for (const auto& [k, v] : analysis[tx_index - 1].reveals) {
+                                cur_revealed.emplace(k, v);
+                            }
+                        }
+                    }
+                    if (exec_ok) {
+                        // Deterministic commit in canonical block order.
+                        // Nothing speculative touched `work`, `revealed_work`
+                        // or fees128 before this point, so a failed level
+                        // above simply falls through to the sequential
+                        // reference path with parent state fully intact and
+                        // produces the canonical verdict/error there.
+                        for (size_t tx_index = 1; tx_index < block.transactions.size();
+                             ++tx_index) {
+                            const Transaction& tx = block.transactions[tx_index];
+                            unsigned __int128 in_sum = 0;
+                            unsigned __int128 out_sum = 0;
+                            for (const auto& in : tx.inputs) {
+                                if (const Coin* coin = work.get(in.previous))
+                                    in_sum += coin->value;
+                            }
+                            for (const auto& out : tx.outputs) out_sum += out.value;
+                            if (in_sum >= out_sum) fees128 += in_sum - out_sum;
+                            apply_tx_overlay(work, tx, height, false);
+                        }
+                        revealed_work = cur_revealed;
+                        parallel_done = true;
+                    } else {
+                        (void)exec_err; // sequential path below re-derives it
+                    }
+                }
+            }
+        }
+    }
+
+    if (!parallel_done) {
     // Parallel signature pre-verification (F52). Validity semantics are
     // unchanged: phase A resolves each input's coin by replaying the exact
     // sequential UTXO evolution on a scratch view; phase B verifies input
@@ -695,10 +924,12 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         const Transaction& tx = block.transactions[tx_index];
         const PreverifiedSigs* pre =
             pre_sigs.empty() ? nullptr : &pre_sigs[tx_index - 1];
+        RevealedKeys added;
         if (!validate_transaction_impl(params, tx, work, height, err, pre, &revealed_work,
-                                       allow_omission)) {
+                                       &added, allow_omission)) {
             return false;
         }
+        revealed_work.insert(added.begin(), added.end());
         // fee = inputs - outputs; recompute cheaply from the view before applying.
         unsigned __int128 in_sum = 0;
         unsigned __int128 out_sum = 0;
@@ -710,6 +941,8 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         if (in_sum >= out_sum) fees128 += in_sum - out_sum;
         apply_tx_overlay(work, tx, height, false);
     }
+
+    } // if (!parallel_done)
 
     if (fees128 > std::numeric_limits<uint64_t>::max()) {
         err = "block fee overflow";
