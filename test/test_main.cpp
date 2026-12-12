@@ -22,6 +22,7 @@
 #include "node/snapshot_manifest.h"
 #include "mining/gpu_miner.h"
 #include "crypto/ct.h"
+#include "crypto/ring.h"
 #include "mining/miner.h"
 #include "mempool/txmempool.h"
 #include "net/iblt.h"
@@ -4197,6 +4198,237 @@ static void test_parallel_block_validation() {
 // F83: confidential amounts for anonymous payments (Pedersen + range
 // proofs, script v3). Public payments unchanged; CT txs balance via
 // sum(in) == sum(out) + excess*H with fee 0 and no plaintext values.
+// F84: ring signatures (MLSAG) for sender anonymity on v4 CT coins,
+// plus the spent-key-image registry rejection.
+static void test_f84_ring_signatures() {
+    // --- MLSAG unit: sign/verify at several positions, key-image stability --
+    {
+        std::vector<Bytes> secrets;
+        std::vector<Bytes> pubs;
+        for (int i = 0; i < 11; ++i) {
+            Bytes s = ct_random_scalar();
+            Bytes p = ring_pubkey_from_secret(s);
+            CHECK(s.size() == 32 && p.size() == 33);
+            secrets.push_back(s);
+            pubs.push_back(p);
+        }
+        const Bytes msg(32, 0x42);
+        Bytes image5;
+        for (size_t signer : {0UL, 5UL, 10UL}) {
+            Bytes blob, image;
+            CHECK(ring_sign(msg, pubs, signer, secrets[signer], blob, image));
+            CHECK(image.size() == 33);
+            Bytes vimage;
+            CHECK(ring_verify(msg, pubs[signer], blob, vimage));
+            CHECK(vimage == image);
+            if (signer == 5) image5 = image;
+            // Wrong message / wrong expected member / tampered response fail.
+            Bytes wrong_msg(32, 0x43);
+            Bytes wi;
+            CHECK(!ring_verify(wrong_msg, pubs[signer], blob, wi));
+            // A pubkey outside the ring cannot verify (other members can --
+            // that is the point of a ring; the signer stays hidden).
+            Bytes outsider_pub = ring_pubkey_from_secret(ct_random_scalar());
+            CHECK(!outsider_pub.empty());
+            CHECK(!ring_verify(msg, outsider_pub, blob, wi));
+            Bytes tampered = blob;
+            tampered.back() ^= 0xff;
+            CHECK(!ring_verify(msg, pubs[signer], tampered, wi));
+        }
+        // Same signer secret in a different ring -> identical key image.
+        {
+            std::vector<Bytes> pubs2 = {pubs[0], pubs[5], pubs[9]};
+            Bytes blob, image;
+            CHECK(ring_sign(msg, pubs2, 1, secrets[5], blob, image));
+            CHECK(image == image5);
+        }
+        // Signer secret/pubkey mismatch and duplicate members are rejected.
+        {
+            Bytes blob, image;
+            CHECK(!ring_sign(msg, pubs, 5, secrets[6], blob, image));
+            std::vector<Bytes> dup = pubs;
+            dup[3] = dup[5];
+            CHECK(!ring_sign(msg, dup, 5, secrets[5], blob, image));
+        }
+        // Degenerate ring of one still verifies (no anonymity, but sound).
+        {
+            Bytes blob, image;
+            CHECK(ring_sign(msg, {pubs[2]}, 0, secrets[2], blob, image));
+            Bytes vi;
+            CHECK(ring_verify(msg, pubs[2], blob, vi) && vi == image);
+        }
+        // Seed-derived ring keys are stable.
+        Bytes seed(32, 0x07);
+        CHECK(ring_secret_from_seed(seed) == ring_secret_from_seed(seed));
+        CHECK(ring_pubkey_from_secret(ring_secret_from_seed(seed)) ==
+              ring_pubkey_from_secret(ring_secret_from_seed(seed)));
+    }
+    // --- v4 script + scan -----------------------------------------------------
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    Bytes bob_curve, alice_curve;
+    CHECK(wallet_curve25519_pubkey(*bob, bob_curve));
+    CHECK(wallet_curve25519_pubkey(*alice, alice_curve));
+    {
+        Bytes blinding;
+        Bytes script = make_ct_payment_script(bob_curve, 4242, &blinding);
+        CHECK(!script.empty());
+        ParsedLockingScript parsed;
+        CHECK(parse_p2sig_locking_script(script, parsed));
+        CHECK(parsed.ring && parsed.confidential);
+        Coin coin;
+        coin.value = 0;
+        coin.locking_script = script;
+        coin.height = 9;
+        CoinsView view;
+        OutPoint op{Hash256{0x33}, 0};
+        view.add(op, coin);
+        auto found = scan_anon_coins(view, *bob);
+        CHECK(found.size() == 1);
+        CHECK(found[0].ring && found[0].confidential && found[0].ct_value == 4242);
+        CHECK(found[0].ring_pubkey.size() == 33);
+        CHECK(ring_pubkey_from_secret(found[0].ring_secret) == found[0].ring_pubkey);
+        CHECK(scan_anon_coins(view, *carol).empty());
+    }
+    // --- end-to-end: CT pay, then ring spend ----------------------------------
+    {
+        ChainState chain(params());
+        std::string err;
+        CHECK(chain.initialize(err));
+        struct Mature {
+            Coin coin;
+            OutPoint prev;
+        };
+        std::vector<Mature> mature;
+        for (uint32_t h = 1; h <= 120; ++h) {
+            Block b;
+            CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, h),
+                             0, 1000000, b, err));
+            CHECK(accept(chain, b, &err));
+            if (h <= 4 && !b.transactions.empty()) {
+                const TxOutput& co = b.transactions[0].outputs[0];
+                Coin coin;
+                coin.value = co.value;
+                coin.locking_script = co.locking_script;
+                coin.height = h;
+                coin.coinbase = true;
+                mature.push_back({coin, OutPoint{b.transactions[0].txid(), 0}});
+            }
+        }
+        CHECK(mature.size() == 4);
+        auto mtp_now = [&] {
+            std::vector<uint64_t> stamps;
+            for (uint32_t h = chain.height(); h > 0 && stamps.size() < 11; --h) {
+                const Block* a = chain.ancestor_at_height(h);
+                if (a) stamps.push_back(a->header.timestamp);
+            }
+            std::sort(stamps.begin(), stamps.end());
+            return stamps.empty() ? 0 : stamps[stamps.size() / 2];
+        };
+        // Alice -> Bob CT 5000 (v4), CT change to Alice.
+        Bytes r_pay, r_change;
+        const uint64_t change_v = mature[0].coin.value - 5000;
+        Transaction pay;
+        pay.version = kTxVersion1;
+        pay.chain_id = params().chain_id;
+        TxInput in;
+        in.previous = mature[0].prev;
+        pay.inputs.push_back(in);
+        TxOutput o0;
+        o0.value = 0;
+        o0.locking_script = make_ct_payment_script(bob_curve, 5000, &r_pay);
+        pay.outputs.push_back(o0);
+        TxOutput o1;
+        o1.value = 0;
+        o1.locking_script = make_ct_payment_script(alice_curve, change_v, &r_change);
+        pay.outputs.push_back(o1);
+        pay.ct_excess = ct_excess_for({Bytes{}}, {r_pay, r_change});
+        CHECK(!o0.locking_script.empty() && !o1.locking_script.empty());
+        CHECK(sign_transaction_input(params(), pay, 0, mature[0].coin, alice->keypair));
+        Block b1;
+        CHECK(mine_block(params(), chain, alice->locking_script, {pay},
+                         timestamp_for(chain, chain.height() + 1), 0, 1000000, b1, err));
+        CHECK(accept(chain, b1, &err));
+        auto bob_coins = scan_anon_coins(chain.utxo(), *bob);
+        auto alice_coins = scan_anon_coins(chain.utxo(), *alice);
+        CHECK(bob_coins.size() == 1 && bob_coins[0].ring);
+        CHECK(alice_coins.size() == 1 && alice_coins[0].ring);
+        const AnonCoin bob_ct = bob_coins[0];
+        // Bob ring-spends: decoy = Alice's change ring pubkey, real key at 1.
+        auto build_ring_spend = [&](const std::vector<Bytes>& decoy_pubs) {
+            Transaction spend;
+            spend.version = kTxVersion1;
+            spend.chain_id = params().chain_id;
+            TxInput sin;
+            sin.previous = bob_ct.prev;
+            spend.inputs.push_back(sin);
+            TxOutput sout;
+            sout.value = 4000;
+            sout.locking_script = bob->locking_script;
+            spend.outputs.push_back(sout);
+            Bytes rch;
+            TxOutput schange;
+            schange.value = 0;
+            schange.locking_script = make_ct_payment_script(bob_curve, 1000, &rch);
+            spend.outputs.push_back(schange);
+            spend.ct_excess = ct_excess_for({bob_ct.blinding}, {Bytes{}, rch});
+            std::vector<Bytes> members = decoy_pubs;
+            members.push_back(bob_ct.ring_pubkey);
+            const size_t signer_idx = members.size() - 1;
+            Bytes blob, image;
+            CHECK(ring_sign(ring_message_for(spend, 0), members, signer_idx,
+                            bob_ct.ring_secret, blob, image));
+            spend.inputs[0].signature = blob;
+            spend.inputs[0].public_key.clear();
+            spend.inputs[0].sig_hash_type = kSigHashRing;
+            spend.inputs[0].sig_algorithm = SignatureAlgorithm::kSecp256k1Ring;
+            return spend;
+        };
+        Transaction ring_spend = build_ring_spend({alice_coins[0].ring_pubkey});
+        Bytes blob0;
+        {
+            RingProofInfo info;
+            CHECK(parse_ring_proof(ring_spend.inputs[0].signature, info));
+            blob0 = info.key_image;
+        }
+        // Registry pre-check: a parent set already containing the image rejects.
+        {
+            Block bb;
+            CHECK(mine_block(params(), chain, bob->locking_script, {ring_spend},
+                             timestamp_for(chain, chain.height() + 1), 0, 1000000, bb, err));
+            std::set<Bytes> spent{blob0};
+            CoinsView post;
+            std::string verr;
+            CHECK(!validate_block(params(), bb, chain.utxo(), chain.height() + 1, mtp_now(), 0,
+                                  verr, &post, nullptr, nullptr, &spent, nullptr));
+            CHECK(verr.find("key image") != std::string::npos);
+        }
+        // The ring spend itself is accepted in a block.
+        {
+            Block bb;
+            CHECK(mine_block(params(), chain, bob->locking_script, {ring_spend},
+                             timestamp_for(chain, chain.height() + 1), 0, 1000000, bb, err));
+            CHECK(accept(chain, bb, &err));
+            const Coin* received = chain.utxo().get(OutPoint{ring_spend.txid(), 0});
+            CHECK(received != nullptr && received->value == 4000);
+            // Registry now contains the image; a second spend of the same
+            // coin (fresh ring) is rejected at validation.
+            CHECK(chain.spent_key_images().count(blob0) == 1);
+            Transaction again = build_ring_spend({});
+            Block bbad;
+            CHECK(mine_block(params(), chain, bob->locking_script, {again},
+                             timestamp_for(chain, chain.height() + 1), 0, 1000000, bbad, err));
+            CoinsView post;
+            std::string verr;
+            CHECK(!validate_block(params(), bbad, chain.utxo(), chain.height() + 1, mtp_now(), 0,
+                                  verr, &post, nullptr, nullptr, &chain.spent_key_images(),
+                                  nullptr));
+        }
+    }
+}
+
 static void test_f83_confidential_transactions() {
     // --- Pedersen / range proof unit -------------------------------------
     {
@@ -5462,6 +5694,7 @@ int main() {
     test_f80_parallel_block_execution();
     test_f82_anon_transactions();
     test_f83_confidential_transactions();
+    test_f84_ring_signatures();
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();

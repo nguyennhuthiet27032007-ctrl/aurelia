@@ -50,6 +50,10 @@ const char kSnapshotMagicV2[] = "AURSNAP2";
 // limitation: their nodes then require pubkeys for pre-snapshot keys).
 constexpr uint64_t kSnapshotFormatVersion3 = 3;
 const char kSnapshotMagicV3[] = "AURSNAP3";
+// Snapshot format v4 (F84): like v3, plus a trailing spent ring
+// key-image section (sorted set order = deterministic bytes).
+constexpr uint64_t kSnapshotFormatVersion4 = 4;
+const char kSnapshotMagicV4[] = "AURSNAP4";
 const std::string kSnapshotKey = "s";
 const std::string kSnapshotPrevKey = "s_prev";
 const std::string kPruneKey = "meta/prune_through";
@@ -516,6 +520,14 @@ bool BlockStorage::read_undo_at(uint64_t offset,
 bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader& tip_header,
                                        const BigUInt& chainwork, const CoinsView& utxo,
                                        const RevealedKeys& revealed, std::string& err) {
+    return store_utxo_snapshot(height_index, tip_header, chainwork, utxo, revealed,
+                               std::set<Bytes>{}, err);
+}
+
+bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader& tip_header,
+                                       const BigUInt& chainwork, const CoinsView& utxo,
+                                       const RevealedKeys& revealed,
+                                       const std::set<Bytes>& key_images, std::string& err) {
     if (!db_) {
         err = "block storage is not open";
         return false;
@@ -545,11 +557,17 @@ bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader&
         w.compact_size(pubkey.size());
         w.bytes(pubkey);
     }
+    // F84 v4 trailing section: spent ring key images (std::set order).
+    w.compact_size(key_images.size());
+    for (const auto& image : key_images) {
+        w.compact_size(image.size());
+        w.bytes(image);
+    }
     Bytes inner_payload = w.take();
     Bytes compressed = lzss_compress(inner_payload);
     Writer vw;
-    vw.bytes(kSnapshotMagicV3, 8);
-    vw.u64(kSnapshotFormatVersion3);
+    vw.bytes(kSnapshotMagicV4, 8);
+    vw.u64(kSnapshotFormatVersion4);
     vw.bytes(compressed);
     Bytes payload = vw.take();
     const Hash256 sum = sha3_256(payload);
@@ -609,6 +627,14 @@ bool BlockStorage::store_utxo_snapshot(uint64_t height_index, const BlockHeader&
 bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_header,
                                       BigUInt& chainwork, CoinsView& utxo,
                                       RevealedKeys& revealed, std::string& err) const {
+    std::set<Bytes> discarded;
+    return load_utxo_snapshot(height_index, tip_header, chainwork, utxo, revealed, discarded, err);
+}
+
+bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_header,
+                                      BigUInt& chainwork, CoinsView& utxo,
+                                      RevealedKeys& revealed, std::set<Bytes>& key_images,
+                                      std::string& err) const {
     err.clear();
     if (!db_) {
         err = "block storage is not open";
@@ -636,14 +662,17 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
             return false;
         }
         Bytes payload;
-        const bool is_v3 = body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV3, 8) == 0;
+        const bool is_v4 = body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV4, 8) == 0;
+        const bool is_v3 =
+            !is_v4 && body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV3, 8) == 0;
         const bool is_v2 =
-            !is_v3 && body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV2, 8) == 0;
-        if (is_v2 || is_v3) {
+            !is_v3 && !is_v4 && body.size() >= 8 && std::memcmp(body.data(), kSnapshotMagicV2, 8) == 0;
+        if (is_v2 || is_v3 || is_v4) {
             Reader vr(body);
             vr.bytes(8);
             const uint64_t snap_version = vr.u64();
-            const uint64_t expected = is_v3 ? kSnapshotFormatVersion3 : kSnapshotFormatVersion2;
+            const uint64_t expected =
+                is_v4 ? kSnapshotFormatVersion4 : (is_v3 ? kSnapshotFormatVersion3 : kSnapshotFormatVersion2);
             if (snap_version != expected) {
                 err = "unsupported snapshot format version " + std::to_string(snap_version);
                 return false;
@@ -657,7 +686,7 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
             payload = body;
         }
         Reader r(payload);
-        if (!is_v2 && !is_v3) {
+        if (!is_v2 && !is_v3 && !is_v4) {
             // Legacy v1 layout starts with its own version u64.
             const uint64_t snap_version = r.u64();
             if (snap_version != kSnapshotFormatVersion) {
@@ -681,7 +710,8 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
             return false;
         }
         revealed.clear();
-        if (is_v3) {
+        key_images.clear();
+        if (is_v3 || is_v4) {
             const size_t count = r.compact_size();
             if (count > 10000000) {
                 err = "snapshot revealed-key index corrupt";
@@ -701,6 +731,21 @@ bool BlockStorage::load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_h
                 }
                 Bytes pubkey = r.bytes(plen);
                 revealed.emplace(std::move(commitment), std::move(pubkey));
+            }
+        }
+        if (is_v4) {
+            const size_t icount = r.compact_size();
+            if (icount > 10000000) {
+                err = "snapshot key-image index corrupt";
+                return false;
+            }
+            for (size_t i = 0; i < icount; ++i) {
+                const size_t ilen = r.compact_size();
+                if (ilen != 33) {
+                    err = "snapshot key-image corrupt";
+                    return false;
+                }
+                key_images.insert(r.bytes(ilen));
             }
         }
         if (!r.empty()) {

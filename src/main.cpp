@@ -34,6 +34,7 @@
 #include "kernel/chainstate.h"
 #include "mining/gpu_miner.h"
 #include "crypto/ct.h"
+#include "crypto/ring.h"
 #include "mining/miner.h"
 #include "net/iblt.h"
 #include "net/sync_tuning.h"
@@ -1623,6 +1624,20 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
                                  Transaction& tx_out, std::string& err) {
     const ConsensusParams& params = node.chain().params();
     uint32_t spend_height = node.chain().height() + 1;
+    // F84: explicit fee (AURELIA_SEND_FEE, default 0) -- charged via the
+    // CT balance equation in confidential mode, via change otherwise.
+    uint64_t fee = 0;
+    if (const char* fe = std::getenv("AURELIA_SEND_FEE")) {
+        try {
+            size_t pos = 0;
+            fee = std::stoull(fe, &pos);
+            if (pos != std::strlen(fe)) throw std::invalid_argument("trailing");
+        } catch (...) {
+            err = "invalid AURELIA_SEND_FEE value";
+            return false;
+        }
+    }
+    const unsigned __int128 need_total = static_cast<unsigned __int128>(amount) + fee;
     // F82/F83: spendable candidates = long-term wallet coins + anonymous
     // coins (v2 public-value and v3 confidential) owned by this wallet.
     struct SelCoin {
@@ -1633,6 +1648,9 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         bool confidential = false;
         uint64_t effective_value = 0; // ct_value for CT coins, else coin.value
         Bytes blinding;               // CT input blinding (empty for public)
+        bool ring = false;            // F84: v4 ring-capable CT coin
+        Bytes ring_secret;
+        Bytes ring_pubkey;
     };
     std::vector<SelCoin> candidates;
     for (const auto& [op, c] : node.chain().utxo().coins()) {
@@ -1663,6 +1681,9 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         sc.confidential = ac.confidential;
         sc.effective_value = eff;
         sc.blinding = ac.blinding;
+        sc.ring = ac.ring;
+        sc.ring_secret = ac.ring_secret;
+        sc.ring_pubkey = ac.ring_pubkey;
         candidates.push_back(std::move(sc));
     }
     std::vector<SelCoin> selected;
@@ -1671,9 +1692,9 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         const uint64_t eff = sc.effective_value;
         selected.push_back(std::move(sc));
         total += eff;
-        if (total > amount) break;
+        if (total > need_total) break;
     }
-    if (selected.empty() || total < amount) {
+    if (selected.empty() || total < need_total) {
         err = "insufficient spendable wallet balance";
         return false;
     }
@@ -1702,7 +1723,7 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
     pay.value = pay_ct ? 0 : amount;
     pay.locking_script = to_locking;
     tx.outputs.push_back(pay);
-    uint64_t change_value = static_cast<uint64_t>(total) - amount;
+    uint64_t change_value = static_cast<uint64_t>(total - need_total);
     Bytes change_blinding;
     bool change_ct = false;
     if (change_value > 0) {
@@ -1729,6 +1750,7 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         tx.outputs.push_back(std::move(change));
     }
     if (ct_mode) {
+        tx.ct_fee = fee;
         std::vector<Bytes> in_b;
         std::vector<Bytes> out_b;
         for (const auto& sc : selected) in_b.push_back(sc.confidential ? sc.blinding : Bytes{});
@@ -1753,6 +1775,43 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
     } else {
         signed_ok = true;
         for (size_t i = 0; i < selected.size(); ++i) {
+            if (selected[i].ring) {
+                // F84: MLSAG ring signature with decoys sampled from all
+                // ring-capable (v4) coins in the UTXO set. The real member
+                // sits at a random position; no pubkey is revealed.
+                std::set<Bytes> seen{selected[i].ring_pubkey};
+                std::vector<Bytes> decoys;
+                for (const auto& [op2, c2] : node.chain().utxo().coins()) {
+                    if (op2 == selected[i].op) continue;
+                    ParsedLockingScript pp;
+                    if (!parse_p2sig_locking_script(c2.locking_script, pp) || !pp.ring) continue;
+                    CtPayloadParts cp;
+                    if (!parse_ct_payload_v4(pp.payload, cp)) continue;
+                    if (seen.insert(cp.ring_pubkey).second) decoys.push_back(cp.ring_pubkey);
+                }
+                for (size_t k = decoys.size(); k > 1; --k) {
+                    const size_t j = randombytes_uniform(static_cast<uint32_t>(k));
+                    std::swap(decoys[k - 1], decoys[j]);
+                }
+                if (decoys.size() > 10) decoys.resize(10);
+                std::vector<Bytes> members = decoys;
+                const size_t pos =
+                    members.empty() ? 0 : randombytes_uniform(
+                                            static_cast<uint32_t>(members.size() + 1));
+                members.insert(members.begin() + static_cast<std::ptrdiff_t>(pos),
+                               selected[i].ring_pubkey);
+                Bytes blob, image;
+                if (!ring_sign(ring_message_for(tx, i), members, pos, selected[i].ring_secret,
+                               blob, image)) {
+                    signed_ok = false;
+                    break;
+                }
+                tx.inputs[i].signature = std::move(blob);
+                tx.inputs[i].public_key.clear();
+                tx.inputs[i].sig_hash_type = kSigHashRing;
+                tx.inputs[i].sig_algorithm = SignatureAlgorithm::kSecp256k1Ring;
+                continue;
+            }
             const RevealedKeys* rev =
                 selected[i].anon ? nullptr : &node.chain().revealed_keys();
             if (!sign_transaction_input(params, tx, i, selected[i].coin, selected[i].key,

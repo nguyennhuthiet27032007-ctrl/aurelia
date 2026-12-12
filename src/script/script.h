@@ -22,6 +22,9 @@ constexpr uint8_t kScriptVersionAnon = 0x02;
 // recipient. The output's plaintext `value` field is 0 on chain; the
 // real value lives only inside the Pedersen commitment (see ct.h).
 constexpr uint8_t kScriptVersionConfidential = 0x03;
+// F84 ring-capable confidential outputs: v3 payload plus a trailing
+// 33-byte ring public key (secp256k1) enabling MLSAG ring spends.
+constexpr uint8_t kScriptVersionRingCT = 0x04;
 constexpr uint8_t kScriptCommitmentLen = 32;
 
 // Locking script layout (all integers little-endian):
@@ -37,12 +40,15 @@ Bytes make_p2sig_locking_script_commitment(SignatureAlgorithm alg, const Bytes& 
 Bytes make_anon_locking_script(SignatureAlgorithm alg, const Bytes& commitment, const Bytes& payload);
 // Builds a v3 confidential script (payload layout documented above).
 Bytes make_ct_locking_script(SignatureAlgorithm alg, const Bytes& commitment, const Bytes& payload);
+// Builds a v4 ring-capable confidential script (v3 payload + ring pubkey).
+Bytes make_ring_locking_script(SignatureAlgorithm alg, const Bytes& commitment, const Bytes& payload);
 
 struct ParsedLockingScript {
     SignatureAlgorithm algorithm = SignatureAlgorithm::kNone;
     Bytes commitment;
     bool anonymous = false;    // F82/F83: version 0x02 / 0x03
-    bool confidential = false; // F83: version 0x03
+    bool confidential = false; // F83/F84: version 0x03 / 0x04
+    bool ring = false;         // F84: version 0x04
     Bytes payload;             // F82/F83: v2/v3 payload (empty for v1)
 };
 
@@ -51,8 +57,11 @@ struct CtPayloadParts {
     Bytes value_commitment;
     Bytes range_proof;
     Bytes sealed;
+    Bytes ring_pubkey; // F84: v4 only (empty for v3)
 };
 bool parse_ct_payload(const Bytes& payload, CtPayloadParts& out);
+// F84: v4 payload = v3 fields with ring_pubkey(33) appended after sealed.
+bool parse_ct_payload_v4(const Bytes& payload, CtPayloadParts& out);
 
 bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out);
 bool locking_script_matches_key(const Bytes& locking_script, SignatureAlgorithm alg,

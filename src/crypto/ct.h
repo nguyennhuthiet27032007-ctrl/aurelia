@@ -47,10 +47,12 @@ bool ct_create_range_proof(uint64_t value, const Bytes& blinding32,
 bool ct_verify_range_proof(const Bytes& value_commitment33, const Bytes& proof);
 
 // Balance equation: sum(in_commitments) == sum(out_commitments) +
-// excess*H, excess a 32-byte big-endian scalar. All commitments are
-// 33-byte compressed points (all-zero encodes infinity).
+// fee*G + excess*H, excess a 32-byte big-endian scalar. All
+// commitments are 33-byte compressed points (all-zero encodes
+// infinity). F84: fee is the explicit CT transaction fee (0 = F83).
 bool ct_balance_ok(const std::vector<Bytes>& in_commitments,
-                   const std::vector<Bytes>& out_commitments, const Bytes& excess32);
+                   const std::vector<Bytes>& out_commitments, const Bytes& excess32,
+                   uint64_t fee = 0);
 
 // Random 32-byte scalar in [0, group_order).
 Bytes ct_random_scalar();

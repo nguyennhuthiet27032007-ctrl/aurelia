@@ -58,11 +58,15 @@ Bytes Transaction::serialize_full() const {
         w.compact_size(in.public_key.size());
         w.bytes(in.public_key);
     }
-    // F83: optional confidential excess suffix (absent for public txs,
-    // keeping their full serialization byte-identical to pre-F83).
+    // F83/F84: optional confidential witness suffix (absent for public
+    // txs, keeping their full serialization byte-identical): fee u64le
+    // || excess(32). Legacy 32-byte suffixes (F83) still deserialize.
     if (!ct_excess.empty()) {
-        w.compact_size(ct_excess.size());
-        w.bytes(ct_excess);
+        Bytes suffix;
+        for (int i = 0; i < 8; ++i) suffix.push_back(static_cast<uint8_t>(ct_fee >> (8 * i)));
+        suffix.insert(suffix.end(), ct_excess.begin(), ct_excess.end());
+        w.compact_size(suffix.size());
+        w.bytes(suffix);
     }
     return w.take();
 }
@@ -102,6 +106,7 @@ bool Transaction::deserialize_no_witness(const Bytes& data) {
         for (auto& out : outputs) if (!deserialize_output(r, out)) return false;
         lock_time = r.u32();
         ct_excess.clear();
+        ct_fee = 0;
         return r.empty();
     } catch (const SerializeError&) {
         return false;
@@ -140,12 +145,22 @@ bool Transaction::deserialize_full(const Bytes& data) {
             if (pk_len > kMaxTxSize) return false;
             in.public_key = r.bytes(pk_len);
         }
-        // F83: optional confidential excess suffix (32-byte scalar).
+        // F83/F84: optional confidential witness suffix.
         ct_excess.clear();
+        ct_fee = 0;
         if (!r.empty()) {
             const size_t ex_len = r.compact_size();
-            if (ex_len != 32) return false;
-            ct_excess = r.bytes(ex_len);
+            if (ex_len == 32) {
+                ct_excess = r.bytes(ex_len); // legacy F83 form, fee 0
+            } else if (ex_len == 40) {
+                Bytes suffix = r.bytes(ex_len);
+                uint64_t f = 0;
+                for (int i = 0; i < 8; ++i) f |= static_cast<uint64_t>(suffix[i]) << (8 * i);
+                ct_fee = f;
+                ct_excess.assign(suffix.begin() + 8, suffix.end());
+            } else {
+                return false;
+            }
         }
         return r.empty();
     } catch (const SerializeError&) {

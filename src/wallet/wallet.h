@@ -112,6 +112,11 @@ struct AnonCoin {
     bool confidential = false;
     uint64_t ct_value = 0;
     Bytes blinding; // 32 bytes when confidential
+    // F84 ring fields (v4 coins only): secp256k1 ring secret derived
+    // from the one-time seed, and the coin's ring public key.
+    bool ring = false;
+    Bytes ring_secret;
+    Bytes ring_pubkey;
 };
 
 // Scans a UTXO view for v2 anonymous outputs this wallet owns (sealed

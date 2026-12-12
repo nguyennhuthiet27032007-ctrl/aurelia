@@ -9,7 +9,7 @@ namespace {
 // policy treats their fee as 0 instead of deriving phantom fees from
 // the zeroed plaintext values of CT coins/outputs.
 bool script_is_ct(const Bytes& script) {
-    return !script.empty() && script[0] == 0x03; // kScriptVersionConfidential
+    return !script.empty() && (script[0] == 0x03 || script[0] == 0x04); // v3 CT / v4 ring-CT
 }
 } // namespace
 
@@ -228,7 +228,7 @@ std::vector<Transaction> TxMempool::select_for_block(const CoinsView& view, size
             }
         }
         ni.blocked = ct_tx ? !ok : (!ok || out_sum > in_sum);
-        ni.fee = (ct_tx || ni.blocked) ? 0 : (in_sum - out_sum);
+        ni.fee = ni.blocked ? 0 : (ct_tx ? tx.ct_fee : (in_sum - out_sum));
         ni.parents.assign(parents.begin(), parents.end());
         info.emplace(id, std::move(ni));
     }
@@ -377,13 +377,21 @@ bool TxMempool::fee_admissible(const Transaction& tx, const CoinsView& view,
                                size_t total_bytes, std::string& err) const {
     const bool load_rule = total_bytes > kFeeLoadBytes;
     if (!load_rule && base_fee_per_kb_ == 0) return true;
-    // F83: confidential txs have no plaintext fee to price.
+    // F84: confidential txs price by their explicit ct_fee.
     for (const auto& out : tx.outputs) {
-        if (script_is_ct(out.locking_script)) return true;
-    }
-    for (const auto& in : tx.inputs) {
-        if (const Coin* c = view.get(in.previous)) {
-            if (script_is_ct(c->locking_script)) return true;
+        if (script_is_ct(out.locking_script)) {
+            const size_t w = tx.weight();
+            const unsigned __int128 per_kb =
+                w ? static_cast<unsigned __int128>(tx.ct_fee) * 1024 / w : tx.ct_fee;
+            if (base_fee_per_kb_ > 0 && per_kb < base_fee_per_kb_) {
+                err = "fee below current base fee";
+                return false;
+            }
+            if (load_rule && per_kb < kMinFeePerKbUnderLoad) {
+                err = "fee too low under mempool load";
+                return false;
+            }
+            return true;
         }
     }
     unsigned __int128 in_sum = 0;

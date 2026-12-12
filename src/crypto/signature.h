@@ -13,6 +13,7 @@ enum class SignatureAlgorithm : uint16_t {
     kEd25519Legacy = 1, // development/regtest only; not post-quantum
     kMlDsa65 = 2,       // FIPS 204 primary signature algorithm
     kSlhDsa = 3,        // FIPS 205 backup candidate; registered, no backend yet
+    kSecp256k1Ring = 4, // F84: MLSAG ring spends (no standalone sign/verify)
 };
 
 struct SignatureBundle {

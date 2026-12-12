@@ -295,3 +295,14 @@ Full report: `docs/F83_CONFIDENTIAL_ANON_REPORT.md`. Suite 14.617 checks.
   attempted — stated plainly).
 - Phantom-fee guards in block validation, miner fee accounting and
   mempool; coinbase cannot create confidential outputs.
+
+## F84 update (ring signatures + CT fees, main)
+
+Full report: `docs/F84_RING_AND_FEES_REPORT.md`. Suite 14.931 checks.
+
+- **Sender anonymity:** MLSAG ring spends (11-member sets from
+  ring-capable CT coins) with key-image double-spend registry in
+  ChainState + snapshot v4. Anonymous payments now hide sender,
+  recipient and amount; graph edges are hidden for ring spends.
+- **CT fees:** explicit fee in the CT balance equation, honored by
+  validation, miner and mempool (wallet via `AURELIA_SEND_FEE`).

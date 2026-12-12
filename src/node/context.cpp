@@ -52,9 +52,11 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
     BigUInt snap_work;
     CoinsView snap_utxo;
     RevealedKeys snap_revealed;
+    std::set<Bytes> snap_key_images;
     std::string snap_err;
     const bool have_snapshot = storage_.load_utxo_snapshot(snap_index, snap_header, snap_work,
-                                                           snap_utxo, snap_revealed, snap_err);
+                                                           snap_utxo, snap_revealed, snap_key_images,
+                                                           snap_err);
     uint64_t skip_through = 0;
     bool have_skip = false;
     if (have_snapshot) {
@@ -118,7 +120,7 @@ bool NodeContext::initialize_with_storage(const std::string& path, std::string& 
         }
         if (!chain_.initialize_from_snapshot(static_cast<uint32_t>(snap_index + 1), tip_block,
                                               snap_work, std::move(snap_utxo),
-                                              std::move(snap_revealed), err)) {
+                                              std::move(snap_revealed), err, &snap_key_images)) {
             return false;
         }
         skip_through = snap_index;
@@ -570,7 +572,8 @@ bool NodeContext::snapshot_tip(std::string& err) {
     }
     const bool ok = storage_.store_utxo_snapshot(height - 1, chain_.tip().header,
                                                   chain_.tip_chainwork(), chain_.utxo(),
-                                                  chain_.revealed_keys(), err);
+                                                  chain_.revealed_keys(), chain_.spent_key_images(),
+                                                  err);
     if (ok && mmr_ && !mmr_path_.empty()) {
         std::string merr;
         if (!mmr_->save_to_file(mmr_path_, merr)) {
@@ -911,7 +914,7 @@ bool NodeContext::accept_transaction(const Transaction& tx, std::string& err) {
     // connect the transaction; block validation remains authoritative.
     CoinsView simulated = chain_.utxo();
     if (!validate_transaction(chain_.params(), tx, simulated, chain_.height() + 1, err,
-                              &chain_.revealed_keys())) {
+                              &chain_.revealed_keys(), &chain_.spent_key_images())) {
         // F68 orphan path: if every input exists in the chain+mempool view
         // (chained spend whose parent is mempool-only), park as orphan
         // instead of rejecting. Any other validation failure stands.

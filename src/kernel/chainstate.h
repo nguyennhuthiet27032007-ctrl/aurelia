@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -30,7 +31,8 @@ public:
     // contributes only its header; ancestors below it are not indexed.
     bool initialize_from_snapshot(uint32_t height, const Block& tip_block,
                                   const BigUInt& chainwork, CoinsView utxo,
-                                  RevealedKeys revealed, std::string& err);
+                                  RevealedKeys revealed, std::string& err,
+                                  const std::set<Bytes>* key_images = nullptr);
     bool accept_block(const Block& block, uint64_t now, std::string& err,
                       std::vector<std::pair<OutPoint, Coin>>* spent_out = nullptr);
 
@@ -42,6 +44,8 @@ public:
     const CoinsView& utxo() const { return tip_utxo_; }
     // F70: revealed-key index at the active tip (commitment -> pubkey).
     const RevealedKeys& revealed_keys() const { return tip_revealed_; }
+    // F84: spent ring key images at the active tip.
+    const std::set<Bytes>& spent_key_images() const { return tip_key_images_; }
     // F70: revealed-key index reconstructed for the branch ending at
     // `hash` (genesis-first walk; used on reorg/rollback paths, which
     // are rare compared to straight-line extension).
@@ -79,6 +83,8 @@ private:
         // view. Disconnecting restores exactly these and drops the block's
         // own outputs — no per-entry UTXO view is kept in memory.
         std::vector<std::pair<OutPoint, Coin>> spent;
+        // F84: ring key images spent by this block (undo on disconnect).
+        std::vector<Bytes> spent_key_images;
         // F68 ASERT anchor (epoch-start block of this entry's branch):
         // stamped at acceptance so expected-target computation is O(1)
         // instead of an O(epoch) parent walk per block.
@@ -96,6 +102,10 @@ private:
     // F70: fold every pubkey carried by this block's inputs into the
     // index (commitment derived from alg+pubkey; first reveal wins).
     static void collect_block_reveals(const Block& block, RevealedKeys& out);
+    // F84: key images from this block's ring inputs (already validated).
+    static std::vector<Bytes> collect_block_key_images(const Block& block);
+    // F84: spent key-image set for the branch ending at `hash`.
+    std::set<Bytes> key_images_at(const Hash512& hash) const;
     std::vector<uint64_t> timestamps_to(const Hash512& block_hash) const;
     uint64_t median_time_past_for(const Hash512& parent_hash) const;
     // Consensus difficulty enforcement (F64-01): the only target a block at
@@ -111,6 +121,8 @@ private:
     Hash512 tip_hash_{};
     CoinsView tip_utxo_; // UTXO set at the active tip only (computed via undo walks)
     RevealedKeys tip_revealed_; // F70: revealed-key index at the active tip
+    std::set<Bytes> tip_key_images_; // F84: spent ring key images at the tip
+    uint32_t snapshot_height_ = 0;   // F84: snapshot horizon (0 = genesis-seeded)
     bool initialized_ = false;
 };
 

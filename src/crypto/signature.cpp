@@ -25,7 +25,8 @@ const char* signature_algorithm_name(SignatureAlgorithm alg) {
 
 bool signature_algorithm_known(SignatureAlgorithm alg) {
     return alg == SignatureAlgorithm::kNone || alg == SignatureAlgorithm::kEd25519Legacy ||
-           alg == SignatureAlgorithm::kMlDsa65 || alg == SignatureAlgorithm::kSlhDsa;
+           alg == SignatureAlgorithm::kMlDsa65 || alg == SignatureAlgorithm::kSlhDsa ||
+           alg == SignatureAlgorithm::kSecp256k1Ring;
 }
 
 bool signature_algorithm_supported(SignatureAlgorithm alg) {
@@ -35,6 +36,7 @@ bool signature_algorithm_supported(SignatureAlgorithm alg) {
 
 size_t signature_public_key_size(SignatureAlgorithm alg) {
     switch (alg) {
+        case SignatureAlgorithm::kSecp256k1Ring: return 33; // compressed secp256k1 pubkey
         case SignatureAlgorithm::kEd25519Legacy: return crypto_sign_ed25519_PUBLICKEYBYTES;
         case SignatureAlgorithm::kMlDsa65: return ml_dsa_65::kPublicKeyBytes;
         case SignatureAlgorithm::kSlhDsa: return slh_dsa::kPublicKeyBytes;
@@ -44,6 +46,7 @@ size_t signature_public_key_size(SignatureAlgorithm alg) {
 
 size_t signature_secret_key_size(SignatureAlgorithm alg) {
     switch (alg) {
+        case SignatureAlgorithm::kSecp256k1Ring: return 32; // ring scalar
         case SignatureAlgorithm::kEd25519Legacy: return crypto_sign_ed25519_SECRETKEYBYTES;
         case SignatureAlgorithm::kMlDsa65: return ml_dsa_65::kSecretKeyBytes;
         case SignatureAlgorithm::kSlhDsa: return slh_dsa::kSecretKeyBytes;

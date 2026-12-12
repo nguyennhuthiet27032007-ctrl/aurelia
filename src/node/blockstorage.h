@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <map>
 #include <utility>
 #include <string>
@@ -68,8 +69,18 @@ public:
     bool store_utxo_snapshot(uint64_t height_index, const BlockHeader& tip_header,
                              const BigUInt& chainwork, const CoinsView& utxo,
                              const RevealedKeys& revealed, std::string& err);
+    // F84 v4 (with spent ring key images); the overloads above delegate
+    // with an empty image set (v3 snapshots load with an empty set --
+    // sound because ring spends did not exist before F84).
+    bool store_utxo_snapshot(uint64_t height_index, const BlockHeader& tip_header,
+                             const BigUInt& chainwork, const CoinsView& utxo,
+                             const RevealedKeys& revealed,
+                             const std::set<Bytes>& key_images, std::string& err);
     bool load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_header, BigUInt& chainwork,
                             CoinsView& utxo, RevealedKeys& revealed, std::string& err) const;
+    bool load_utxo_snapshot(uint64_t& height_index, BlockHeader& tip_header, BigUInt& chainwork,
+                            CoinsView& utxo, RevealedKeys& revealed,
+                            std::set<Bytes>& key_images, std::string& err) const;
     // Deletes block bodies and undo records with append index < `index`
     // (hash index entries are kept: hash->height lookups keep working while
     // body reads for pruned heights fail cleanly). Callers must snapshot at

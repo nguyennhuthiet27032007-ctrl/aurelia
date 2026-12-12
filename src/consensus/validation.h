@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
 #include <map>
 #include <string>
 
@@ -26,7 +27,9 @@ using RevealedKeys = std::map<Bytes, Bytes>;
 // Validates a non-coinbase transaction against a UTXO view and verifies signatures.
 bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
                           uint32_t spend_height, std::string& err,
-                          const RevealedKeys* revealed = nullptr);
+                          const RevealedKeys* revealed = nullptr,
+                          // F84: spent ring key images to reject against (nullptr = skip)
+                          const std::set<Bytes>* spent_key_images = nullptr);
 
 // Applies a fully validated non-coinbase transaction to a UTXO view.
 void apply_transaction(CoinsView& view, const Transaction& tx, uint32_t height);
@@ -43,7 +46,11 @@ void set_validation_workers_override(int n);
 bool validate_block(const ConsensusParams& params, const Block& block, const CoinsView& parent_view,
                     uint32_t height, uint64_t median_time_past, uint64_t now, std::string& err,
                     CoinsView* post_view = nullptr, const RevealedKeys* parent_revealed = nullptr,
-                    RevealedKeys* post_revealed = nullptr);
+                    RevealedKeys* post_revealed = nullptr,
+                    // F84: spent ring key images at the parent (checked, and
+                    // extended into post_key_images on success)
+                    const std::set<Bytes>* spent_key_images = nullptr,
+                    std::set<Bytes>* post_key_images = nullptr);
 
 Bytes sighash_preimage(const ConsensusParams& params, const Transaction& tx, size_t input_index,
                        const Coin& spent_coin, uint8_t sig_hash_type);

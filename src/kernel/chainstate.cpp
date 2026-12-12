@@ -5,6 +5,7 @@
 
 #include "consensus/chainwork.h"
 #include "consensus/validation.h"
+#include "crypto/ring.h"
 #include "crypto/signature.h"
 #include "script/script.h"
 
@@ -117,6 +118,7 @@ bool ChainState::rollback_to_hash(const Hash512& target) {
     for (const Entry* e : to_disconnect) disconnect_entry(*e, tip_utxo_);
     tip_hash_ = target;
     tip_revealed_ = revealed_at(target); // F70: index follows the tip back
+    tip_key_images_ = key_images_at(target); // F84: image set follows the tip back
     return true;
 }
 
@@ -259,7 +261,8 @@ static uint64_t current_unix_time() {
 
 bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_block,
                                           const BigUInt& chainwork, CoinsView utxo,
-                                          RevealedKeys revealed, std::string& err) {
+                                          RevealedKeys revealed, std::string& err,
+                                          const std::set<Bytes>* key_images) {
     if (initialized_) {
         err = "chainstate already initialized";
         return false;
@@ -272,6 +275,8 @@ bool ChainState::initialize_from_snapshot(uint32_t height, const Block& tip_bloc
     stamp_anchor(entry, tip_block, height, nullptr);
     tip_utxo_ = std::move(utxo);
     tip_revealed_ = std::move(revealed);
+    snapshot_height_ = height;
+    tip_key_images_ = key_images ? *key_images : std::set<Bytes>{};
     tip_hash_ = tip_block.header.hash();
     index_.emplace(tip_hash_, std::move(entry));
     initialized_ = true;
@@ -290,6 +295,53 @@ void ChainState::collect_block_reveals(const Block& block, RevealedKeys& out) {
             }
         }
     }
+}
+
+std::vector<Bytes> ChainState::collect_block_key_images(const Block& block) {
+    std::vector<Bytes> out;
+    for (const auto& tx : block.transactions) {
+        for (const auto& in : tx.inputs) {
+            if (in.sig_hash_type != kSigHashRing) continue;
+            RingProofInfo proof;
+            if (parse_ring_proof(in.signature, proof)) out.push_back(proof.key_image);
+        }
+    }
+    return out;
+}
+
+std::set<Bytes> ChainState::key_images_at(const Hash512& hash) const {
+    std::set<Bytes> out;
+    std::vector<const Entry*> branch;
+    const Entry* cur = nullptr;
+    auto it = index_.find(hash);
+    if (it != index_.end()) cur = &it->second;
+    bool rooted = false;
+    while (cur) {
+        branch.push_back(cur);
+        if (cur->parent == zero_hash512()) {
+            rooted = true;
+            break;
+        }
+        auto pit = index_.find(cur->parent);
+        cur = (pit == index_.end()) ? nullptr : &pit->second;
+    }
+    if (!rooted && snapshot_height_ > 0) {
+        // Snapshot-seeded branch: start from the snapshot's image set
+        // (tip_key_images_ minus entries above the horizon on the tip
+        // chain), then fold in this branch's post-horizon entries.
+        out = tip_key_images_;
+        const Entry* tcur = index_.find(tip_hash_) != index_.end() ? &index_.at(tip_hash_) : nullptr;
+        while (tcur && tcur->height > snapshot_height_) {
+            for (const auto& img : tcur->spent_key_images) out.erase(img);
+            if (tcur->parent == zero_hash512()) break;
+            auto pit = index_.find(tcur->parent);
+            tcur = (pit == index_.end()) ? nullptr : &pit->second;
+        }
+    }
+    for (auto rit = branch.rbegin(); rit != branch.rend(); ++rit) {
+        for (const auto& img : (*rit)->spent_key_images) out.insert(img);
+    }
+    return out;
 }
 
 RevealedKeys ChainState::revealed_at(const Hash512& hash) const {
@@ -389,11 +441,13 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     // has strictly more chainwork than its parent, so it becomes the tip.
     if (block.header.previous_hash == tip_hash_) {
         RevealedKeys post_revealed;
+        std::set<Bytes> post_images;
         if (!validate_block(params_, block, tip_utxo_, height, mtp, effective_now, err, nullptr,
-                            &tip_revealed_, &post_revealed)) {
+                            &tip_revealed_, &post_revealed, &tip_key_images_, &post_images)) {
             return false;
         }
         tip_revealed_ = std::move(post_revealed);
+        tip_key_images_ = std::move(post_images);
         std::vector<std::pair<OutPoint, Coin>> spent;
         for (size_t tx_i = 1; tx_i < block.transactions.size(); ++tx_i) {
             for (const auto& in : block.transactions[tx_i].inputs) {
@@ -411,6 +465,7 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
         entry.chainwork = new_chainwork;
         entry.parent = block.header.previous_hash;
         entry.spent = spent;
+        entry.spent_key_images = collect_block_key_images(block);
         stamp_anchor(entry, block, height, &parent_it->second);
         index_.emplace(block_hash, std::move(entry));
         apply_block_unchecked(block, height, tip_utxo_);
@@ -479,12 +534,14 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     }
     CoinsView parent_view = view;
 
+    const std::set<Bytes> saved_tip_images = tip_key_images_;
     auto restore_tip = [&]() {
         for (const Entry* e : to_parent) disconnect_block(*e, view);
         for (auto it = disconnected.rbegin(); it != disconnected.rend(); ++it) {
             apply_block_unchecked((*it)->block, (*it)->height, view);
         }
         tip_utxo_ = view;
+        tip_key_images_ = saved_tip_images;
     };
 
     CoinsView post_view;
@@ -492,9 +549,12 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     // its block history (reorg path is rare; straight-line extension
     // uses the maintained tip index above).
     RevealedKeys parent_revealed = revealed_at(block.header.previous_hash);
+    std::set<Bytes> parent_images = key_images_at(block.header.previous_hash);
     RevealedKeys post_revealed;
+    std::set<Bytes> post_images;
     if (!validate_block(params_, block, parent_view, height, mtp, effective_now, err,
-                        &post_view, &parent_revealed, &post_revealed)) {
+                        &post_view, &parent_revealed, &post_revealed, &parent_images,
+                        &post_images)) {
         restore_tip();
         return false;
     }
@@ -521,6 +581,7 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
     entry.chainwork = new_chainwork;
     entry.parent = block.header.previous_hash;
     entry.spent = spent;
+    entry.spent_key_images = collect_block_key_images(block);
     stamp_anchor(entry, block, height, &parent_it->second);
     index_.emplace(block_hash, std::move(entry));
 
@@ -528,6 +589,7 @@ bool ChainState::accept_block(const Block& block, uint64_t now, std::string& err
         tip_hash_ = block_hash;
         tip_utxo_ = std::move(post_view);
         tip_revealed_ = std::move(post_revealed); // F70: index of the winning branch
+        tip_key_images_ = std::move(post_images); // F84: winning branch image set
     } else {
         restore_tip();
     }

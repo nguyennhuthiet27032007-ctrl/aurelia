@@ -1,6 +1,7 @@
 #include "consensus/validation.h"
 #include "consensus/block_dependency_graph.h"
 #include "crypto/ct.h"
+#include "crypto/ring.h"
 
 #include <algorithm>
 #include <atomic>
@@ -196,7 +197,8 @@ static Bytes resolve_input_pubkey2(const TxInput& in, const Coin& coin,
 
 // F83 confidential helpers (payload layout lives in script.cpp).
 static bool script_is_confidential(const Bytes& script) {
-    return !script.empty() && script[0] == kScriptVersionConfidential;
+    return !script.empty() &&
+           (script[0] == kScriptVersionConfidential || script[0] == kScriptVersionRingCT);
 }
 
 // Commitment of a coin/output: CT value commitment from the script
@@ -282,7 +284,7 @@ bool validate_ct_balance(const Transaction& tx, const View& view, std::string& e
         err = "confidential transaction missing excess blinding";
         return false;
     }
-    if (!ct_balance_ok(in_commits, out_commits, tx.ct_excess)) {
+    if (!ct_balance_ok(in_commits, out_commits, tx.ct_excess, tx.ct_fee)) {
         err = "confidential balance equation failed";
         return false;
     }
@@ -335,7 +337,9 @@ template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
                                const View& view, uint32_t spend_height, std::string& err,
                                const PreverifiedSigs* pre, const RevealedKeys* revealed_base,
-                               RevealedKeys* added_out, bool allow_omission);
+                               RevealedKeys* added_out, bool allow_omission,
+                               const std::set<Bytes>* spent_key_images,
+                               std::set<Bytes>* tx_key_images_out);
 
 // F69 aggregate-spend validation: basic/chain/dup-input checks have
 // already passed in validate_transaction_impl. Resolves every input's
@@ -346,7 +350,10 @@ template <typename View>
 bool validate_aggregate_impl(const ConsensusParams& params, const Transaction& tx,
                              const View& view, uint32_t spend_height, std::string& err,
                              const RevealedKeys* revealed_base, RevealedKeys* added_out,
-                             bool allow_omission) {
+                             bool allow_omission, const std::set<Bytes>* spent_key_images,
+                             std::set<Bytes>* tx_key_images_out) {
+    (void)spent_key_images; // aggregate spends cannot be ring spends (rejected below)
+    (void)tx_key_images_out;
     RevealedKeys local; // F80: per-tx reveals (merged to added_out on success)
     if (tx.inputs.size() < 2) {
         err = "aggregate sighash requires at least two inputs";
@@ -574,12 +581,14 @@ ValidationPool& validation_pool() {
 
 bool validate_transaction(const ConsensusParams& params, const Transaction& tx, const CoinsView& view,
                           uint32_t spend_height, std::string& err,
-                          const RevealedKeys* revealed) {
+                          const RevealedKeys* revealed,
+                          const std::set<Bytes>* spent_key_images) {
     // Standalone validation reads the caller's index immutably; reveals
     // from this (unconfirmed) tx stay in the per-tx local set and are
     // discarded (added_out = nullptr), never leaking into the caller's set.
+    std::set<Bytes> tx_images;
     return validate_transaction_impl(params, tx, view, spend_height, err, nullptr, revealed,
-                                     nullptr, revealed != nullptr);
+                                     nullptr, revealed != nullptr, spent_key_images, &tx_images);
 }
 
 void set_validation_workers_override(int n) {
@@ -592,8 +601,11 @@ template <typename View>
 bool validate_transaction_impl(const ConsensusParams& params, const Transaction& tx,
                                const View& view, uint32_t spend_height, std::string& err,
                                const PreverifiedSigs* pre, const RevealedKeys* revealed_base,
-                               RevealedKeys* added_out, bool allow_omission) {
+                               RevealedKeys* added_out, bool allow_omission,
+                               const std::set<Bytes>* spent_key_images,
+                               std::set<Bytes>* tx_key_images_out) {
     RevealedKeys local; // F80 per-tx reveals (merged to added_out on success)
+    std::set<Bytes> tx_ring_images_local; // F84: merged to tx_key_images_out on success
     if (!check_tx_basic(tx, err)) return false;
     if (tx.is_coinbase()) {
         err = "coinbase transaction is not valid here";
@@ -614,7 +626,8 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
         // Aggregate spends verify one signature in this dedicated path;
         // per-input pre-verified verdicts (if any) do not apply.
         return validate_aggregate_impl(params, tx, view, spend_height, err, revealed_base,
-                                       added_out, allow_omission);
+                                       added_out, allow_omission, spent_key_images,
+                                       tx_key_images_out);
     }
     unsigned __int128 in_sum = 0;
     unsigned __int128 out_sum = 0;
@@ -628,6 +641,38 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
         }
         if (script_is_confidential(coin->locking_script)) ct_mode = true;
         in_sum += coin->value;
+        if (tx.inputs[i].sig_hash_type == kSigHashRing) {
+            // F84 MLSAG ring spend: the signature field carries the ring
+            // proof; authorization is the ring signature itself. No
+            // pubkey is revealed and nothing joins the revealed index.
+            ParsedLockingScript cps;
+            if (!parse_p2sig_locking_script(coin->locking_script, cps) || !cps.ring) {
+                err = "ring spend of a non-ring coin";
+                return false;
+            }
+            CtPayloadParts parts;
+            if (!parse_ct_payload_v4(cps.payload, parts)) {
+                err = "ring coin payload malformed";
+                return false;
+            }
+            Bytes image;
+            if (!ring_verify(ring_message_for(tx, i), parts.ring_pubkey,
+                             tx.inputs[i].signature, image)) {
+                err = "ring signature verification failed";
+                return false;
+            }
+            if (spent_key_images && spent_key_images->count(image)) {
+                err = "key image already spent";
+                return false;
+            }
+            if (tx_ring_images_local.count(image) ||
+                (tx_key_images_out && tx_key_images_out->count(image))) {
+                err = "duplicate key image in transaction";
+                return false;
+            }
+            tx_ring_images_local.insert(std::move(image));
+            continue;
+        }
         if (pre && i < pre->ok.size()) {
             // Pre-verified in parallel against this exact coin; consume the
             // stored verdict (and its exact error) in sequential order.
@@ -690,6 +735,9 @@ bool validate_transaction_impl(const ConsensusParams& params, const Transaction&
     (void)fee;
     if (added_out) {
         for (const auto& [k, v] : local) added_out->emplace(k, v);
+    }
+    if (tx_key_images_out) {
+        tx_key_images_out->insert(tx_ring_images_local.begin(), tx_ring_images_local.end());
     }
     return true;
 }
@@ -776,7 +824,8 @@ static void apply_coinbase(CoinsView& view, const Transaction& tx, uint32_t heig
 bool validate_block(const ConsensusParams& params, const Block& block, const CoinsView& parent_view,
                     uint32_t height, uint64_t median_time_past, uint64_t now, std::string& err,
                     CoinsView* post_view, const RevealedKeys* parent_revealed,
-                    RevealedKeys* post_revealed) {
+                    RevealedKeys* post_revealed, const std::set<Bytes>* spent_key_images,
+                    std::set<Bytes>* post_key_images) {
     if (!block.check_tx_count()) {
         err = "block tx_count mismatch";
         return false;
@@ -856,6 +905,9 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
     // and evolves input-by-input in sequential tx order. Omission is
     // only honored when the caller supplied a branch index.
     RevealedKeys revealed_work = parent_revealed ? *parent_revealed : RevealedKeys{};
+    // F84: running spent-key-image set (parent set + this block's ring spends).
+    std::set<Bytes> running_key_images =
+        spent_key_images ? *spent_key_images : std::set<Bytes>{};
     const bool allow_omission = parent_revealed != nullptr;
     unsigned __int128 fees128 = 0;
 
@@ -883,7 +935,16 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
             }
         }
         const size_t spend_n = block.transactions.size() - 1;
-        if (pworkers > 1 && parent_revealed != nullptr && spend_n >= min_txs) {
+        bool has_ring_input = false;
+        for (size_t ti = 1; ti < block.transactions.size() && !has_ring_input; ++ti) {
+            for (const auto& rin : block.transactions[ti].inputs) {
+                if (rin.sig_hash_type == kSigHashRing) has_ring_input = true;
+            }
+        }
+        // F84: ring blocks always take the sequential path (key-image
+        // uniqueness is then trivially ordered); perf is unaffected in
+        // practice since workers there only read shared state.
+        if (pworkers > 1 && parent_revealed != nullptr && spend_n >= min_txs && !has_ring_input) {
             BlockDependencyGraph graph = build_dependency_graph(block);
             if (graph.clean()) {
                 struct TxAnalysis {
@@ -963,7 +1024,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                             try {
                                 ok = validate_transaction_impl(params, tx, lview, height, terr,
                                                                nullptr, &cur_revealed, nullptr,
-                                                               true);
+                                                               true, nullptr, nullptr);
                             } catch (...) {
                                 // A throwing worker must never terminate the
                                 // process or publish partial state: record a
@@ -1027,9 +1088,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
                                     in_sum += coin->value;
                             }
                             for (const auto& out : tx.outputs) out_sum += out.value;
-                            // F83: confidential txs pay no plaintext fee;
-                            // crediting in_sum-out_sum would mint phantom fees.
-                            if (!tx_uses_confidential(tx, work) && in_sum >= out_sum) {
+                            // F83/F84: CT fees are explicit (tx.ct_fee);
+                            // plaintext in/out sums would mint phantom fees.
+                            if (tx_uses_confidential(tx, work)) {
+                                fees128 += tx.ct_fee;
+                            } else if (in_sum >= out_sum) {
                                 fees128 += in_sum - out_sum;
                             }
                             apply_tx_overlay(work, tx, height, false);
@@ -1119,11 +1182,13 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         const PreverifiedSigs* pre =
             pre_sigs.empty() ? nullptr : &pre_sigs[tx_index - 1];
         RevealedKeys added;
+        std::set<Bytes> tx_images;
         if (!validate_transaction_impl(params, tx, work, height, err, pre, &revealed_work,
-                                       &added, allow_omission)) {
+                                       &added, allow_omission, &running_key_images, &tx_images)) {
             return false;
         }
         revealed_work.insert(added.begin(), added.end());
+        running_key_images.insert(tx_images.begin(), tx_images.end());
         // fee = inputs - outputs; recompute cheaply from the view before applying.
         unsigned __int128 in_sum = 0;
         unsigned __int128 out_sum = 0;
@@ -1132,7 +1197,11 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
             if (coin) in_sum += coin->value;
         }
         for (const auto& out : tx.outputs) out_sum += out.value;
-        if (!tx_uses_confidential(tx, work) && in_sum >= out_sum) fees128 += in_sum - out_sum;
+        if (tx_uses_confidential(tx, work)) {
+            fees128 += tx.ct_fee;
+        } else if (in_sum >= out_sum) {
+            fees128 += in_sum - out_sum;
+        }
         apply_tx_overlay(work, tx, height, false);
     }
 
@@ -1163,6 +1232,7 @@ bool validate_block(const ConsensusParams& params, const Block& block, const Coi
         }
     }
     if (post_revealed) *post_revealed = revealed_work;
+    if (post_key_images) *post_key_images = running_key_images;
     return true;
 }
 

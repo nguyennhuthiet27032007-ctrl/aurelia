@@ -44,6 +44,11 @@ Bytes make_ct_locking_script(SignatureAlgorithm alg, const Bytes& commitment,
     return make_versioned_locking_script(kScriptVersionConfidential, alg, commitment, payload);
 }
 
+Bytes make_ring_locking_script(SignatureAlgorithm alg, const Bytes& commitment,
+                               const Bytes& payload) {
+    return make_versioned_locking_script(kScriptVersionRingCT, alg, commitment, payload);
+}
+
 bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out) {
     // Reader throws SerializeError on truncated input; a short or malformed
     // locking script (e.g. from an untrusted block) must be a clean rejection,
@@ -52,7 +57,7 @@ bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out) {
         Reader r(script);
         const uint8_t version = r.u8();
         if (version != kScriptVersionP2Sig && version != kScriptVersionAnon &&
-            version != kScriptVersionConfidential) {
+            version != kScriptVersionConfidential && version != kScriptVersionRingCT) {
             return false;
         }
         uint16_t alg = r.u16();
@@ -61,7 +66,8 @@ bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out) {
         if (len != kScriptCommitmentLen) return false;
         Bytes commitment = r.bytes(len);
         Bytes payload;
-        if (version == kScriptVersionAnon || version == kScriptVersionConfidential) {
+        if (version == kScriptVersionAnon || version == kScriptVersionConfidential ||
+            version == kScriptVersionRingCT) {
             if (r.remaining() < 1) return false; // payload is mandatory in v2/v3
             payload = r.bytes(r.remaining());
         } else if (r.remaining() != 0) {
@@ -70,7 +76,8 @@ bool parse_p2sig_locking_script(const Bytes& script, ParsedLockingScript& out) {
         out.algorithm = static_cast<SignatureAlgorithm>(alg);
         out.commitment = std::move(commitment);
         out.anonymous = version != kScriptVersionP2Sig;
-        out.confidential = version == kScriptVersionConfidential;
+        out.confidential = version == kScriptVersionConfidential || version == kScriptVersionRingCT;
+        out.ring = version == kScriptVersionRingCT;
         out.payload = std::move(payload);
         return r.empty();
     } catch (const SerializeError&) {
@@ -98,6 +105,21 @@ bool parse_ct_payload(const Bytes& payload, CtPayloadParts& out) {
     out.range_proof.assign(payload.begin() + 35, payload.begin() + 35 + proof_len);
     out.sealed.assign(payload.begin() + 35 + proof_len, payload.end());
     return !out.sealed.empty();
+}
+
+
+bool parse_ct_payload_v4(const Bytes& payload, CtPayloadParts& out) {
+    // Layout: value_commitment(33) || proof_len u16le || range_proof ||
+    //         sealed || ring_pubkey(33)
+    if (payload.size() < 33 + 2 + 33) return false;
+    out.ring_pubkey.assign(payload.end() - 33, payload.end());
+    Bytes body(payload.begin(), payload.end() - 33);
+    CtPayloadParts core;
+    if (!parse_ct_payload(body, core)) return false;
+    out.value_commitment = core.value_commitment;
+    out.range_proof = core.range_proof;
+    out.sealed = core.sealed;
+    return true;
 }
 
 } // namespace aurelia

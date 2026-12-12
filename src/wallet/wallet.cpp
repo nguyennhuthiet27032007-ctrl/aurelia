@@ -7,6 +7,7 @@
 #include "consensus/validation.h"
 #include "crypto/hash.h"
 #include "crypto/ct.h"
+#include "crypto/ring.h"
 #include "script/script.h"
 
 #include <sodium.h>
@@ -200,16 +201,22 @@ Bytes make_ct_payment_script(const Bytes& recipient_curve25519_pub32, uint64_t v
                         recipient_curve25519_pub32.data()) != 0) {
         return {};
     }
+    // F84: every new CT payment is ring-capable (v4): append the ring
+    // public key derived from the same one-time seed.
+    Bytes ring_secret = ring_secret_from_seed(Bytes(seed, seed + 32));
+    Bytes ring_pub = ring_pubkey_from_secret(ring_secret);
+    if (ring_pub.empty()) return {};
     Bytes payload;
     payload.insert(payload.end(), value_commitment.begin(), value_commitment.end());
     payload.push_back(static_cast<uint8_t>(proof.size() & 0xff));
     payload.push_back(static_cast<uint8_t>((proof.size() >> 8) & 0xff));
     payload.insert(payload.end(), proof.begin(), proof.end());
     payload.insert(payload.end(), sealed.begin(), sealed.end());
+    payload.insert(payload.end(), ring_pub.begin(), ring_pub.end());
     Bytes commitment =
         public_key_commitment(SignatureAlgorithm::kEd25519Legacy, one_time.public_key,
                               kScriptCommitmentLen);
-    Bytes script = make_ct_locking_script(SignatureAlgorithm::kEd25519Legacy, commitment, payload);
+    Bytes script = make_ring_locking_script(SignatureAlgorithm::kEd25519Legacy, commitment, payload);
     if (!script.empty() && blinding_out) *blinding_out = blinding;
     return script;
 }
@@ -229,7 +236,10 @@ std::vector<AnonCoin> scan_anon_coins(const CoinsView& utxo, const WalletKey& wa
         }
         Bytes sealed;
         CtPayloadParts parts;
-        if (parsed.confidential) {
+        if (parsed.ring) {
+            if (!parse_ct_payload_v4(parsed.payload, parts)) continue;
+            sealed = parts.sealed;
+        } else if (parsed.confidential) {
             if (!parse_ct_payload(parsed.payload, parts)) continue;
             sealed = parts.sealed;
         } else {
@@ -268,6 +278,15 @@ std::vector<AnonCoin> scan_anon_coins(const CoinsView& utxo, const WalletKey& wa
         }
         ac.one_time_seed = std::move(seed);
         ac.one_time_public_key = kp.public_key;
+        if (parsed.ring) {
+            // F84: ring capability must verify against the payload key.
+            Bytes rsec = ring_secret_from_seed(ac.one_time_seed);
+            Bytes rpub = ring_pubkey_from_secret(rsec);
+            if (rpub.empty() || rpub != parts.ring_pubkey) continue;
+            ac.ring = true;
+            ac.ring_secret = std::move(rsec);
+            ac.ring_pubkey = std::move(rpub);
+        }
         out.push_back(std::move(ac));
     }
     return out;

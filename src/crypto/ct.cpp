@@ -418,7 +418,8 @@ bool ct_verify_range_proof(const Bytes& value_commitment33, const Bytes& proof) 
 }
 
 bool ct_balance_ok(const std::vector<Bytes>& in_commitments,
-                   const std::vector<Bytes>& out_commitments, const Bytes& excess32) {
+                   const std::vector<Bytes>& out_commitments, const Bytes& excess32,
+                   uint64_t fee) {
     if (!ec_ready() || excess32.size() != kCtScalarSize) return false;
     EcPointPtr lhs = new_point(ec().group);
     for (const Bytes& enc : in_commitments) {
@@ -441,6 +442,20 @@ bool ct_balance_ok(const std::vector<Bytes>& in_commitments,
     if (!mul_point(xh, ec().gen_h.get(), x.get())) return false;
     EcPointPtr total;
     if (!point_add(total, rhs.get(), xh.get())) return false;
+    if (fee != 0) {
+        unsigned char vb[8];
+        for (int i = 0; i < 8; ++i) vb[i] = static_cast<unsigned char>(fee >> (8 * i));
+        BnPtr feeb(BN_new());
+        BN_lebin2bn(vb, 8, feeb.get());
+        EcPointPtr fg(new_point(ec().group));
+        BnCtxPtr fctx(BN_CTX_new());
+        if (EC_POINT_mul(ec().group, fg.get(), feeb.get(), nullptr, nullptr, fctx.get()) != 1) {
+            return false;
+        }
+        EcPointPtr total2;
+        if (!point_add(total2, total.get(), fg.get())) return false;
+        total = std::move(total2);
+    }
     BnCtxPtr ctx(BN_CTX_new());
     return EC_POINT_cmp(ec().group, lhs.get(), total.get(), ctx.get()) == 0;
 }

@@ -45,6 +45,11 @@ struct Transaction {
     std::vector<TxInput> inputs;
     std::vector<TxOutput> outputs;
     uint32_t lock_time = 0;
+    // F84: explicit confidential-tx fee (plaintext u64, charged via
+    // the balance equation as fee*G; 0 for public txs where the fee
+    // is implicit in input/output sums). Serialized only inside the
+    // ct_excess witness suffix (fee||excess); see transaction.cpp.
+    uint64_t ct_fee = 0;
     // F83: confidential-tx balance witness — 32-byte excess blinding
     // scalar x with sum(in_commitments) == sum(out_commitments) + x*H.
     // Empty for non-confidential txs (never serialized then, so public
