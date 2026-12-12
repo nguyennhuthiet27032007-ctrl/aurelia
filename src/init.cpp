@@ -9,6 +9,6 @@ bool app_init() {
     return true;
 }
 
-const char* app_version() { return "0.1.0-spec"; }
+const char* app_version() { return "1.0.0-rc1"; }
 
 } // namespace aurelia

@@ -54,3 +54,36 @@ Nó là đầu ra kiểm thử của cơ chế, **không phải** genesis testne
 | genesis hash | `416a1853…` (pin trong test) | `226f65f5…` (pin trong test) |
 
 Mainnet genesis và consensus parameters không bị F50 sửa đổi.
+
+## Runbook mở Public Testnet (chuẩn bị phát hành — chờ owner kích hoạt)
+
+Trạng thái chuẩn bị tính đến v1.0.0-rc1: **mọi bước dưới đây đã sẵn sàng
+trong code/scripts; chưa bước nào được thực thi trên mạng thật.** Việc
+còn lại thuần là quyết định/ký của owner (mục "Việc owner cần phê duyệt"
+ở trên):
+
+1. **Chốt tham số**: rà soát bảng tham số; chạy
+   `python3 scripts/genesis_tool.py validate` (phải PASS) và
+   `python3 scripts/genesis_tool.py show --binary <aurelia>` để đối chiếu
+   với code (code thắng khi lệch).
+2. **Đóng băng genesis**: ghi các trường phê duyệt thành `APPROVED` trong
+   bản params JSON của operator rồi chạy
+   `python3 scripts/genesis_tool.py freeze --params <file> --output <manifest> --owner-approved`.
+   Tool từ chối (exit 3) khi còn bất kỳ trường PROPOSED nào. Công bố
+   manifest + genesis hash để cộng đồng tái lập độc lập.
+3. **Seed nodes**: `scripts/bootstrap_node.sh <workdir>` tạo cấu trúc +
+   `seed-node.env` (quyền 600, không tự tạo khóa). Operator điền mạng/
+   identity/peer, khởi động bằng `aurelia --network testnet serve 19331 <data>`
+   (systemd mẫu: `ops/aurelia-node.service`). Đa dạng operator độc lập là
+   yêu cầu bắt buộc trước khi công bố seed list.
+4. **Faucet**: `scripts/faucet.py` mặc định dry-run (chỉ in lệnh sẽ chạy);
+   phát thật cần đủ `--live` + `AURELIA_FAUCET_LIVE=1` + `--confirm-address`
+   khớp chính xác, có rate-limit theo địa chỉ và trần `--max-amount`.
+   Chạy thử toàn bộ bằng dry-run trên testnet riêng trước khi mở public.
+5. **Công bố**: phát hành binaries v1.0.0-rc1 kèm `SHA256SUMS.txt`
+   (hiện unsigned theo chính sách — chữ ký GPG chỉ khi owner cung cấp
+   khóa chính thức), genesis hash đã đóng băng, danh sách seed, và kênh
+   báo lỗi bảo mật riêng tư theo `SECURITY.md`.
+6. **Vận hành**: backup/restore (`scripts/backup_node.sh`,
+   `scripts/restore_node.sh`), monitoring (`scripts/monitor_node.py`,
+   `ops/monitoring.md`), log rotation (`ops/logrotate-aurelia`).

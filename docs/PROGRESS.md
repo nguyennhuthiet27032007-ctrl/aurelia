@@ -200,6 +200,12 @@ tuần tự trong cùng một phiên. Xem ghi chú thực thi trong `MODEL_ASSIG
   600 request song song → 395×200 + 205×429 trong 14 giây.
 - Chi tiết: `TEST_REPORT.md`.
 
+- **F84 (2026-12-12):** ring signatures MLSAG secp256k1 (ẩn người gửi, key-image registry trong ChainState + snapshot v4, reorg/rollback-safe) + CT fees tường minh qua balance equation; suite 14.931 checks; live ring spend qua CLI OK. Report: `docs/F84_RING_AND_FEES_REPORT.md`.
+- **F83 (2026-12-12):** confidential amounts cho anonymous payments — Pedersen commitments + range proofs (script v3), balance equation thay plaintext sums; chặn phantom-fee ở validate_block/miner/mempool, coinbase cấm CT output. Suite 14.617. Report: `docs/F83_CONFIDENTIAL_ANON_REPORT.md`.
+- **F82 (2026-12-12):** giao dịch ẩn danh do người gửi chọn (one-time outputs script v2, sealed tới curve25519 key suy ra từ Ed25519 seed; `wallet anon-address`); suite 14.286. Report: `docs/F82_ANON_TRANSACTIONS_REPORT.md`.
+- **F81 (2026-12-11/12):** pool share accounting v2, sync chunk retry, persistent validation pool; toàn bộ stack f62→f81 fast-forward vào `main`. Suite 13.995. Report: `docs/F81_COMPLETE_REMAINING_REPORT.md`.
+- **v1.0.0-rc1 (2026-12-12):** chuẩn bị public — bump version 1.0.0-rc1, README/release notes viết lại theo trạng thái thật, runbook mở Public Testnet sẵn sàng (tham số vẫn PROPOSED chờ owner ký duyệt đóng băng genesis), unsigned release artifacts + SHA256SUMS. Chưa mainnet, chưa công bố testnet, chưa audit độc lập.
+
 ## Hàng đợi tiếp theo
 
 Xem `TASK_QUEUE.md` mục "Cập nhật" (T-13 trở đi): undo data + UTXO
