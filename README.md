@@ -6,7 +6,7 @@ privacy: the sender chooses per payment between public, anonymous
 (one-time outputs), confidential amounts (Pedersen commitments + range
 proofs) and ring signatures that hide which coin funded the spend.
 
-**Status: v1.0.0-rc1 release candidate — pre-mainnet, unaudited.**
+**Status: v1.0.0-rc2 release candidate — pre-mainnet, unaudited.**
 A public testnet parameter set exists in `docs/PUBLIC_TESTNET_PARAMETERS.md`
 but is still **PROPOSED**: no public testnet is running, no new genesis is
 frozen, and mainnet has not been launched. Do not use this code for real

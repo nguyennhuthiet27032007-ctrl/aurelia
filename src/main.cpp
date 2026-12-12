@@ -174,7 +174,16 @@ static int cmd_doctor(const std::string& storage_path, bool repair) {
         std::cerr << "doctor: storage path does not exist: " << storage_path << "\n";
         return 2;
     }
-    DoctorReport rep = diagnose_storage(storage_path, active_params(), repair);
+    DoctorReport rep;
+    try {
+        rep = diagnose_storage(storage_path, active_params(), repair);
+    } catch (const std::exception& e) {
+        std::cerr << "doctor: diagnosis failed with exception: " << e.what() << "\n";
+        return 1;
+    } catch (...) {
+        std::cerr << "doctor: diagnosis failed with unknown exception\n";
+        return 1;
+    }
     if (!rep.opened) {
         std::cerr << "doctor: cannot open storage: " << rep.repair_err << "\n";
         return 2;

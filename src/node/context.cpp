@@ -47,13 +47,21 @@ void NodeContext::janitor_loop() {
             std::this_thread::sleep_for(std::chrono::seconds(1));
         }
         if (stop_janitor_.load()) break;
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        size_t evicted =
-            mempool_.purge_expired(std::chrono::steady_clock::now() - std::chrono::hours(1));
-        evicted += mempool_.revalidate(chain_.params(), chain_.utxo(), chain_.height() + 1,
-                                       &chain_.revealed_keys(), &chain_.spent_key_images());
-        if (evicted > 0) {
-            std::cerr << "mempool janitor: evicted " << evicted << " stale transaction(s)\n";
+        // F86 scan finding: an escaping exception here would terminate the
+        // process. The janitor pass is fully contained: log and retry next cycle.
+        try {
+            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            size_t evicted =
+                mempool_.purge_expired(std::chrono::steady_clock::now() - std::chrono::hours(1));
+            evicted += mempool_.revalidate(chain_.params(), chain_.utxo(), chain_.height() + 1,
+                                           &chain_.revealed_keys(), &chain_.spent_key_images());
+            if (evicted > 0) {
+                std::cerr << "mempool janitor: evicted " << evicted << " stale transaction(s)\n";
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "mempool janitor pass failed (contained): " << e.what() << "\n";
+        } catch (...) {
+            std::cerr << "mempool janitor pass failed (unknown exception, contained)\n";
         }
     }
 }

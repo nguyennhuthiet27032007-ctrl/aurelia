@@ -68,3 +68,11 @@ Everything in `docs/PUBLIC_TESTNET_PARAMETERS.md` is prepared except the
 owner approvals listed there (parameter freeze, genesis creation,
 seed operators, GPG identity if signing). One approval flips the gate:
 `scripts/genesis_tool.py freeze` refuses to run until then, by design.
+
+## v1.0.0-rc2 (post-scan respin)
+
+Identical scope to rc1 plus the five-pass scan fixes (key-image
+snapshot-horizon reconstruction, janitor/doctor exception
+firewalls). Verified: 10/10 + 3/3 consecutive full-suite runs green
+(15.226 checks), CI green on both jobs. Binary `version` reports
+`1.0.0-rc2`; the rc1 tag remains on dc09987 for reference.

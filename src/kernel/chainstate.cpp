@@ -318,6 +318,11 @@ std::set<Bytes> ChainState::key_images_at(const Hash512& hash) const {
     bool rooted = false;
     while (cur) {
         branch.push_back(cur);
+        // F86 scan fix: header-only entries seeded below the snapshot can
+        // walk all the way to genesis, which would falsely mark the branch
+        // "rooted" and drop the snapshot's key-image set. Stop at the
+        // snapshot horizon and merge the snapshot base set below.
+        if (snapshot_height_ > 0 && cur->height == snapshot_height_) break;
         if (cur->parent == zero_hash512()) {
             rooted = true;
             break;

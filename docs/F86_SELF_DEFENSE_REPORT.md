@@ -76,3 +76,23 @@ previous hash.
 - Live: `aurelia version` → `aurelia 1.0.0-rc1`; self-upgrade
   refusal/swap/rollback exercised against the built `dist/`.
 - Full suite 15.226 checks green; CI green on `main` before tagging.
+
+## Addendum — 5-pass source scan (post-rc1)
+
+A five-lens rescan (consensus/crypto correctness, memory/UB, error
+handling, concurrency, serialization symmetry) plus 10 consecutive
+full-suite runs found and fixed:
+
+1. `key_images_at` on snapshot-seeded nodes could walk header-only
+   entries to genesis and drop the snapshot key-image base during
+   reorg reconstruction — now stops at the snapshot horizon.
+2. Mempool janitor pass had no exception firewall (an escaping
+   exception would terminate the node) — now contained, logged,
+   retried next cycle. Same wrap applied to the `doctor` CLI path.
+3. Remaining candidates were assessed fail-closed (unchecked
+   OpenSSL scalar ops can only make proofs/signatures reject, never
+   accept) and needed no change.
+
+Verification: 10/10 suite runs green pre-fix (15.226 checks each),
+3/3 green after fixes. Released as v1.0.0-rc2 (rc1 tag remains on
+dc09987; no history was rewritten).
