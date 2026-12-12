@@ -4189,6 +4189,190 @@ static void test_parallel_block_validation() {
     for (const auto& m : mature) CHECK(chain.utxo().get(m.prev) == nullptr);
 }
 
+// F82: sender-chosen anonymous (one-time output) payments. Public
+// payments are unchanged; anonymous payments pay a v2 script whose
+// commitment is a fresh one-time key, with the seed sealed to the
+// recipient's curve25519 key (converted from their Ed25519 seed).
+static void test_f82_anon_transactions() {
+    // --- script v2 roundtrip / rejection -----------------------------------
+    {
+        Bytes commitment(32, 0xAB);
+        Bytes payload(80, 0xCD);
+        Bytes script = make_anon_locking_script(SignatureAlgorithm::kEd25519Legacy,
+                                                commitment, payload);
+        CHECK(script.size() == 1 + 2 + 1 + 32 + 80);
+        ParsedLockingScript parsed;
+        CHECK(parse_p2sig_locking_script(script, parsed));
+        CHECK(parsed.anonymous);
+        CHECK(parsed.algorithm == SignatureAlgorithm::kEd25519Legacy);
+        CHECK(parsed.commitment == commitment);
+        CHECK(parsed.payload == payload);
+        // Empty payload is not a valid v2 script.
+        CHECK(make_anon_locking_script(SignatureAlgorithm::kEd25519Legacy, commitment, {})
+              .empty());
+        // Truncated v2 (header promises 32-byte commitment, cut short).
+        Bytes shorty(script.begin(), script.begin() + 10);
+        ParsedLockingScript junk;
+        CHECK(!parse_p2sig_locking_script(shorty, junk));
+        // v1 scripts still parse as non-anonymous with empty payload.
+        auto w0 = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+        CHECK(w0.has_value());
+        ParsedLockingScript p1;
+        CHECK(parse_p2sig_locking_script(w0->locking_script, p1));
+        CHECK(!p1.anonymous && p1.payload.empty());
+    }
+    // --- anon address codec -------------------------------------------------
+    auto alice = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto bob = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    auto carol = create_wallet_key(SignatureAlgorithm::kEd25519Legacy);
+    CHECK(alice && bob && carol);
+    Bytes bob_curve;
+    CHECK(wallet_curve25519_pubkey(*bob, bob_curve));
+    CHECK(bob_curve.size() == 32);
+    {
+        const std::string addr = encode_anon_address(bob_curve, params().address_prefix);
+        CHECK(addr.size() == 80);
+        CHECK(addr.substr(0, 4) == anon_address_prefix_for(params().address_prefix));
+        Bytes decoded;
+        CHECK(decode_anon_address(addr, params().address_prefix, decoded));
+        CHECK(decoded == bob_curve);
+        // Wrong network prefix and tampered checksum are rejected.
+        Bytes junk;
+        CHECK(!decode_anon_address(addr, "aut1", junk));
+        std::string tampered = addr;
+        tampered.back() = tampered.back() == '0' ? '1' : '0';
+        CHECK(!decode_anon_address(tampered, params().address_prefix, junk));
+    }
+    // ML-DSA wallets cannot receive/scan anonymous outputs.
+    {
+        auto pq = create_wallet_key(SignatureAlgorithm::kMlDsa65);
+        CHECK(pq.has_value());
+        Bytes pk;
+        CHECK(!wallet_curve25519_pubkey(*pq, pk));
+        CHECK(encode_anon_address(pk, params().address_prefix).empty());
+    }
+    // --- make + scan a synthetic anonymous coin -----------------------------
+    {
+        Bytes script = make_anon_payment_script(bob_curve);
+        CHECK(!script.empty());
+        Coin coin;
+        coin.value = 12345;
+        coin.locking_script = script;
+        coin.height = 7;
+        coin.coinbase = false;
+        CoinsView view;
+        OutPoint op{Hash256{0x11}, 0};
+        view.add(op, coin);
+        auto found = scan_anon_coins(view, *bob);
+        CHECK(found.size() == 1);
+        CHECK(found[0].prev == op);
+        CHECK(found[0].coin.value == 12345);
+        CHECK(found[0].one_time_seed.size() == 32);
+        // The derived one-time key really matches the script commitment.
+        KeyPair kp = keypair_from_ed25519_seed(found[0].one_time_seed);
+        CHECK(kp.algorithm == SignatureAlgorithm::kEd25519Legacy);
+        CHECK(locking_script_matches_key(script, kp.algorithm, kp.public_key));
+        // Carol (different wallet) sees nothing; tampered payload neither.
+        CHECK(scan_anon_coins(view, *carol).empty());
+        Bytes tampered_script = script;
+        tampered_script.back() ^= 0xff;
+        Coin bad = coin;
+        bad.locking_script = tampered_script;
+        CoinsView bad_view;
+        bad_view.add(op, bad);
+        CHECK(scan_anon_coins(bad_view, *bob).empty());
+        // A's public coins are invisible to the anon scan.
+        CoinsView pub_view;
+        Coin pub_coin;
+        pub_coin.value = 1;
+        pub_coin.locking_script = bob->locking_script;
+        pub_view.add(op, pub_coin);
+        CHECK(scan_anon_coins(pub_view, *bob).empty());
+    }
+    // --- end-to-end: public coin -> anonymous output -> public spend --------
+    {
+        ChainState chain(params());
+        std::string err;
+        CHECK(chain.initialize(err));
+        struct Mature {
+            Coin coin;
+            OutPoint prev;
+        };
+        std::vector<Mature> mature;
+        for (uint32_t h = 1; h <= 120; ++h) {
+            Block b;
+            CHECK(mine_block(params(), chain, alice->locking_script, {}, timestamp_for(chain, h),
+                             0, 1000000, b, err));
+            CHECK(accept(chain, b, &err));
+            if (h <= 4 && !b.transactions.empty()) {
+                const TxOutput& co = b.transactions[0].outputs[0];
+                Coin coin;
+                coin.value = co.value;
+                coin.locking_script = co.locking_script;
+                coin.height = h;
+                coin.coinbase = true;
+                mature.push_back({coin, OutPoint{b.transactions[0].txid(), 0}});
+            }
+        }
+        CHECK(mature.size() == 4);
+        const uint32_t height = chain.height() + 1;
+        // Alice pays Bob anonymously: output 0 = one-time anon script.
+        Bytes anon_script = make_anon_payment_script(bob_curve);
+        CHECK(!anon_script.empty());
+        Transaction pay;
+        pay.version = kTxVersion1;
+        pay.chain_id = params().chain_id;
+        TxInput in;
+        in.previous = mature[0].prev;
+        pay.inputs.push_back(in);
+        TxOutput out0;
+        out0.value = mature[0].coin.value - 2000;
+        out0.locking_script = anon_script;
+        pay.outputs.push_back(out0);
+        TxOutput change;
+        change.value = 1000;
+        change.locking_script = alice->locking_script;
+        pay.outputs.push_back(change);
+        CHECK(sign_transaction_input(params(), pay, 0, mature[0].coin, alice->keypair));
+        Block b1;
+        CHECK(mine_block(params(), chain, alice->locking_script, {pay},
+                         timestamp_for(chain, height), 0, 1000000, b1, err));
+        CHECK(accept(chain, b1, &err));
+        // Bob scans: exactly the anonymous coin, value intact.
+        auto bob_coins = scan_anon_coins(chain.utxo(), *bob);
+        CHECK(bob_coins.size() == 1);
+        CHECK(bob_coins[0].coin.value == out0.value);
+        CHECK((bob_coins[0].prev == OutPoint{pay.txid(), 0}));
+        CHECK(scan_anon_coins(chain.utxo(), *carol).empty());
+        // Bob spends the one-time coin to his normal public script:
+        // consensus accepts (one-time pubkey revealed, unlinkable).
+        const Coin anon_coin = bob_coins[0].coin;
+        KeyPair one_time = keypair_from_ed25519_seed(bob_coins[0].one_time_seed);
+        Transaction spend;
+        spend.version = kTxVersion1;
+        spend.chain_id = params().chain_id;
+        TxInput sin;
+        sin.previous = bob_coins[0].prev;
+        spend.inputs.push_back(sin);
+        TxOutput sout;
+        sout.value = anon_coin.value - 500;
+        sout.locking_script = bob->locking_script;
+        spend.outputs.push_back(sout);
+        CHECK(sign_transaction_input(params(), spend, 0, anon_coin, one_time));
+        CHECK(!spend.inputs[0].public_key.empty()); // one-time key revealed
+        Block b2;
+        CHECK(mine_block(params(), chain, bob->locking_script, {spend},
+                         timestamp_for(chain, height + 1), 0, 1000000, b2, err));
+        CHECK(accept(chain, b2, &err));
+        // The anonymous coin is gone; Bob now holds it via his public key.
+        CHECK(scan_anon_coins(chain.utxo(), *bob).empty());
+        const Coin* received = chain.utxo().get(OutPoint{spend.txid(), 0});
+        CHECK(received != nullptr);
+        CHECK(received->locking_script == bob->locking_script);
+        CHECK(received->value == sout.value);
+    }
+}
+
 static void test_f80_parallel_block_execution() {
     // F80: deterministic parallel block execution must be observationally
     // identical to the sequential reference path for every worker count:
@@ -4963,6 +5147,7 @@ int main() {
     test_consensus_edges();
     test_parallel_block_validation();
     test_f80_parallel_block_execution();
+    test_f82_anon_transactions();
     test_utxo_accumulator();
     test_sparse_merkle();
     test_snapshot_manifest();

@@ -8,6 +8,8 @@
 #include "crypto/hash.h"
 #include "script/script.h"
 
+#include <sodium.h>
+
 namespace aurelia {
 
 static Bytes address_payload(SignatureAlgorithm alg, const Bytes& public_key) {
@@ -87,6 +89,124 @@ std::optional<WalletKey> create_wallet_key(SignatureAlgorithm alg) {
 
 Bytes locking_script_for_key(const WalletKey& key) {
     return make_p2sig_locking_script(key.algorithm, key.keypair.public_key);
+}
+
+// --- F82 anonymous (one-time) payments -------------------------------------
+
+std::string anon_address_prefix_for(const std::string& network_prefix) {
+    if (network_prefix.size() != 4) return {};
+    return "an" + network_prefix.substr(2); // aur1 -> anr1, aut1 -> ant1
+}
+
+static Hash256 anon_address_checksum(const Bytes& curve_pub32) {
+    Bytes msg;
+    const char* domain = "AUR-ANON-v1";
+    msg.insert(msg.end(), domain, domain + 11);
+    msg.insert(msg.end(), curve_pub32.begin(), curve_pub32.end());
+    return sha3_256(msg);
+}
+
+std::string encode_anon_address(const Bytes& curve25519_pub, const std::string& network_prefix) {
+    if (curve25519_pub.size() != 32) return {};
+    const std::string prefix = anon_address_prefix_for(network_prefix);
+    if (prefix.empty()) return {};
+    Hash256 sum = anon_address_checksum(curve25519_pub);
+    return prefix + "ffff" + hex_encode(curve25519_pub) + hex_encode(sum.data(), 4);
+}
+
+bool decode_anon_address(const std::string& address, const std::string& network_prefix,
+                         Bytes& out_curve25519_pub) {
+    const std::string prefix = anon_address_prefix_for(network_prefix);
+    if (prefix.empty() || address.size() != 4 + 4 + 64 + 8) return false;
+    if (address.substr(0, 4) != prefix || address.substr(4, 4) != "ffff") return false;
+    Bytes pub = hex_decode(address.substr(8, 64));
+    if (pub.size() != 32) return false;
+    Bytes checksum = hex_decode(address.substr(72, 8));
+    if (checksum.size() != 4) return false;
+    Hash256 expected = anon_address_checksum(pub);
+    if (!std::equal(checksum.begin(), checksum.end(), expected.begin())) return false;
+    out_curve25519_pub = std::move(pub);
+    return true;
+}
+
+bool wallet_curve25519_pubkey(const WalletKey& wallet, Bytes& out_pub32) {
+    if (wallet.algorithm != SignatureAlgorithm::kEd25519Legacy ||
+        wallet.keypair.public_key.size() != 32) {
+        return false;
+    }
+    out_pub32.resize(32);
+    return crypto_sign_ed25519_pk_to_curve25519(out_pub32.data(),
+                                                wallet.keypair.public_key.data()) == 0;
+}
+
+bool wallet_curve25519_secretkey(const WalletKey& wallet, Bytes& out_sk32) {
+    if (wallet.algorithm != SignatureAlgorithm::kEd25519Legacy ||
+        wallet.keypair.secret_key.size() != crypto_sign_ed25519_SECRETKEYBYTES) {
+        return false;
+    }
+    out_sk32.resize(32);
+    return crypto_sign_ed25519_sk_to_curve25519(out_sk32.data(),
+                                                wallet.keypair.secret_key.data()) == 0;
+}
+
+KeyPair keypair_from_ed25519_seed(const Bytes& seed32) {
+    KeyPair kp;
+    if (seed32.size() != 32) return kp;
+    unsigned char pk[32];
+    unsigned char sk[crypto_sign_ed25519_SECRETKEYBYTES];
+    if (crypto_sign_ed25519_seed_keypair(pk, sk, seed32.data()) != 0) return kp;
+    kp.algorithm = SignatureAlgorithm::kEd25519Legacy;
+    kp.public_key.assign(pk, pk + 32);
+    kp.secret_key.assign(sk, sk + crypto_sign_ed25519_SECRETKEYBYTES);
+    return kp;
+}
+
+Bytes make_anon_payment_script(const Bytes& recipient_curve25519_pub32) {
+    if (recipient_curve25519_pub32.size() != crypto_box_PUBLICKEYBYTES) return {};
+    unsigned char seed[32];
+    randombytes_buf(seed, sizeof(seed));
+    KeyPair one_time = keypair_from_ed25519_seed(Bytes(seed, seed + 32));
+    if (one_time.algorithm == SignatureAlgorithm::kNone) return {};
+    Bytes sealed(crypto_box_sealbytes() + 32, 0);
+    if (crypto_box_seal(sealed.data(), seed, 32, recipient_curve25519_pub32.data()) != 0) {
+        return {};
+    }
+    Bytes commitment =
+        public_key_commitment(SignatureAlgorithm::kEd25519Legacy, one_time.public_key,
+                              kScriptCommitmentLen);
+    return make_anon_locking_script(SignatureAlgorithm::kEd25519Legacy, commitment, sealed);
+}
+
+std::vector<AnonCoin> scan_anon_coins(const CoinsView& utxo, const WalletKey& wallet) {
+    std::vector<AnonCoin> out;
+    Bytes curve_sk;
+    Bytes curve_pk;
+    if (!wallet_curve25519_secretkey(wallet, curve_sk) ||
+        !wallet_curve25519_pubkey(wallet, curve_pk)) {
+        return out;
+    }
+    for (const auto& [op, coin] : utxo.coins()) {
+        ParsedLockingScript parsed;
+        if (!parse_p2sig_locking_script(coin.locking_script, parsed) || !parsed.anonymous) {
+            continue;
+        }
+        if (parsed.payload.size() <= crypto_box_sealbytes()) continue;
+        std::vector<unsigned char> msg(parsed.payload.size());
+        if (crypto_box_seal_open(msg.data(), parsed.payload.data(), parsed.payload.size(),
+                                 curve_pk.data(), curve_sk.data()) != 0) {
+            continue;
+        }
+        const size_t msg_len = parsed.payload.size() - crypto_box_sealbytes();
+        if (msg_len != 32) continue;
+        Bytes seed(msg.begin(), msg.begin() + 32);
+        KeyPair kp = keypair_from_ed25519_seed(seed);
+        if (kp.algorithm == SignatureAlgorithm::kNone) continue;
+        if (!locking_script_matches_key(coin.locking_script, kp.algorithm, kp.public_key)) {
+            continue;
+        }
+        out.push_back(AnonCoin{op, coin, std::move(seed), kp.public_key});
+    }
+    return out;
 }
 
 // F70 omission check: true iff the branch index already carries this

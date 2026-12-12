@@ -272,3 +272,14 @@ checks green; stack fast-forwarded to `main` after branch CI.
   no per-block/per-level spawns.
 - Remaining open items are owner decisions only (fee burn, genesis
   freeze, testnet params, GPG, audit).
+
+## F82 update (sender-chosen anonymous payments, main)
+
+Full report: `docs/F82_ANON_TRANSACTIONS_REPORT.md`. Suite 14.286 checks.
+
+- **Anonymous mode per payment, sender's choice:** paying an
+  anonymous address creates a one-time-key output (script v2) sealed
+  to the recipient; unlinkable to their long-term key. Public
+  payments unchanged. Amounts remain public; sender linkability
+  unchanged (stated plainly in the report — no ring signatures or
+  confidential amounts attempted).

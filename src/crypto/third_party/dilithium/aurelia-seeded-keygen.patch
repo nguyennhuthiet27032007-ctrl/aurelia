@@ -1,0 +1,45 @@
+--- a/ref/sign.c	(upstream pq-crystals/dilithium d35ba3f)
++++ b/ref/sign.c	(Aurelia local change: expose FIPS 204 KeyGen_internal seeded with xi)
+@@
+-/*************************************************
+-* Name:        crypto_sign_keypair
+-*
+-* Description: Generates public and private key.
+-*
+-* Arguments:   - uint8_t *pk: pointer to output public key (allocated
+-*                             array of CRYPTO_PUBLICKEYBYTES bytes)
+-*              - uint8_t *sk: pointer to output private key (allocated
+-*                             array of CRYPTO_SECRETKEYBYTES bytes)
+-*
+-* Returns 0 (success)
+-**************************************************/
+-int crypto_sign_keypair(uint8_t *pk, uint8_t *sk) {
++/* AURELIA LOCAL CHANGE (the only modification to upstream sources):
++ * upstream draws the 32-byte key seed xi from randombytes() inside
++ * crypto_sign_keypair(). FIPS 204 Algorithm 6 (ML-DSA.KeyGen) is defined as
++ * taking xi as input, so the seeded form is factored out to allow wallet keys
++ * to be derived from a wallet seed. crypto_sign_keypair() below keeps the
++ * upstream behaviour byte for byte. */
++int crypto_sign_keypair_seeded(uint8_t *pk, uint8_t *sk, const uint8_t seed[SEEDBYTES]) {
+   uint8_t seedbuf[2*SEEDBYTES + CRHBYTES];
+   uint8_t tr[TRBYTES];
+   const uint8_t *rho, *rhoprime, *key;
+@@
+   /* Get randomness for rho, rhoprime and key */
+-  randombytes(seedbuf, SEEDBYTES);
++  memcpy(seedbuf, seed, SEEDBYTES);
+   seedbuf[SEEDBYTES+0] = K;
+   seedbuf[SEEDBYTES+1] = L;
+   shake256(seedbuf, 2*SEEDBYTES + CRHBYTES, seedbuf, SEEDBYTES+2);
+@@
+   shake256(tr, TRBYTES, pk, CRYPTO_PUBLICKEYBYTES);
+   pack_sk(sk, rho, tr, key, &t0, &s1, &s2);
+ 
+   return 0;
+ }
++
++int crypto_sign_keypair(uint8_t *pk, uint8_t *sk) {
++  uint8_t seed[SEEDBYTES];
++  randombytes(seed, SEEDBYTES);
++  return crypto_sign_keypair_seeded(pk, sk, seed);
++}

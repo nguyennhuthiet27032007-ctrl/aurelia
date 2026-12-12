@@ -55,4 +55,59 @@ bool sign_transaction_aggregate(const ConsensusParams& params, Transaction& tx,
                                 const std::vector<Coin>& spent_coins, const KeyPair& key,
                                 const RevealedKeys* revealed = nullptr);
 
+// ---------------------------------------------------------------------------
+// F82 sender-chosen anonymous payments (one-time outputs).
+//
+// Public payments (default) pay the recipient's long-term locking script,
+// identifying the recipient's key commitment on every payment. Anonymous
+// payments instead pay a v2 script committing to a fresh one-time
+// Ed25519 key; the one-time seed is sealed (libsodium sealed box) to the
+// recipient's curve25519 public key, derived by conversion from the
+// recipient's Ed25519 seed — so no wallet format change is needed and
+// only Ed25519Legacy wallets can receive/scan anonymous outputs.
+// Spending an anonymous coin reveals only its one-time public key:
+// the payment is unlinkable to the recipient's long-term address.
+// Stated limits: amounts stay PUBLIC (no confidential transactions),
+// and the SENDER's spent inputs are as linkable as in a public payment
+// (sender anonymity would need ring signatures — not attempted here).
+// The choice is per payment, made by the sender.
+// ---------------------------------------------------------------------------
+
+// "aur1" -> "anr1", "aut1" -> "ant1" (anon address prefix per network).
+std::string anon_address_prefix_for(const std::string& network_prefix);
+
+// Anonymous recipient address: <anon_prefix> || "ffff"(4) || curve25519_pub
+// hex(64) || checksum hex(8), checksum = SHA3-256("AUR-ANON-v1" || pub)[0..4).
+std::string encode_anon_address(const Bytes& curve25519_pub, const std::string& network_prefix);
+bool decode_anon_address(const std::string& address, const std::string& network_prefix,
+                         Bytes& out_curve25519_pub);
+
+// Curve25519 keys converted from an Ed25519Legacy wallet key. False for
+// other algorithms or malformed key material.
+bool wallet_curve25519_pubkey(const WalletKey& wallet, Bytes& out_pub32);
+bool wallet_curve25519_secretkey(const WalletKey& wallet, Bytes& out_sk32);
+
+// Builds a v2 anonymous locking script paying a fresh one-time key to
+// the holder of curve25519_pub32 (the recipient's anon address key).
+// Empty on failure. The one-time seed exists only inside the sealed
+// payload — the sender cannot spend this output afterwards.
+Bytes make_anon_payment_script(const Bytes& recipient_curve25519_pub32);
+
+// An anonymous coin owned by `wallet`, with its one-time seed recovered.
+struct AnonCoin {
+    OutPoint prev;
+    Coin coin;
+    Bytes one_time_seed;       // 32 bytes
+    Bytes one_time_public_key; // 32 bytes
+};
+
+// Scans a UTXO view for v2 anonymous outputs this wallet owns (sealed
+// box opens with the wallet's converted curve25519 secret and the
+// derived one-time pubkey matches the script commitment). Empty for
+// non-Ed25519 wallets. Cost is one sealed-box open per v2 output.
+std::vector<AnonCoin> scan_anon_coins(const CoinsView& utxo, const WalletKey& wallet);
+
+// Ed25519 keypair from a 32-byte seed (one-time spend signing).
+KeyPair keypair_from_ed25519_seed(const Bytes& seed32);
+
 } // namespace aurelia

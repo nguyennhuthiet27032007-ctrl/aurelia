@@ -1621,13 +1621,35 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
                                  uint64_t amount, Transaction& tx_out, std::string& err) {
     const ConsensusParams& params = node.chain().params();
     uint32_t spend_height = node.chain().height() + 1;
-    std::vector<std::pair<OutPoint, Coin>> selected;
-    unsigned __int128 total = 0;
+    // F82: spendable candidates = long-term wallet coins + anonymous
+    // one-time coins owned by this wallet (scanned via sealed payloads).
+    struct SelCoin {
+        OutPoint op;
+        Coin coin;
+        KeyPair key;
+        bool anon = false;
+    };
+    std::vector<SelCoin> candidates;
     for (const auto& [op, c] : node.chain().utxo().coins()) {
         if (c.locking_script != wallet.locking_script || c.value == 0) continue;
         if (c.coinbase && spend_height - c.height < params.coinbase_maturity_blocks) continue;
-        selected.push_back({op, c});
-        total += c.value;
+        candidates.push_back(SelCoin{op, c, wallet.keypair, false});
+    }
+    for (auto& ac : scan_anon_coins(node.chain().utxo(), wallet)) {
+        if (ac.coin.value == 0) continue;
+        if (ac.coin.coinbase &&
+            spend_height - ac.coin.height < params.coinbase_maturity_blocks) {
+            continue;
+        }
+        KeyPair kp = keypair_from_ed25519_seed(ac.one_time_seed);
+        if (kp.algorithm == SignatureAlgorithm::kNone) continue;
+        candidates.push_back(SelCoin{ac.prev, ac.coin, std::move(kp), true});
+    }
+    std::vector<SelCoin> selected;
+    unsigned __int128 total = 0;
+    for (auto& sc : candidates) {
+        selected.push_back(std::move(sc));
+        total += selected.back().coin.value;
         if (total > amount) break;
     }
     if (selected.empty() || total < amount) {
@@ -1637,9 +1659,9 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
     Transaction tx;
     tx.version = kTxVersion1;
     tx.chain_id = params.chain_id;
-    for (const auto& [op, c] : selected) {
+    for (const auto& sc : selected) {
         TxInput in;
-        in.previous = op;
+        in.previous = sc.op;
         in.sequence = 0;
         tx.inputs.push_back(in);
     }
@@ -1654,22 +1676,31 @@ static bool build_signed_payment(NodeContext& node, const WalletKey& wallet, con
         change.locking_script = wallet.locking_script;
         tx.outputs.push_back(change);
     }
-    // F69: multi-input payments from this single wallet key are signed
-    // once (aggregate), cutting witness size/signing time ~N-fold.
+    // F69 aggregate signing only when every input is a normal same-key
+    // coin (anonymous one-time coins have distinct scripts/keys and are
+    // signed per-input below, revealing only their one-time pubkeys).
+    bool all_normal = true;
+    for (const auto& sc : selected) all_normal = all_normal && !sc.anon;
     bool signed_ok = false;
-    if (selected.size() > 1) {
+    if (selected.size() > 1 && all_normal) {
         std::vector<Coin> coins;
         coins.reserve(selected.size());
-        for (const auto& [op, c] : selected) {
-            (void)op;
-            coins.push_back(c);
-        }
+        for (const auto& sc : selected) coins.push_back(sc.coin);
         signed_ok = sign_transaction_aggregate(params, tx, coins, wallet.keypair,
                                                &node.chain().revealed_keys());
     } else {
-        // F70: omit the pubkey when this key was revealed by an earlier spend.
-        signed_ok = sign_transaction_input(params, tx, 0, selected[0].second, wallet.keypair,
-                                           &node.chain().revealed_keys());
+        signed_ok = true;
+        for (size_t i = 0; i < selected.size(); ++i) {
+            // F70 omission applies to the long-term key only; one-time
+            // keys are always revealed (they are unlinkable by design).
+            const RevealedKeys* rev =
+                selected[i].anon ? nullptr : &node.chain().revealed_keys();
+            if (!sign_transaction_input(params, tx, i, selected[i].coin, selected[i].key,
+                                        rev)) {
+                signed_ok = false;
+                break;
+            }
+        }
     }
     if (!signed_ok) {
         err = "sign failed";
@@ -1688,14 +1719,28 @@ static int cmd_wallet_send(const std::string& wallet_path, const std::string& to
         std::cerr << "load wallet failed: " << err << "\n";
         return 1;
     }
+    // F82: the address type selects the payment mode chosen by the
+    // sender -- a normal address pays publicly to the recipient key;
+    // an anonymous address (wallet anon-address) pays a fresh one-time
+    // key sealed to the recipient, unlinkable to their long-term key.
     SignatureAlgorithm to_alg = SignatureAlgorithm::kNone;
     Bytes to_commitment;
-    if (!decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
+    Bytes to_locking;
+    Bytes anon_curve_pub;
+    if (decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
+        to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
+    } else if (decode_anon_address(to_address, active_params().address_prefix,
+                                   anon_curve_pub)) {
+        to_locking = make_anon_payment_script(anon_curve_pub);
+        if (to_locking.empty()) {
+            std::cerr << "cannot build anonymous recipient script\n";
+            return 1;
+        }
+    } else {
         std::cerr << "invalid recipient address for network " << active_params().network_name
                   << " (expected prefix " << active_params().address_prefix << ")\n";
         return 1;
     }
-    Bytes to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
     if (to_locking.empty()) {
         std::cerr << "cannot build recipient locking script\n";
         return 1;
@@ -1744,14 +1789,28 @@ static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::s
         std::cerr << "load wallet failed: " << err << "\n";
         return 1;
     }
+    // F82: the address type selects the payment mode chosen by the
+    // sender -- a normal address pays publicly to the recipient key;
+    // an anonymous address (wallet anon-address) pays a fresh one-time
+    // key sealed to the recipient, unlinkable to their long-term key.
     SignatureAlgorithm to_alg = SignatureAlgorithm::kNone;
     Bytes to_commitment;
-    if (!decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
+    Bytes to_locking;
+    Bytes anon_curve_pub;
+    if (decode_address(to_address, to_alg, to_commitment, active_params().address_prefix)) {
+        to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
+    } else if (decode_anon_address(to_address, active_params().address_prefix,
+                                   anon_curve_pub)) {
+        to_locking = make_anon_payment_script(anon_curve_pub);
+        if (to_locking.empty()) {
+            std::cerr << "cannot build anonymous recipient script\n";
+            return 1;
+        }
+    } else {
         std::cerr << "invalid recipient address for network " << active_params().network_name
                   << " (expected prefix " << active_params().address_prefix << ")\n";
         return 1;
     }
-    Bytes to_locking = make_p2sig_locking_script_commitment(to_alg, to_commitment);
     if (to_locking.empty()) {
         std::cerr << "cannot build recipient locking script\n";
         return 1;
@@ -1791,6 +1850,29 @@ static int cmd_tx_broadcast(const std::string& host, uint16_t port, const std::s
     return 0;
 }
 
+// F82: print this wallet's anonymous recipient address (curve25519 pub
+// derived from its Ed25519 seed). Ed25519Legacy wallets only.
+static int cmd_wallet_anon_address(const std::string& wallet_path, const std::string& password) {
+    WalletKey wallet;
+    std::string err;
+    if (!load_wallet_auto(wallet_path, password, wallet, err)) {
+        std::cerr << "load wallet failed: " << err << "\n";
+        return 1;
+    }
+    Bytes curve_pub;
+    if (!wallet_curve25519_pubkey(wallet, curve_pub)) {
+        std::cerr << "anonymous addresses require an Ed25519 wallet\n";
+        return 1;
+    }
+    std::string addr = encode_anon_address(curve_pub, active_params().address_prefix);
+    if (addr.empty()) {
+        std::cerr << "cannot encode anonymous address\n";
+        return 1;
+    }
+    std::cout << "anon_address=" << addr << "\n";
+    return 0;
+}
+
 static int cmd_wallet_balance(const std::string& wallet_path, const std::string& storage_path,
                               const std::string& password) {
     WalletKey wallet;
@@ -1816,8 +1898,20 @@ static int cmd_wallet_balance(const std::string& wallet_path, const std::string&
         total += coin.value;
         ++count;
     }
-    std::cout << "address=" << wallet.address << "\nspendable=" << total
-              << " utxos=" << count << "\n";
+    // F82: anonymous one-time coins owned by this wallet are spendable too.
+    uint64_t anon_total = 0;
+    size_t anon_count = 0;
+    for (const auto& ac : scan_anon_coins(node.chain().utxo(), wallet)) {
+        if (ac.coin.coinbase &&
+            spend_height - ac.coin.height < params.coinbase_maturity_blocks) {
+            continue;
+        }
+        anon_total += ac.coin.value;
+        ++anon_count;
+    }
+    std::cout << "address=" << wallet.address << "\nspendable=" << (total + anon_total)
+              << " utxos=" << (count + anon_count) << "\nanon_spendable=" << anon_total
+              << " anon_utxos=" << anon_count << "\n";
     return 0;
 }
 
@@ -3616,6 +3710,10 @@ int main(int argc, char** argv) {
         if (sub == "info" && argc >= 4) {
             std::string password = wallet_password_arg(argc >= 5 ? argv[4] : "");
             return cmd_wallet_info(argv[3], password);
+        }
+        if (sub == "anon-address" && argc >= 4) {
+            std::string password = wallet_password_arg(argc >= 5 ? argv[4] : "");
+            return cmd_wallet_anon_address(argv[3], password);
         }
         if (sub == "balance" && argc >= 4) {
             std::string storage = argc >= 5 ? argv[4] : "";
