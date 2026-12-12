@@ -235,3 +235,23 @@ green; live smoke PASS; pool relay live-tested.
   solution submit over a separate framing magic; GPU/CPU search;
   742 accepted blocks in 20 s live on regtest. No share accounting
   yet; base-fee burn remains an owner decision (not taken).
+
+## F80 update (parallel block execution, branch f80-parallel-block-execution)
+
+Full report: `docs/F80_PARALLEL_BLOCK_EXECUTION_REPORT.md`. Suite
+12.332 checks green locally and on CI run 48951405083 (both jobs,
+incl. TSan).
+
+- **Deterministic parallel block execution:** transactions are
+  grouped into UTXO-dependency levels and validated level-by-level
+  in parallel against an immutable view, committed in canonical
+  block order. Any anomaly (double-spend, duplicate txid, backward
+  edge, cycle, same-level pubkey omission, worker failure) falls
+  back to the sequential reference path with identical verdict and
+  error string.
+- **Threshold, honestly measured:** on a 12-tx Ed25519 block the
+  parallel path is *slower* (0.133 ms sequential vs 0.425 ms at 4
+  workers — thread-spawn per level dominates), so the production
+  default engages only at ≥64 spends (env-tunable). Bitcoin Core
+  has no parallel block execution at all; Aurelia now has a
+  deterministic, equivalence-tested version gated to where it pays.

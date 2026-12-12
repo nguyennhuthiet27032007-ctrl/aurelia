@@ -163,3 +163,11 @@ F66 campaign — lower bounds):
 - Adaptive sync (proxy 50ms RTT): measured rtt~55ms -> pipeline=24
   workers=6; 190-block sync 2,05 s. Pool relay live: 742 blocks
   accepted in 20 s (regtest, GPU poolmine). Suite: 12.037 checks.
+
+## F80 addendum (branch f80-parallel-block-execution)
+
+- Parallel block execution, 12-tx Ed25519 block, 200 reps:
+  1 worker 0,133 ms/block; 4 workers 0,425 ms; 8 workers 0,618 ms
+  (per-level thread spawn dominates small blocks -> production
+  default threshold 64 spends, env AURELIA_PARALLEL_MIN_TXS).
+- Suite: 12.332 checks. CI run 48951405083 green incl. linux-fuzz-tsan.
