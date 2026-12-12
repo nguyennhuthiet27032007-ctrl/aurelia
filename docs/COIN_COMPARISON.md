@@ -255,3 +255,20 @@ incl. TSan).
   default engages only at ≥64 spends (env-tunable). Bitcoin Core
   has no parallel block execution at all; Aurelia now has a
   deterministic, equivalence-tested version gated to where it pays.
+
+## F81 update (complete-the-queue + landing, branch f81-complete-remaining)
+
+Full report: `docs/F81_COMPLETE_REMAINING_REPORT.md`. Suite 13.995
+checks green; stack fast-forwarded to `main` after branch CI.
+
+- **Pool share accounting v2:** share target = block target << 16
+  bits; `kPoolShare` submit/ack-2 counting per miner connection;
+  poolmine rate-limited 1 share/2 s on CPU and GPU. Live (testnet,
+  25 s): 1123 blocks, 12 shares, 0 rejected.
+- **Sync chunk retry:** failed chunks requeue onto surviving
+  connections (3 attempts) instead of aborting the round; sabotage
+  live test (workers severed mid-fetch) still synced 600/600.
+- **Persistent validation pool:** F52 + F80 share one thread pool;
+  no per-block/per-level spawns.
+- Remaining open items are owner decisions only (fee burn, genesis
+  freeze, testnet params, GPG, audit).

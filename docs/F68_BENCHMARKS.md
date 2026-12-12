@@ -171,3 +171,10 @@ F66 campaign — lower bounds):
   (per-level thread spawn dominates small blocks -> production
   default threshold 64 spends, env AURELIA_PARALLEL_MIN_TXS).
 - Suite: 12.332 checks. CI run 48951405083 green incl. linux-fuzz-tsan.
+
+## F81 addendum (branch f81-complete-remaining)
+
+- Pool live (testnet params, GPU, 25 s): 1123 blocks accepted,
+  12 shares counted (1/2 s limit), 0 rejected. Suite: 13.995 checks.
+- Sync under sabotage proxy (extra workers severed at 20.134 bytes):
+  600-block regtest sync completed via chunk retry, tip identical.
